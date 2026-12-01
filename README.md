@@ -4,6 +4,8 @@
 
 [![Deploy with Clawnify](https://app.clawnify.com/deploy-button.svg)](https://app.clawnify.com/deploy?repo=clawnify/OpenVideo)
 
+Part of the [Clawnify v1 library](https://www.clawnify.com/v1/video-editor?utm_source=github&utm_medium=readme&utm_campaign=OpenVideo): working internal apps you add to your workspace and adapt to your business.
+
 An open-source, **agent-friendly video editor**. Upload your footage, trim and arrange the clips on a timeline, add text and music, and export to **MP4**.
 
 A project is a plain-JSON **edit decision list**, not a proprietary project file: a person edits it on the timeline, and an AI agent can read and change the same document through the API.
