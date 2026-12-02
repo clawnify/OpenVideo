@@ -72,7 +72,8 @@ project analysis or timelines still use it.
 ## Highlights from existing library videos
 
 1. Reuse uploaded videos; never ask someone to upload the same video again.
-   Open Highlights from any project's Media panel, then Choose library videos.
+   Open Highlights from any project's Media panel, then Add other videos
+   (Choose library videos in a project with no videos yet).
    The API's bounded picker is `GET /api/projects/{id}/library-videos` (`search`, `offset`).
 2. Add a video with `POST /api/projects/{id}/footage/assets { "asset_id": "…", "language"?: "en" }`.
    This starts analysis, reusing a completed log in the same language when one

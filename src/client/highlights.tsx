@@ -11,6 +11,7 @@ import {
   Check,
   ChevronRight,
   Download,
+  Film,
   ListOrdered,
   Loader2,
   Plus,
@@ -137,7 +138,9 @@ export function HighlightsRoute({ id, navigate }: { id: string; navigate: (to: s
   const [filters, setFilters] = useState<Filters>({ kind: "", min: 1, pick: "all", folder: "", sort: "score" });
   const [selected, setSelected] = useState<string | null>(null);
   const [folders, setFolders] = useState<string[]>([]);
-  const [fromDrive, setFromDrive] = useState(0);
+  // The first clips, as the editor lists them, for the stack beside the count.
+  const [preview, setPreview] = useState<(Asset | null)[]>([]);
+  const [footageRev, setFootageRev] = useState(0);
   const [err, setErr] = useState("");
   const [showSkipped, setShowSkipped] = useState(false);
 
@@ -146,15 +149,20 @@ export function HighlightsRoute({ id, navigate }: { id: string; navigate: (to: s
       .get<{ name: string }>(`/api/projects/${id}`)
       .then((p) => setName(p.name))
       .catch((e) => setErr(String(e.message || e)));
+  }, [id]);
+
+  useEffect(() => {
     // The folders, for the camera filter: the short list form of the footage.
     api
-      .get<{ items: { folder: string; source_kind: string }[] }>(`/api/projects/${id}/footage?logs=0&step=0&limit=3000`)
+      .get<{ items: { folder: string; status: string; asset: Asset | null }[] }>(`/api/projects/${id}/footage?logs=0&step=0&limit=3000`)
       .then((f) => {
         setFolders([...new Set(f.items.map((i) => i.folder))].sort());
-        setFromDrive(f.items.filter((i) => i.source_kind === "drive").length);
+        // Ready clips first: one still importing has no picture to show yet.
+        const ready = (i: { status: string; asset: Asset | null }) => i.status === "ready" && !!i.asset;
+        setPreview([...f.items].sort((a, b) => Number(ready(b)) - Number(ready(a))).slice(0, 3).map((i) => (ready(i) ? i.asset : null)));
       })
       .catch(() => {});
-  }, [id]);
+  }, [id, footageRev]);
 
   const load = useCallback(
     async (keep: boolean) => {
@@ -314,7 +322,17 @@ export function HighlightsRoute({ id, navigate }: { id: string; navigate: (to: s
           )}
         </div>
 
-        <LibrarySources projectId={id} fromDrive={fromDrive} onChanged={() => load(false)} />
+        <LibrarySources
+          projectId={id}
+          total={list.clips.total}
+          analysed={list.clips.logged}
+          preparing={list.clips.preparing}
+          preview={preview}
+          onChanged={() => {
+            setFootageRev((r) => r + 1);
+            load(false);
+          }}
+        />
         {(list.clips.preparing ?? 0) > 0 && (
           <p className="mb-3 text-body-sm text-muted" role="status"><Loader2 className="inline w-4 h-4 animate-spin mr-1" />
             Preparing and analysing {plural(list.clips.preparing, "video", "videos")}. You can leave this page while it runs.
@@ -386,7 +404,55 @@ export function HighlightsRoute({ id, navigate }: { id: string; navigate: (to: s
 
 interface LibraryVideo { id: string; name: string; duration: number | null; attached: boolean; supported: boolean; unavailable_reason: string | null }
 
-function LibrarySources({ projectId, fromDrive, onChanged }: { projectId: string; fromDrive: number; onChanged: () => void }) {
+/** Each card's tilt, so the stack reads as a pile of clips rather than a row. */
+const STACK_TILT = [-8, 1, 9];
+/** How far each card sits from the one under it: enough that every one shows. */
+const STACK_STEP = 34;
+
+/** The project's first clips as a small fanned pile, and how many more there are. */
+function ClipStack({ preview, more }: { preview: (Asset | null)[]; more: number }) {
+  return (
+    <div className="flex items-center shrink-0" aria-hidden="true">
+      <div className="relative h-12" style={{ width: `${60 + (preview.length - 1) * STACK_STEP}px` }}>
+        {preview.map((asset, i) => (
+          <div
+            key={i}
+            className="absolute top-1.5 w-15 h-10 rounded-sm overflow-hidden border-2 border-surface bg-surface-sunken shadow-raised grid place-items-center text-faint"
+            style={{ left: `${i * STACK_STEP}px`, zIndex: i, transform: `rotate(${STACK_TILT[i]}deg)` }}
+          >
+            {asset ? (
+              <img src={frameUrl(asset, 1)} alt="" loading="lazy" onError={hideImage} className="w-full h-full object-cover bg-black" />
+            ) : (
+              <Film className="w-4 h-4" />
+            )}
+          </div>
+        ))}
+      </div>
+      {more > 0 && (
+        <span className="ml-3 inline-grid place-items-center h-7 min-w-7 px-2 rounded-full bg-surface-sunken text-fine text-muted shadow-edge">
+          +{more}
+        </span>
+      )}
+    </div>
+  );
+}
+
+function LibrarySources({
+  projectId,
+  total,
+  analysed,
+  preparing,
+  preview,
+  onChanged,
+}: {
+  projectId: string;
+  total: number;
+  analysed: number;
+  /** Still importing or being analysed; a clip that failed is neither. */
+  preparing: number;
+  preview: (Asset | null)[];
+  onChanged: () => void;
+}) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
   const [offset, setOffset] = useState(0);
@@ -421,14 +487,27 @@ function LibrarySources({ projectId, fromDrive, onChanged }: { projectId: string
     finally { setBusy(null); }
   };
   return <div className="mb-4">
-    <button className={btnSecondary} onClick={() => setOpen(!open)} aria-expanded={open}>
-      {!open && <Plus className="w-4 h-4" />} {open ? "Close library" : "Choose library videos"}
-    </button>
-    {open && <div className={`${card} p-4 mt-2 max-w-2xl`}>
+    <div className="flex flex-wrap items-center gap-x-4 gap-y-3 max-w-2xl">
+      {total > 0 && preview.length > 0 && <ClipStack preview={preview} more={total - preview.length} />}
+      <div className="min-w-0">
+        <p className="text-body-sm text-foreground">{total > 0 ? `${plural(total, "video", "videos")} in this project` : "No videos in this project yet"}</p>
+        <p className="text-fine text-muted">
+          {total === 0
+            ? "Add one from your library, or add a Drive folder in the editor."
+            : preparing > 0
+              ? `${analysed} of ${total} analysed, ${preparing} still on the way.`
+              : analysed < total
+                ? `${analysed} of ${total} analysed.`
+                : "All of them are read for highlights."}
+        </p>
+      </div>
+      <button className={btnSecondary} onClick={() => setOpen(!open)} aria-expanded={open}>
+        {!open && <Plus className="w-4 h-4" />} {open ? "Close library" : total > 0 ? "Add other videos" : "Choose library videos"}
+      </button>
+    </div>
+    {open && <div className={`${card} p-4 mt-3 max-w-2xl`}>
       <p className="text-body-sm text-muted mb-3">
-        {fromDrive > 0
-          ? `${plural(fromDrive, "clip from this project’s Drive folders is", "clips from this project’s Drive folders are")} already included. Add other videos from your library here, with no upload needed. Their highlights and your selections belong to this project.`
-          : "Add an existing video for analysis. No upload is needed. Its highlights and your selections belong to this project."}
+        Add a video from your library for analysis, with no upload needed. Its highlights and your selections belong to this project.
       </p>
       <input className="field w-full mb-3" aria-label="Search library videos" placeholder="Search videos, e.g. talk 1" value={search}
         onChange={(e) => { setSearch(e.target.value); setOffset(0); setRemoving(null); }} />
