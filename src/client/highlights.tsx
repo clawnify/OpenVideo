@@ -137,6 +137,7 @@ export function HighlightsRoute({ id, navigate }: { id: string; navigate: (to: s
   const [filters, setFilters] = useState<Filters>({ kind: "", min: 1, pick: "all", folder: "", sort: "score" });
   const [selected, setSelected] = useState<string | null>(null);
   const [folders, setFolders] = useState<string[]>([]);
+  const [fromDrive, setFromDrive] = useState(0);
   const [err, setErr] = useState("");
   const [showSkipped, setShowSkipped] = useState(false);
 
@@ -147,8 +148,11 @@ export function HighlightsRoute({ id, navigate }: { id: string; navigate: (to: s
       .catch((e) => setErr(String(e.message || e)));
     // The folders, for the camera filter: the short list form of the footage.
     api
-      .get<{ items: { folder: string }[] }>(`/api/projects/${id}/footage?logs=0&step=0&limit=3000`)
-      .then((f) => setFolders([...new Set(f.items.map((i) => i.folder))].sort()))
+      .get<{ items: { folder: string; source_kind: string }[] }>(`/api/projects/${id}/footage?logs=0&step=0&limit=3000`)
+      .then((f) => {
+        setFolders([...new Set(f.items.map((i) => i.folder))].sort());
+        setFromDrive(f.items.filter((i) => i.source_kind === "drive").length);
+      })
       .catch(() => {});
   }, [id]);
 
@@ -310,7 +314,7 @@ export function HighlightsRoute({ id, navigate }: { id: string; navigate: (to: s
           )}
         </div>
 
-        <LibrarySources projectId={id} onChanged={() => load(false)} />
+        <LibrarySources projectId={id} fromDrive={fromDrive} onChanged={() => load(false)} />
         {(list.clips.preparing ?? 0) > 0 && (
           <p className="mb-3 text-body-sm text-muted" role="status"><Loader2 className="inline w-4 h-4 animate-spin mr-1" />
             Preparing and analysing {plural(list.clips.preparing, "video", "videos")}. You can leave this page while it runs.
@@ -382,7 +386,7 @@ export function HighlightsRoute({ id, navigate }: { id: string; navigate: (to: s
 
 interface LibraryVideo { id: string; name: string; duration: number | null; attached: boolean; supported: boolean; unavailable_reason: string | null }
 
-function LibrarySources({ projectId, onChanged }: { projectId: string; onChanged: () => void }) {
+function LibrarySources({ projectId, fromDrive, onChanged }: { projectId: string; fromDrive: number; onChanged: () => void }) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
   const [offset, setOffset] = useState(0);
@@ -418,10 +422,14 @@ function LibrarySources({ projectId, onChanged }: { projectId: string; onChanged
   };
   return <div className="mb-4">
     <button className={btnSecondary} onClick={() => setOpen(!open)} aria-expanded={open}>
-      <Plus className="w-4 h-4" /> {open ? "Close library" : "Choose library videos"}
+      {!open && <Plus className="w-4 h-4" />} {open ? "Close library" : "Choose library videos"}
     </button>
     {open && <div className={`${card} p-4 mt-2 max-w-2xl`}>
-      <p className="text-body-sm text-muted mb-3">Add an existing video for analysis. No upload is needed. Its highlights and your selections belong to this project.</p>
+      <p className="text-body-sm text-muted mb-3">
+        {fromDrive > 0
+          ? `${plural(fromDrive, "clip from this project’s Drive folders is", "clips from this project’s Drive folders are")} already included. Add other videos from your library here, with no upload needed. Their highlights and your selections belong to this project.`
+          : "Add an existing video for analysis. No upload is needed. Its highlights and your selections belong to this project."}
+      </p>
       <input className="field w-full mb-3" aria-label="Search library videos" placeholder="Search videos, e.g. talk 1" value={search}
         onChange={(e) => { setSearch(e.target.value); setOffset(0); setRemoving(null); }} />
       {error && <p className="text-fine text-danger mb-2" role="alert">{error}</p>}
