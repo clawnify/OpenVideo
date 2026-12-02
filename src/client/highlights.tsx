@@ -20,10 +20,11 @@ import {
   Sparkles,
   Square,
   Star,
+  Trash2,
   X,
 } from "lucide-react";
 import { api, frameUrl, MediaVideo, type Asset } from "./edit";
-import { EmptyState, Kbd, Popover, PopoverContent, PopoverTrigger, SelectTrigger, btnGhost, btnIcon, btnPrimary, btnSecondary, card } from "./ui";
+import { EmptyState, Kbd, Popover, PopoverContent, PopoverTrigger, SelectTrigger, btnDanger, btnGhost, btnIcon, btnPrimary, btnSecondary, card } from "./ui";
 
 type Kind = "soundbite" | "broll";
 type Pick = "keep" | "drop" | null;
@@ -49,6 +50,8 @@ interface Highlight {
   reason: string;
   pick: Pick;
   origin: string;
+  /** The search that found it. */
+  search: string | null;
 }
 
 interface SkippedClip {
@@ -60,7 +63,24 @@ interface SkippedClip {
   duration: number | null;
 }
 
+/** One prompt read against every clip, with its own picks (src/server/searches.ts). */
+interface SearchSummary {
+  id: string;
+  /** Short, written from the prompt. */
+  title: string;
+  brief: string;
+  /** How many picks it has, as the line above the searches counts them. */
+  picks: number;
+  /** Clips are still being read for it. */
+  reading: boolean;
+}
+
 interface HighlightList {
+  /** The project's searches, oldest first; `search` is the one shown. */
+  searches: SearchSummary[];
+  search: { id: string; title: string; brief: string } | null;
+  /** Every search's picks together (search=all), each naming its search. */
+  all: boolean;
   asked: boolean;
   stopped: boolean;
   brief: string;
@@ -104,8 +124,9 @@ function clock(t: number): string {
   return `${m}:${(t - m * 60).toFixed(1).padStart(4, "0")}`;
 }
 
-function query(f: Filters, offset: number, extra = ""): string {
+function query(f: Filters, offset: number, search: string, extra = ""): string {
   const p = new URLSearchParams({ limit: String(PAGE), offset: String(offset), sort: f.sort, pick: f.pick });
+  if (search) p.set("search", search);
   if (f.kind) p.set("kind", f.kind);
   if (f.min > 1) p.set("min_score", String(f.min));
   if (f.folder) p.set("folder", f.folder);
@@ -137,6 +158,8 @@ export function HighlightsRoute({ id, navigate }: { id: string; navigate: (to: s
   const [nextOffset, setNextOffset] = useState<number | null>(null);
   const [filters, setFilters] = useState<Filters>({ kind: "", min: 1, pick: "all", folder: "", sort: "score" });
   const [selected, setSelected] = useState<string | null>(null);
+  // The search shown: "all" (every search's picks, where the page opens) or one search's id.
+  const [searchId, setSearchId] = useState<string>("all");
   const [folders, setFolders] = useState<string[]>([]);
   // The first clips, as the editor lists them, for the stack beside the count.
   const [preview, setPreview] = useState<(Asset | null)[]>([]);
@@ -166,7 +189,7 @@ export function HighlightsRoute({ id, navigate }: { id: string; navigate: (to: s
 
   const load = useCallback(
     async (keep: boolean) => {
-      const r = await api.get<HighlightList>(`/api/projects/${id}/highlights${query(filters, 0, showSkipped ? "&skipped=1" : "")}`);
+      const r = await api.get<HighlightList>(`/api/projects/${id}/highlights${query(filters, 0, searchId, showSkipped ? "&skipped=1" : "")}`);
       setList(r);
       setItems((prev) => {
         if (!keep) return r.highlights;
@@ -178,25 +201,40 @@ export function HighlightsRoute({ id, navigate }: { id: string; navigate: (to: s
       setNextOffset(r.next_offset);
       return r;
     },
-    [id, filters, showSkipped],
+    [id, filters, showSkipped, searchId],
   );
 
   useEffect(() => {
     load(false).catch((e) => setErr(String(e.message || e)));
   }, [load]);
 
-  // A project that asked for a number of highlights opens on the best of them.
-  const opened = useRef(false);
+  // A search that asked for a number of highlights opens on the best of them;
+  // one that didn't has no best to show.
+  const opened = useRef<string | null>(null);
   useEffect(() => {
-    if (!list || opened.current) return;
-    opened.current = true;
+    const shown = list?.all ? "all" : list?.search?.id;
+    if (!list || !shown || opened.current === shown) return;
+    opened.current = shown;
     if (list.wanted && filters.pick === "all") setFilters((f) => ({ ...f, pick: "best" }));
+    else if (!list.wanted && filters.pick === "best") setFilters((f) => ({ ...f, pick: "all" }));
   }, [list, filters.pick]);
+
+  /** Show a search (a new one, another, or the one just asked again), or with null, all of them. */
+  const showSearch = (sid: string | null) => {
+    const next = sid ?? "all";
+    setSelected(null);
+    if (next === searchId) load(false).catch((e) => setErr(String(e.message || e)));
+    else setSearchId(next);
+  };
+  // In All, each pick names its search, once there is more than one.
+  const titles = useMemo(() => new Map((list?.searches ?? []).map((s) => [s.id, s.title])), [list?.searches]);
+  const labelled = !!list?.all && (list?.searches.length ?? 0) > 1;
 
   // While clips are still being read, new picks arrive, and the best are
   // chosen once they are: look again now and then.
   const pending = list?.clips.pending ?? 0;
-  const busy = pending > 0 || (list?.clips.preparing ?? 0) > 0 || (!!list && choosing(list));
+  // Another search still reading counts too: its chip shows how far it is.
+  const busy = pending > 0 || (list?.clips.preparing ?? 0) > 0 || (!!list && (choosing(list) || list.searches.some((s) => s.reading)));
   useEffect(() => {
     if (!busy) return;
     const t = setInterval(() => load(true).catch(() => {}), 8000);
@@ -205,7 +243,7 @@ export function HighlightsRoute({ id, navigate }: { id: string; navigate: (to: s
 
   const more = async () => {
     if (nextOffset === null) return;
-    const r = await api.get<HighlightList>(`/api/projects/${id}/highlights${query(filters, nextOffset)}`);
+    const r = await api.get<HighlightList>(`/api/projects/${id}/highlights${query(filters, nextOffset, searchId)}`);
     setItems((prev) => [...prev, ...r.highlights.filter((h) => !prev.some((p) => p.id === h.id))]);
     setNextOffset(r.next_offset);
   };
@@ -317,7 +355,7 @@ export function HighlightsRoute({ id, navigate }: { id: string; navigate: (to: s
           <h1 className="text-heading-2 min-w-0 truncate">Highlights{name && <span className="text-muted font-normal"> · {name}</span>}</h1>
           {list.asked && list.counts.total > 0 && (
             <div className="ml-auto">
-              <ExportMenu projectId={id} counts={list.counts} wanted={list.wanted} filters={filters} />
+              <ExportMenu key={searchId} projectId={id} searchId={list.all ? "all" : (list.search?.id ?? null)} counts={list.counts} wanted={list.wanted} filters={filters} />
             </div>
           )}
         </div>
@@ -344,13 +382,14 @@ export function HighlightsRoute({ id, navigate }: { id: string; navigate: (to: s
           </p>
         )}
         {!list.asked ? (
-          <AskPanel projectId={id} brief={list.brief} logged={list.clips.logged} total={list.clips.total} onAsked={() => load(false)} />
+          <AskPanel projectId={id} brief={list.brief} logged={list.clips.logged} total={list.clips.total} onAsked={showSearch} />
         ) : (
           <>
             <Progress
               list={list}
               projectId={id}
               onAgain={() => load(false)}
+              onSearch={showSearch}
               onWanted={(wanted) => {
                 // A new number: show its best. No number: everything.
                 if (wanted && filters.pick !== "best") setFilters({ ...filters, pick: "best" });
@@ -371,10 +410,17 @@ export function HighlightsRoute({ id, navigate }: { id: string; navigate: (to: s
                 }
               />
             ) : (
-              <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,26rem)] items-start">
+              <div className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,26rem)] items-start">
                 <div className="order-2 lg:order-1 space-y-1">
                   {items.map((h) => (
-                    <PickRow key={h.id} h={h} selected={current?.id === h.id} onSelect={() => setSelected(h.id)} onPick={(p) => setPick(h, h.pick === p ? null : p)} />
+                    <PickRow
+                      key={h.id}
+                      h={h}
+                      search={labelled && h.search ? titles.get(h.search) : undefined}
+                      selected={current?.id === h.id}
+                      onSelect={() => setSelected(h.id)}
+                      onPick={(p) => setPick(h, h.pick === p ? null : p)}
+                    />
                   ))}
                   {nextOffset !== null && (
                     <button onClick={more} className={`${btnSecondary} mt-2`}>
@@ -393,6 +439,7 @@ export function HighlightsRoute({ id, navigate }: { id: string; navigate: (to: s
               count={list.clips.skipped}
               clips={list.skipped}
               projectId={id}
+              searchId={list.search?.id ?? null}
               onUsed={() => load(false)}
             />
           </>
@@ -538,7 +585,7 @@ function LibrarySources({
   </div>;
 }
 
-function AskPanel({ projectId, brief, logged, total, onAsked }: { projectId: string; brief: string; logged: number; total: number; onAsked: () => void }) {
+function AskPanel({ projectId, brief, logged, total, onAsked }: { projectId: string; brief: string; logged: number; total: number; onAsked: (search: string) => void }) {
   const [text, setText] = useState(brief);
   const [count, setCount] = useState("");
   const [busy, setBusy] = useState(false);
@@ -548,8 +595,8 @@ function AskPanel({ projectId, brief, logged, total, onAsked }: { projectId: str
     setBusy(true);
     setErr("");
     try {
-      await api.send("POST", `/api/projects/${projectId}/highlights`, { brief: text, ...(wanted ? { wanted } : {}) });
-      onAsked();
+      const r = await api.send<{ search: { id: string } }>("POST", `/api/projects/${projectId}/highlights`, { brief: text, ...(wanted ? { wanted } : {}) });
+      onAsked(r.search.id);
     } catch (e) {
       setErr(String((e as Error).message || e));
     } finally {
@@ -560,12 +607,13 @@ function AskPanel({ projectId, brief, logged, total, onAsked }: { projectId: str
     <div className={`${card} p-4 sm:p-6 max-w-2xl`}>
       <h2 className="text-heading-3 mb-1">Find the highlights</h2>
       <p className="text-body-sm text-muted mb-4">
-        Every logged clip is read, with its transcript, against what this video is for. You get the soundbites and the b-roll worth an
-        editor's look, each scored with the reason why, and the clips not worth anyone's time are set aside with theirs.{" "}
+        Every logged clip is read, with its transcript, against what you are looking for. You get the soundbites and the b-roll worth an
+        editor's look, each scored with the reason why, and the clips not worth anyone's time are set aside with theirs. The search is
+        saved, and you can add more later.{" "}
         {logged > 0 ? `${logged} clips are logged.` : total > 0 ? "Your videos are being analysed first." : "Add a video from your library to get started."}
       </p>
       <label className="block text-fine text-muted mb-1" htmlFor="hl-brief">
-        What is the video for?
+        What are you looking for?
       </label>
       <textarea
         id="hl-brief"
@@ -610,7 +658,7 @@ function WantedField({ id, value, onChange, autoFocus }: { id: string; value: st
         <span id={`${id}-help`} className={`text-fine ${bad ? "text-danger" : "text-faint"}`}>
           {bad
             ? `A whole number from 1 to ${MAX_WANTED}, or empty.`
-            : "Empty: every pick worth a look. A number: every clip is still read, then the best that many are chosen from all the picks, for this brief."}
+            : "Empty: every pick worth a look. A number: every clip is still read, then the best that many are chosen from all the picks, for this search."}
         </span>
       </div>
     </div>
@@ -621,12 +669,14 @@ function WantedField({ id, value, onChange, autoFocus }: { id: string; value: st
 function BestLine({
   list,
   projectId,
+  searchId,
   onWanted,
   editing,
   setEditing,
 }: {
   list: HighlightList;
   projectId: string;
+  searchId: string | null;
   onWanted: (wanted: number | null) => void;
   editing: boolean;
   setEditing: (v: boolean) => void;
@@ -642,7 +692,7 @@ function BestLine({
     setBusy(true);
     setErr("");
     try {
-      await api.send("PUT", `/api/projects/${projectId}/highlights/wanted`, { wanted: value });
+      await api.send("PUT", `/api/projects/${projectId}/highlights/wanted`, { wanted: value, search: searchId });
       setEditing(false);
       onWanted(value);
     } catch (e) {
@@ -674,7 +724,7 @@ function BestLine({
           ) : r.status === "waiting" ? (
             `Best ${n}: chosen again as more footage comes in.`
           ) : (
-            `Best ${list.counts.best} chosen from ${plural(list.counts.total - list.counts.dropped, "pick", "picks")}, for the brief. Drop one and the next comes in.`
+            `Best ${list.counts.best} chosen from ${plural(list.counts.total - list.counts.dropped, "pick", "picks")}, for this search. Drop one and the next comes in.`
           )}
         </p>
       )}
@@ -700,23 +750,22 @@ function Progress({
   list,
   projectId,
   onAgain,
+  onSearch,
   onWanted,
 }: {
   list: HighlightList;
   projectId: string;
   onAgain: () => void;
+  onSearch: (id: string | null) => void;
   onWanted: (wanted: number | null) => void;
 }) {
   const { clips, counts } = list;
+  const searchId = list.search?.id ?? null;
   const [busy, setBusy] = useState(false);
-  // Finding again is the moment to change what the picks are judged against.
-  const [editing, setEditing] = useState(false);
-  const [brief, setBrief] = useState(list.brief);
-  const again = async (all: boolean) => {
+  const again = async () => {
     setBusy(true);
     try {
-      await api.send("POST", `/api/projects/${projectId}/highlights`, all ? { again: true, brief } : {});
-      setEditing(false);
+      await api.send("POST", `/api/projects/${projectId}/highlights`, { search: searchId });
       onAgain();
     } finally {
       setBusy(false);
@@ -725,7 +774,7 @@ function Progress({
   const stop = async () => {
     setBusy(true);
     try {
-      await api.send("POST", `/api/projects/${projectId}/highlights/stop`, {});
+      await api.send("POST", `/api/projects/${projectId}/highlights/stop`, { search: searchId });
       onAgain();
     } finally {
       setBusy(false);
@@ -733,51 +782,48 @@ function Progress({
   };
   const read = clips.done + clips.failed;
   const [editingWanted, setEditingWanted] = useState(false);
+  const [asking, setAsking] = useState(false);
+  const reading = list.searches.filter((s) => s.reading).map((s) => s.title);
   return (
     <div className="mb-3 text-fine text-muted">
-      <p className="tabular-nums">
-        {clips.pending > 0 ? (
-          <>
-            <Loader2 className="inline w-3.5 h-3.5 mr-1 animate-spin align-[-2px]" />
-            Reading clips: {read} of {read + clips.pending}
-          </>
-        ) : (
-          `${plural(clips.done, "clip", "clips")} read${list.stopped ? " (stopped)" : ""}`
-        )}
-        {" · "}
-        {plural(counts.total, "pick", "picks")} ({plural(counts.soundbites, "soundbite", "soundbites")}, {counts.broll} b-roll) ·{" "}
-        {plural(clips.skipped, "clip", "clips")} set aside
-        {counts.kept + counts.dropped > 0 && ` · ${counts.kept} kept, ${counts.dropped} dropped`}
-      </p>
-      {list.paused && <p className="mt-1 rounded-sm bg-warning-tint px-2 py-1.5 text-foreground">Paused: {list.paused}</p>}
-      {list.brief && !editing && <p className="mt-1 text-faint line-clamp-2" title={list.brief}>For: {list.brief}</p>}
-      {!editing && <BestLine list={list} projectId={projectId} onWanted={onWanted} editing={editingWanted} setEditing={setEditingWanted} />}
-      {editing && (
-        <div className={`${card} mt-2 p-3 max-w-2xl`}>
-          <label className="block text-fine text-muted mb-1" htmlFor="hl-again-brief">
-            What is the video for? Every clip is read again against this; what you kept or dropped stays as it is.
-          </label>
-          <textarea id="hl-again-brief" value={brief} onChange={(e) => setBrief(e.target.value)} rows={3} className="field w-full mb-2" autoFocus />
-          <div className="flex gap-2">
-            <button onClick={() => again(true)} disabled={busy || !brief.trim()} className={btnPrimary}>
-              {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <RotateCcw className="w-4 h-4" />} Find again
-            </button>
-            <button
-              onClick={() => {
-                setBrief(list.brief);
-                setEditing(false);
-              }}
-              disabled={busy}
-              className={btnGhost}
-            >
-              Cancel
-            </button>
-          </div>
-        </div>
+      {list.all ? (
+        <p className="tabular-nums">
+          {reading.length > 0 && (
+            <>
+              <Loader2 className="inline w-3.5 h-3.5 mr-1 animate-spin align-[-2px]" />
+              Reading clips for {reading.join(", ")} ·{" "}
+            </>
+          )}
+          {plural(counts.total, "pick", "picks")} ({plural(counts.soundbites, "soundbite", "soundbites")}, {counts.broll} b-roll) from{" "}
+          {plural(list.searches.length, "search", "searches")}
+          {counts.kept + counts.dropped > 0 && ` · ${counts.kept} kept, ${counts.dropped} dropped`}
+        </p>
+      ) : (
+        <p className="tabular-nums">
+          {clips.pending > 0 ? (
+            <>
+              <Loader2 className="inline w-3.5 h-3.5 mr-1 animate-spin align-[-2px]" />
+              Reading clips: {read} of {read + clips.pending}
+            </>
+          ) : (
+            `${plural(clips.done, "clip", "clips")} read${list.stopped ? " (stopped)" : ""}`
+          )}
+          {" · "}
+          {plural(counts.total, "pick", "picks")} ({plural(counts.soundbites, "soundbite", "soundbites")}, {counts.broll} b-roll) ·{" "}
+          {plural(clips.skipped, "clip", "clips")} set aside
+          {counts.kept + counts.dropped > 0 && ` · ${counts.kept} kept, ${counts.dropped} dropped`}
+        </p>
       )}
+      {list.paused && <p className="mt-1 rounded-sm bg-warning-tint px-2 py-1.5 text-foreground">Paused: {list.paused}</p>}
+      <Searches list={list} projectId={projectId} onSearch={onSearch} onAsking={setAsking} />
+      {!asking && searchId && (
+        <BestLine list={list} projectId={projectId} searchId={searchId} onWanted={onWanted} editing={editingWanted} setEditing={setEditingWanted} />
+      )}
+      {/* Reading, stopping and how many belong to one search: none in All. */}
+      {searchId && (
       <div className="mt-1 -ml-2 flex flex-wrap gap-1">
         {clips.failed > 0 && (
-          <button onClick={() => again(false)} disabled={busy} className={btnGhost}>
+          <button onClick={again} disabled={busy} className={btnGhost}>
             <RotateCcw className="w-3.5 h-3.5" /> Retry {clips.failed} failed
           </button>
         )}
@@ -786,44 +832,210 @@ function Progress({
             onClick={stop}
             disabled={busy}
             className={btnGhost}
-            title="Stop reading. The picks found so far stay, and clips logged from now on wait until you ask again."
+            title="Stop reading for this search. The picks found so far stay, and clips logged from now on wait until you ask again."
           >
             <Square className="w-3.5 h-3.5" /> Stop
           </button>
         )}
         {clips.pending === 0 && clips.not_asked > 0 && (
-          <button onClick={() => again(false)} disabled={busy} className={btnGhost}>
-            <Sparkles className="w-3.5 h-3.5" />{" "}
-            {list.stopped
-              ? `Read the ${plural(clips.not_asked, "clip", "clips")} not read`
-              : `Read ${clips.not_asked} new ${clips.not_asked === 1 ? "clip" : "clips"}`}
+          <button onClick={again} disabled={busy} className={btnGhost}>
+            <Sparkles className="w-3.5 h-3.5" /> Read the {plural(clips.not_asked, "clip", "clips")} not read
           </button>
         )}
-        {!editing && !editingWanted && (
+        {!asking && !editingWanted && (
           <button
             onClick={() => setEditingWanted(true)}
             disabled={busy}
             className={btnGhost}
-            title="How many highlights the video wants. Nothing is read again: the best are chosen from the picks found."
+            title="How many highlights this search wants. Nothing is read again: the best are chosen from the picks found."
           >
             <ListOrdered className="w-3.5 h-3.5" /> {list.wanted ? `How many: ${list.wanted}` : "Choose how many"}
           </button>
         )}
-        {clips.pending === 0 && !editing && (
-          <button
-            onClick={() => {
-              setBrief(list.brief);
-              setEditing(true);
-            }}
-            disabled={busy}
-            className={btnSecondary}
-            title="Edit the prompt before finding highlights again. What you kept or dropped stays as it is."
-          >
-            <Pencil className="w-3.5 h-3.5" /> Edit prompt
-          </button>
-        )}
       </div>
+      )}
     </div>
+  );
+}
+
+/**
+ * The project's searches, each one prompt and its picks: choosing one shows
+ * only its picks, the pen (on hover) changes its prompt, and Find more starts
+ * another, with the others left as they are.
+ */
+function Searches({
+  list,
+  projectId,
+  onSearch,
+  onAsking,
+}: {
+  list: HighlightList;
+  projectId: string;
+  onSearch: (id: string | null) => void;
+  onAsking: (open: boolean) => void;
+}) {
+  const shown = list.search?.id ?? null;
+  // The search whose prompt is being changed, "new" for Find more, or neither.
+  const [form, setForm] = useState<{ edit: SearchSummary } | "new" | null>(null);
+  const [text, setText] = useState("");
+  const [count, setCount] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const [err, setErr] = useState("");
+  const wanted = wantedValue(count);
+  const open = (f: { edit: SearchSummary } | "new" | null) => {
+    setForm(f);
+    setText(f && f !== "new" ? f.edit.brief : "");
+    setCount("");
+    setConfirming(false);
+    setErr("");
+    onAsking(f !== null);
+  };
+  const submit = async () => {
+    if (!form) return;
+    setBusy(true);
+    setErr("");
+    try {
+      const body = form === "new" ? { brief: text, ...(wanted ? { wanted } : {}) } : { search: form.edit.id, brief: text };
+      const r = await api.send<{ search: { id: string } }>("POST", `/api/projects/${projectId}/highlights`, body);
+      open(null);
+      onSearch(r.search.id);
+    } catch (e) {
+      setErr(String((e as Error).message || e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const remove = async (s: SearchSummary) => {
+    setBusy(true);
+    setErr("");
+    try {
+      await api.send("DELETE", `/api/projects/${projectId}/highlights/searches/${s.id}`);
+      open(null);
+      onSearch(s.id === shown ? null : shown);
+    } catch (e) {
+      setErr(String((e as Error).message || e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const editing = form && form !== "new" ? form.edit : null;
+  const changed = editing ? text.trim() !== editing.brief.trim() : true;
+  return (
+    <>
+      <div className="mt-2 flex flex-wrap items-center gap-1.5" role="group" aria-label="Searches">
+        <button
+          onClick={() => onSearch(null)}
+          aria-pressed={list.all}
+          title="Every search's picks together"
+          className={`inline-flex items-center gap-1.5 h-7 pl-3 pr-2.5 rounded-full ${list.all ? "bg-surface text-foreground shadow-raised" : "bg-surface-sunken text-muted hover:text-foreground"}`}
+        >
+          All
+          <span className="min-w-4 text-center tabular-nums text-faint">{list.searches.reduce((n, s) => n + s.picks, 0)}</span>
+        </button>
+        {list.searches.map((s) => {
+          const on = s.id === shown;
+          return (
+            <div
+              key={s.id}
+              className={`group/chip inline-flex items-center h-7 rounded-full ${on ? "bg-surface text-foreground shadow-raised" : "bg-surface-sunken text-muted hover:text-foreground"}`}
+            >
+              <button
+                onClick={() => onSearch(s.id)}
+                aria-pressed={on}
+                title={s.brief}
+                className="h-full min-w-0 max-w-56 pl-3 pr-1.5 inline-flex items-center gap-1.5 rounded-l-full"
+              >
+                {s.reading && <Loader2 className="w-3 h-3 shrink-0 animate-spin" aria-label="Reading clips" />}
+                <span className="truncate">{s.title}</span>
+              </button>
+              {/* The count, swapped for the pen while the chip is hovered or focused
+                  (and on the shown chip where nothing hovers); both share one cell, so
+                  nothing moves. */}
+              <span className="grid h-full min-w-6 pr-2 place-items-center">
+                <span
+                  className={`[grid-area:1/1] tabular-nums text-faint group-hover/chip:invisible group-focus-within/chip:invisible ${on ? "[@media(hover:none)]:invisible" : ""}`}
+                >
+                  {s.picks}
+                </span>
+                <button
+                  onClick={() => open({ edit: s })}
+                  aria-label={`Edit the search ${s.title}`}
+                  title="Edit this search's prompt"
+                  className={`[grid-area:1/1] invisible grid place-items-center w-6 h-6 rounded-full text-muted hover:text-foreground group-hover/chip:visible group-focus-within/chip:visible ${on ? "[@media(hover:none)]:visible" : ""}`}
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                </button>
+              </span>
+            </div>
+          );
+        })}
+        <button
+          onClick={() => open(form === "new" ? null : "new")}
+          aria-expanded={form === "new"}
+          className="inline-flex items-center gap-1 h-7 pl-2.5 pr-3 rounded-full bg-surface-sunken text-muted hover:text-foreground"
+          title="Start another search. Every clip is read for it, and your other searches stay as they are."
+        >
+          <Plus className="w-3.5 h-3.5" /> Find more
+        </button>
+      </div>
+      {form && (
+        <div className={`${card} mt-2 p-3 max-w-2xl`}>
+          <label className="block text-fine text-muted mb-1" htmlFor="hl-search-brief">
+            {editing
+              ? "What is this search looking for? Every clip is read again against it; what you kept or dropped stays as it is."
+              : "What else are you looking for? Every clip is read for this new search, and your other searches stay as they are."}
+          </label>
+          <textarea
+            id="hl-search-brief"
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            rows={3}
+            placeholder={editing ? undefined : "e.g. Wipeouts and crashes, and the reactions after"}
+            className="field w-full mb-2"
+            autoFocus
+          />
+          {!editing && <WantedField id="hl-search-wanted" value={count} onChange={setCount} />}
+          {err && <p className="mb-2 text-fine text-danger">{err}</p>}
+          <div className="flex flex-wrap items-center gap-2">
+            <button onClick={submit} disabled={busy || !text.trim() || !changed || Number.isNaN(wanted)} className={btnPrimary}>
+              {busy ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : editing ? (
+                <RotateCcw className="w-4 h-4" />
+              ) : (
+                <Sparkles className="w-4 h-4" />
+              )}{" "}
+              {editing ? "Find again" : "Find highlights"}
+            </button>
+            <button onClick={() => open(null)} disabled={busy} className={btnGhost}>
+              Cancel
+            </button>
+            {editing &&
+              (confirming ? (
+                <span className="ml-auto inline-flex items-center gap-1 text-foreground">
+                  Delete “{editing.title}” and its picks?
+                  <button onClick={() => remove(editing)} disabled={busy} className={btnDanger}>
+                    Delete
+                  </button>
+                  <button onClick={() => setConfirming(false)} disabled={busy} className={btnGhost}>
+                    Keep
+                  </button>
+                </span>
+              ) : (
+                <button
+                  onClick={() => setConfirming(true)}
+                  disabled={busy}
+                  className={`${btnGhost} ml-auto`}
+                  title="Delete this search and its picks. Clips already on a timeline stay."
+                >
+                  <Trash2 className="w-3.5 h-3.5" /> Delete search
+                </button>
+              ))}
+          </div>
+        </div>
+      )}
+    </>
   );
 }
 
@@ -988,7 +1200,20 @@ function PickButtons({ pick, onPick, size = "row" }: { pick: Pick; onPick: (p: P
   );
 }
 
-function PickRow({ h, selected, onSelect, onPick }: { h: Highlight; selected: boolean; onSelect: () => void; onPick: (p: Pick) => void }) {
+function PickRow({
+  h,
+  search,
+  selected,
+  onSelect,
+  onPick,
+}: {
+  h: Highlight;
+  /** The title of the search that found it, when the list holds several. */
+  search?: string;
+  selected: boolean;
+  onSelect: () => void;
+  onPick: (p: Pick) => void;
+}) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (selected) ref.current?.scrollIntoView({ block: "nearest" });
@@ -1007,6 +1232,7 @@ function PickRow({ h, selected, onSelect, onPick }: { h: Highlight; selected: bo
           <div className="flex flex-wrap items-center gap-x-1.5 text-fine text-muted">
             <Stars n={h.score} />
             <span>{h.kind === "soundbite" ? "Soundbite" : "B-roll"}</span>
+            {search && <span className="truncate">· {search}</span>}
             {h.speaker && <span className="truncate">· {h.speaker}</span>}
             {h.pick === "keep" && <span className="text-success">· Kept</span>}
             {h.pick === "drop" && <span className="text-danger">· Dropped</span>}
@@ -1127,6 +1353,7 @@ function SkippedClips({
   count,
   clips,
   projectId,
+  searchId,
   onUsed,
 }: {
   open: boolean;
@@ -1134,6 +1361,7 @@ function SkippedClips({
   count: number;
   clips: SkippedClip[] | undefined;
   projectId: string;
+  searchId: string | null;
   onUsed: () => void;
 }) {
   const [busy, setBusy] = useState<string | null>(null);
@@ -1141,7 +1369,7 @@ function SkippedClips({
   const use = async (c: SkippedClip) => {
     setBusy(c.id);
     try {
-      await api.send("POST", `/api/projects/${projectId}/highlights/items`, { clip: c.id, kind: "broll", text: c.reason ? `Used anyway (${c.reason})` : "Used anyway" });
+      await api.send("POST", `/api/projects/${projectId}/highlights/items`, { clip: c.id, kind: "broll", text: c.reason ? `Used anyway (${c.reason})` : "Used anyway", search: searchId });
       onUsed();
     } finally {
       setBusy(null);
@@ -1184,11 +1412,13 @@ function SkippedClips({
 
 function ExportMenu({
   projectId,
+  searchId,
   counts,
   wanted,
   filters,
 }: {
   projectId: string;
+  searchId: string | null;
   counts: HighlightList["counts"];
   wanted: number | null;
   filters: Filters;
@@ -1200,6 +1430,7 @@ function ExportMenu({
   const n = pick === "best" ? counts.best : pick === "keep" ? counts.kept : counts.kept + counts.open;
   const href = (format: "xml" | "csv") => {
     const p = new URLSearchParams({ format, pick });
+    if (searchId) p.set("search", searchId);
     if (scope === "filtered") {
       if (filters.kind) p.set("kind", filters.kind);
       if (filters.min > 1) p.set("min_score", String(filters.min));

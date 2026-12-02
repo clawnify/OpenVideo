@@ -49,6 +49,7 @@ const page = (title, entries) => `<html><head><title>${title}</title></head><bod
 const fid = (s) => (s + "_".repeat(28)).slice(0, 28);
 
 const world = {
+  titlePrompts: [],
   drive: {},
   media: new Map(), // uid → { polls, name, deleted, pendingUpload }
   uploads: new Map(), // uid → { size, at, name, patches }: uploads opened on the media service
@@ -305,6 +306,12 @@ globalThis.fetch = async (input, init = {}) => {
   if (u.hostname === "openrouter.ai") {
     const body = JSON.parse(init.body);
     const prompt = body.messages[0].content;
+    // A search's title: kept apart, so the reading's prompts stay countable.
+    if (prompt.startsWith("Name a search")) {
+      world.titlePrompts.push(prompt);
+      const title = prompt.includes("other searches are titled") ? "Wipeouts" : "Booth sizzle";
+      return json(200, { choices: [{ message: { content: JSON.stringify({ title }) } }] });
+    }
     world.prompts.push(prompt);
     if (world.beforeModel) { const before = world.beforeModel; world.beforeModel = null; await before(); }
     if (world.modelRefusal) return new Response(world.modelRefusal.body, { status: world.modelRefusal.status });
@@ -772,14 +779,22 @@ const deliver = async () => {
 const logged = db.prepare("SELECT COUNT(*) AS n FROM project_footage WHERE project_id = ? AND status = 'ready' AND log_status = 'done'").get(pid).n;
 r = await call("GET", `/api/projects/${pid}/highlights`);
 assert.equal(r.data.asked, false);
+assert.deepEqual([r.data.search, r.data.searches], [null, []]);
+const projectBrief = db.prepare("SELECT brief FROM edit_projects WHERE id = ?").get(pid).brief;
 r = await call("POST", `/api/projects/${pid}/highlights`, { brief: "A 60 s sizzle of the booth" });
+const sid = r.data.search.id;
+assert.deepEqual([r.data.search.title, r.data.search.brief], ["A 60 s sizzle", "A 60 s sizzle of the booth"], "no key: the title is the prompt's first words");
 assert.equal(r.status, 202, JSON.stringify(r.data));
 assert.equal(r.data.paused, "finding highlights needs an OpenRouter key: add one in the dashboard's API Keys settings", "no key: says so");
 env.OPENROUTER_API_KEY = "or_test";
 r = await call("POST", `/api/projects/${pid}/highlights`, {});
 assert.equal(r.data.pending, logged, JSON.stringify(r.data));
 assert.equal(r.data.paused, null);
-assert.equal(db.prepare("SELECT brief FROM edit_projects WHERE id = ?").get(pid).brief, "A 60 s sizzle of the booth", "the brief was kept");
+assert.equal(r.data.search.id, sid, "no prompt: the latest search");
+assert.equal(db.prepare("SELECT brief FROM edit_projects WHERE id = ?").get(pid).brief, projectBrief, "the project's brief is the editor's: a search never writes it");
+// Reads of one search's clips, by clip name.
+const readOf = (name, search = sid) => db.prepare("SELECT sc.status, sc.error, sc.skip_reason FROM search_clips sc JOIN project_footage f ON f.id = sc.footage_id WHERE sc.search_id = ? AND f.project_id = ? AND f.name = ?").get(search, pid, name);
+const setRead = (name, status) => db.prepare("UPDATE search_clips SET status = ? WHERE search_id = ? AND footage_id = (SELECT id FROM project_footage WHERE project_id = ? AND name = ?)").run(status, sid, pid, name);
 r = await call("GET", `/api/projects/${pid}/highlights`);
 assert.equal(world.prompts.length, 0, "a read never calls the model");
 assert.equal(r.data.clips.pending, logged);
@@ -823,7 +838,7 @@ console.log("11b ok: keep, drop, refusals, a person's own pick, filters");
 let res = await app.request(`https://open-video.apps.clawnify.com/api/projects/${pid}/highlights/export?format=csv`, {}, env, ctx);
 assert.equal(res.status, 200);
 assert.match(res.headers.get("content-type"), /text\/csv/);
-assert.match(res.headers.get("content-disposition"), /attachment; filename="Day 1 highlights.csv"/);
+assert.match(res.headers.get("content-disposition"), /attachment; filename="Day 1 - A 60 s sizzle.csv"/, "a file per search, named by its title");
 let csv = (await res.text()).replace(/^\uFEFF/, "").trim().split("\r\n");
 const total = db.prepare("SELECT COUNT(*) AS n FROM footage_highlights WHERE project_id = ? AND (pick IS NULL OR pick = 'keep')").get(pid).n;
 assert.equal(csv.length, total + 1, "a header and every pick not dropped");
@@ -870,9 +885,11 @@ console.log("11d ok: finding again keeps a person's calls, tells the model about
   const picksBefore = db.prepare("SELECT COUNT(*) AS n FROM footage_highlights WHERE project_id = ?").get(pid).n;
   r = await call("POST", `/api/projects/${pid}/highlights`, { again: true });
   assert.ok(r.data.pending > 0);
-  const fresh = db.prepare("SELECT id FROM project_footage WHERE project_id = ? AND highlights_status = 'waiting' LIMIT 1").get(pid).id;
+  // A clip to make "never read": none of its picks reviewed, so no call is lost.
+  const fresh = db.prepare(`SELECT sc.footage_id AS id FROM search_clips sc WHERE sc.search_id = ? AND sc.status = 'waiting'
+    AND NOT EXISTS (SELECT 1 FROM footage_highlights h WHERE h.footage_id = sc.footage_id AND h.pick IS NOT NULL) LIMIT 1`).get(sid).id;
   db.prepare("DELETE FROM footage_highlights WHERE footage_id = ?").run(fresh);
-  db.prepare("UPDATE project_footage SET skip_reason = NULL WHERE id = ?").run(fresh);
+  db.prepare("UPDATE search_clips SET skip_reason = NULL WHERE footage_id = ?").run(fresh);
   const prompts = world.prompts.length;
   r = await call("POST", `/api/projects/${pid}/highlights/stop`, {});
   assert.equal(r.status, 200, JSON.stringify(r.data));
@@ -885,7 +902,7 @@ console.log("11d ok: finding again keeps a person's calls, tells the model about
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM footage_highlights WHERE project_id = ?").get(pid).n <= picksBefore, true, "nothing new was found");
   await deliver();
   assert.equal(world.prompts.length, prompts, "stopped: a delivery reads nothing");
-  assert.equal(db.prepare("SELECT highlights_status FROM project_footage WHERE id = ?").get(fresh).highlights_status, null, "stopped: the clip doesn't rejoin");
+  assert.equal(db.prepare("SELECT status FROM search_clips WHERE search_id = ? AND footage_id = ?").get(sid, fresh), undefined, "stopped: the clip doesn't rejoin");
   r = await call("GET", `/api/projects/${pid}/highlights`);
   const waitingNow = r.data.clips.not_asked;
   assert.ok(waitingNow >= 1, "the stopped clip, and any logged since, wait");
@@ -905,34 +922,34 @@ console.log("11d ok: finding again keeps a person's calls, tells the model about
 // A busy model puts clips back in line; a refusal fails them with the reason;
 // retry puts the failed back in line.
 // (B_0001 was deleted from the project in 5: a ready clip is the one to use.)
-const target = db.prepare("SELECT name FROM project_footage WHERE project_id = ? AND status = 'ready' AND highlights_status = 'done' ORDER BY name LIMIT 1").get(pid).name;
-db.prepare("UPDATE project_footage SET highlights_status = 'waiting' WHERE project_id = ? AND name = ?").run(pid, target);
+const target = db.prepare("SELECT f.name FROM project_footage f JOIN search_clips sc ON sc.footage_id = f.id WHERE sc.search_id = ? AND f.status = 'ready' AND sc.status = 'done' ORDER BY f.name LIMIT 1").get(sid).name;
+setRead(target, "waiting");
 world.modelRefusal = { status: 429, body: "rate limited" };
 d = await deliver();
-assert.equal(db.prepare("SELECT highlights_status FROM project_footage WHERE project_id = ? AND name = ?").get(pid, target).highlights_status, "waiting");
+assert.equal(readOf(target).status, "waiting");
 assert.ok(d.next_step_at, "another step is booked");
 world.modelRefusal = { status: 400, body: "context too long" };
 d = await deliver();
-const failed = db.prepare("SELECT highlights_status, highlights_error FROM project_footage WHERE project_id = ? AND name = ?").get(pid, target);
-assert.equal(failed.highlights_status, "failed");
-assert.match(failed.highlights_error, /context too long/);
+const failed = readOf(target);
+assert.equal(failed.status, "failed");
+assert.match(failed.error, /context too long/);
 world.modelRefusal = null;
 r = await call("POST", `/api/projects/${pid}/highlights`, {});
-const wasFailed = db.prepare("SELECT COUNT(*) AS n FROM project_footage WHERE project_id = ? AND highlights_status = 'waiting'").get(pid).n;
+const wasFailed = db.prepare("SELECT COUNT(*) AS n FROM search_clips WHERE search_id = ? AND status = 'waiting'").get(sid).n;
 assert.ok(r.data.pending >= 1 && r.data.pending === wasFailed, "retry puts every failed clip of the batch back in line");
 d = await deliver();
-assert.equal(db.prepare("SELECT highlights_status FROM project_footage WHERE project_id = ? AND name = ?").get(pid, target).highlights_status, "done");
+assert.equal(readOf(target).status, "done");
 console.log("11e ok: busy model waits, a refusal fails with its reason, retry");
 
 // A clip logged after highlights were asked for joins in by itself.
 setDrive([fileEntry(fid("b3"), "B_0003.MP4"), fileEntry(fid("b5"), "B_0005.MP4"), fileEntry(fid("b4"), "B_0004.MP4"), fileEntry(fid("b6"), "B_0006.MP4")]);
 await call("POST", `/api/projects/${pid}/footage/sync`);
-const b6 = () => db.prepare("SELECT log_status, highlights_status FROM project_footage WHERE project_id = ? AND name = 'B_0006.MP4'").get(pid);
+const b6 = () => ({ ...db.prepare("SELECT log_status FROM project_footage WHERE project_id = ? AND name = 'B_0006.MP4'").get(pid), highlights_status: readOf("B_0006.MP4")?.status ?? null });
 for (let i = 0; i < 10 && b6().log_status !== "done"; i++) f = await statuses();
 assert.equal(b6().log_status, "done");
 assert.equal(b6().highlights_status, null, "not read until a delivery");
 d = await deliver();
-assert.equal(db.prepare("SELECT highlights_status FROM project_footage WHERE project_id = ? AND name = 'B_0006.MP4'").get(pid).highlights_status, "done");
+assert.equal(readOf("B_0006.MP4").status, "done");
 console.log("11f ok: a clip logged later is read by itself");
 
 // A clip a fraction of a second long is logged as too short, without an
@@ -1023,7 +1040,7 @@ console.log("11g ok: a clip under a second is logged as too short, without an an
   r = await call("PUT", `/api/projects/${pid}/highlights/wanted`, { wanted });
   d = await deliver();
   assert.ok(d.next_step_at, "busy: another step is booked");
-  assert.equal(db.prepare("SELECT highlights_rank_status FROM edit_projects WHERE id = ?").get(pid).highlights_rank_status, "waiting");
+  assert.equal(db.prepare("SELECT rank_status FROM highlight_searches WHERE id = ?").get(sid).rank_status, "waiting");
   world.modelRefusal = { status: 400, body: "context too long" };
   d = await deliver();
   r = await call("GET", `/api/projects/${pid}/highlights?pick=best`);
@@ -1041,14 +1058,14 @@ console.log("11g ok: a clip under a second is logged as too short, without an an
   // Footage still coming in: new picks wait to be ordered again for a while,
   // and a number a person sets never waits.
   db.prepare("INSERT INTO project_footage (project_id, drive_file_id, name, folder, status, retry_at) VALUES (?, 'coming_file_000000000000000', 'LATE.MP4', 'Day 1/Cam B', 'waiting', '2099-01-01T00:00:00Z')").run(pid);
-  const reread = db.prepare("SELECT name FROM project_footage WHERE project_id = ? AND status = 'ready' AND highlights_status = 'done' AND skip_reason IS NULL ORDER BY name LIMIT 1").get(pid).name;
-  db.prepare("UPDATE project_footage SET highlights_status = 'waiting' WHERE project_id = ? AND name = ?").run(pid, reread);
+  const reread = db.prepare("SELECT f.name FROM project_footage f JOIN search_clips sc ON sc.footage_id = f.id WHERE sc.search_id = ? AND f.status = 'ready' AND sc.status = 'done' AND sc.skip_reason IS NULL ORDER BY f.name LIMIT 1").get(sid).name;
+  setRead(reread, "waiting");
   const n = rankings();
   d = await deliver();
   assert.equal(rankings(), n, "new picks while footage is coming: not ordered again at once");
   r = await call("GET", `/api/projects/${pid}/highlights`);
   assert.deepEqual([r.data.ranking.status, r.data.ranking.due], ["waiting", false]);
-  db.prepare("UPDATE edit_projects SET highlights_rank_at = datetime('now', '-16 minutes') WHERE id = ?").run(pid);
+  db.prepare("UPDATE highlight_searches SET rank_at = datetime('now', '-16 minutes') WHERE id = ?").run(sid);
   d = await deliver();
   assert.equal(rankings(), n + 1, "but again after a while");
   r = await call("PUT", `/api/projects/${pid}/highlights/wanted`, { wanted: wanted + 2 });
@@ -1062,6 +1079,83 @@ console.log("11g ok: a clip under a second is logged as too short, without an an
   assert.equal(r.data.highlights.length, r.data.counts.total - r.data.counts.dropped, "no number: best is everything not dropped");
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM footage_highlights WHERE project_id = ? AND rank IS NOT NULL").get(pid).n, 0);
   console.log("11h4 ok: while footage comes in the order waits a while, a person's number never; no number, no best");
+}
+
+// Searches: Find more starts a second search with its own title, picks,
+// number and reading, and the first stays as it was; the same prompt again is
+// the same search; a new prompt rewrites one search; deleting one leaves the
+// other. No search ever writes the project's brief.
+{
+  const firstPicks = db.prepare("SELECT id, pick FROM footage_highlights WHERE search_id = ? ORDER BY id").all(sid);
+  const before = world.prompts.length;
+  r = await call("POST", `/api/projects/${pid}/highlights`, { brief: "Wipeouts and crashes", wanted: 2 });
+  assert.equal(r.status, 202, JSON.stringify(r.data));
+  const sid2 = r.data.search.id;
+  assert.notEqual(sid2, sid, "a new prompt is a new search");
+  assert.equal(r.data.search.title, "Wipeouts");
+  assert.match(world.titlePrompts.at(-1), /other searches are titled: "A 60 s sizzle"/, "the title is written knowing the others");
+  r = await call("POST", `/api/projects/${pid}/highlights`, { brief: "Wipeouts and crashes" });
+  assert.equal(r.data.search.id, sid2, "the same prompt again is the same search");
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM highlight_searches WHERE project_id = ?").get(pid).n, 2);
+  r = await call("GET", `/api/projects/${pid}/highlights`);
+  assert.equal(r.data.search.id, sid2, "no search named: the latest");
+  assert.deepEqual(r.data.searches.map((s) => s.title), ["A 60 s sizzle", "Wipeouts"], "oldest first");
+  assert.ok(r.data.searches[1].reading && !r.data.searches[0].reading);
+  assert.equal(r.data.highlights.length, 0, "its picks only, and it has none yet");
+  assert.equal(r.data.wanted, 2);
+  await deliver();
+  assert.ok(world.prompts.slice(before).some((p) => p.includes("Wipeouts and crashes")), "the clips are read for the new prompt");
+  r = await call("GET", `/api/projects/${pid}/highlights?pick=all`);
+  assert.ok(r.data.highlights.length > 0 && r.data.highlights.every((h) => h.pick === null), "its own picks, none reviewed");
+  assert.equal(r.data.searches[1].reading, false);
+  assert.deepEqual(db.prepare("SELECT id, pick FROM footage_highlights WHERE search_id = ? ORDER BY id").all(sid), firstPicks, "the first search's picks and calls are untouched");
+  r = await call("GET", `/api/projects/${pid}/highlights?search=${sid}`);
+  assert.deepEqual([r.data.search.id, r.data.wanted], [sid, null], "each search keeps its own number");
+  assert.equal(r.data.highlights.length, firstPicks.length);
+  assert.equal((await call("GET", `/api/projects/${pid}/highlights?search=nope`)).status, 404);
+  // A moment only this search has (one both found is one shared entry, named
+  // by the search that found it first).
+  const wipeClip = db.prepare("SELECT footage_id FROM search_clips WHERE search_id = ? AND status = 'done' AND skip_reason IS NULL LIMIT 1").get(sid2).footage_id;
+  r = await call("POST", `/api/projects/${pid}/highlights/items`, { search: sid2, clip: wipeClip, start: 41, end: 44, text: "Board lands upside down" });
+  assert.equal(r.status, 201, JSON.stringify(r.data));
+  assert.equal(db.prepare("SELECT search_id FROM footage_highlights WHERE id = ?").get(r.data.id).search_id, sid2, "a person's pick goes in the search it was added to");
+  // All: every search's picks together, each naming its search.
+  r = await call("GET", `/api/projects/${pid}/highlights?search=all&pick=all&limit=1000`);
+  assert.deepEqual([r.data.all, r.data.search, r.data.wanted, r.data.ranking], [true, null, null, null]);
+  const everyPick = db.prepare("SELECT COUNT(*) AS n FROM footage_highlights h JOIN project_footage f ON f.id = h.footage_id WHERE h.project_id = ? AND f.status != 'removed'").get(pid).n;
+  assert.equal(r.data.highlights.length, everyPick, "every search's picks");
+  assert.equal(r.data.counts.total, r.data.searches.reduce((n, s) => n + s.picks, 0), "All counts what the chips add up to");
+  assert.deepEqual(new Set(r.data.highlights.map((h) => h.search)), new Set([sid, sid2]), "each pick names its search");
+  r = await call("GET", `/api/projects/${pid}/highlights?search=all&pick=best`);
+  assert.ok(r.data.highlights.every((h) => h.pick !== "drop"), "no best across searches: everything not dropped");
+  res = await app.request(`https://open-video.apps.clawnify.com/api/projects/${pid}/highlights/export?format=csv&search=all`, {}, env, ctx);
+  assert.match(res.headers.get("content-disposition"), /filename="Day 1 - All highlights.csv"/);
+  const notDropped = db.prepare("SELECT COUNT(*) AS n FROM footage_highlights h JOIN project_footage f ON f.id = h.footage_id WHERE h.project_id = ? AND f.status != 'removed' AND (h.pick IS NULL OR h.pick = 'keep')").get(pid).n;
+  assert.equal((await res.text()).replace(/^\uFEFF/, "").trim().split("\r\n").length, notDropped + 1, "the export of All takes every search's picks");
+  const shared = (await call("GET", "/api/highlights?search=upside down")).data.items;
+  assert.deepEqual(shared.map((h) => h.search_title), ["Wipeouts"], "the shared page names the search that found it");
+  assert.ok((await call("GET", "/api/highlights?search=wipeouts")).data.items.length >= 1, "and finds it by that name");
+
+  // A new prompt for one search: a new title, every clip read again for it.
+  r = await call("POST", `/api/projects/${pid}/highlights`, { search: sid2, brief: "Falls into the water" });
+  assert.equal(r.data.search.id, sid2);
+  assert.equal(r.data.search.title, "Wipeouts", "rewritten (the stub answers the same title)");
+  assert.equal(r.data.pending, (await call("GET", `/api/projects/${pid}/highlights?search=${sid2}`)).data.clips.logged, "every clip waits again");
+  assert.equal((await call("POST", `/api/projects/${pid}/highlights/stop`, { search: sid2 })).status, 200);
+  assert.equal(db.prepare("SELECT stopped_at IS NULL AS on_ FROM highlight_searches WHERE id = ?").get(sid).on_, 1, "stopping one leaves the other");
+  res = await app.request(`https://open-video.apps.clawnify.com/api/projects/${pid}/highlights/export?format=csv&search=${sid2}`, {}, env, ctx);
+  assert.match(res.headers.get("content-disposition"), /filename="Day 1 - Wipeouts.csv"/);
+
+  // Deleting a search: its picks and reading go, the other stays.
+  r = await call("DELETE", `/api/projects/${pid}/highlights/searches/${sid2}`);
+  assert.equal(r.status, 200);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM footage_highlights WHERE search_id = ?").get(sid2).n, 0);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM search_clips WHERE search_id = ?").get(sid2).n, 0);
+  r = await call("GET", `/api/projects/${pid}/highlights`);
+  assert.deepEqual([r.data.search.id, r.data.searches.length], [sid, 1], "the latest is the first again");
+  assert.equal((await call("DELETE", `/api/projects/${pid}/highlights/searches/${sid2}`)).status, 404);
+  assert.equal(db.prepare("SELECT brief FROM edit_projects WHERE id = ?").get(pid).brief, projectBrief, "no search wrote the project's brief");
+  console.log("11i ok: Find more is a second search beside the first, titled knowing it; All lists and exports both; same prompt, same search; a new prompt rereads one search; delete leaves the other");
 }
 
 // 10. Project deletion preserves shared Highlights; unshared media still
@@ -1650,7 +1744,9 @@ console.log("ALL OK");
   const projectA = (await call('POST', '/api/projects', { name: 'Library A' })).data.id;
   const projectB = (await call('POST', '/api/projects', { name: 'Library B' })).data.id;
   const attach = (p, a = assetId) => call('POST', `/api/projects/${p}/footage/assets`, { asset_id: a });
-  const row = (p) => db.prepare("SELECT * FROM project_footage WHERE project_id = ? AND source_kind = 'library'").get(p);
+  // The clip, with how far the project's searches have read it (null: not yet).
+  const row = (p) => db.prepare(`SELECT f.*, (SELECT MIN(sc.status) FROM search_clips sc WHERE sc.footage_id = f.id) AS highlights_status
+    FROM project_footage f WHERE f.project_id = ? AND f.source_kind = 'library'`).get(p);
   const delivery = async (p) => {
     const body = JSON.stringify({ project_id: p });
     const response = await app.request('https://open-video.apps.clawnify.com/api/footage/step', { method: 'POST', headers: { 'content-type': 'application/json', ...(await signed(body)) }, body }, env, ctx);
@@ -1857,4 +1953,34 @@ console.log("ALL OK");
   await call("DELETE", `/api/assets/originals/${r.data.id}?upload_id=${r.data.upload_id}`);
   assert.equal(world.originals.get(r.data.id).abandoned, r.data.upload_id);
   console.log("17 ok: a video above 1080p uploads as its original and joins the library");
+}
+
+// 19. Highlights from before searches: each project that asked moves into one
+// search with the project's id, once, with its prompt, number, picks, calls
+// and how far each clip was read. The project's brief stays.
+{
+  const old = storage();
+  const app2 = await fresh();
+  const env2 = { ...env, STORAGE: old.binding };
+  delete env2.OPENROUTER_API_KEY;
+  // As a build that skipped schema.sql's new tables leaves it.
+  old.db.exec("DROP TABLE highlight_searches; DROP TABLE search_clips; DROP INDEX idx_footage_highlights_search; ALTER TABLE footage_highlights DROP COLUMN search_id;");
+  old.db.prepare("INSERT INTO edit_projects (id, name, edl, brief, highlights_at, highlights_wanted, highlights_rank_status) VALUES ('oldp', 'Old', '{}', 'Kite trip: the best jumps', datetime('now'), 3, 'done')").run();
+  old.db.prepare("INSERT INTO project_footage (id, project_id, drive_file_id, name, status, log_status, highlights_status) VALUES ('of1', 'oldp', 'd1', 'A.MP4', 'ready', 'done', 'done')").run();
+  old.db.prepare("INSERT INTO project_footage (id, project_id, drive_file_id, name, status, log_status, highlights_status, skip_reason) VALUES ('of2', 'oldp', 'd2', 'B.MP4', 'ready', 'done', 'done', 'out of focus')").run();
+  old.db.prepare("INSERT INTO footage_highlights (id, project_id, footage_id, kind, src_in, src_out, text, pick) VALUES ('oh1', 'oldp', 'of1', 'broll', 1, 4, 'A big jump', 'keep'), ('oh2', 'oldp', 'of1', 'broll', 6, 9, 'A fall', NULL)").run();
+  const res2 = await app2.request("https://open-video.apps.clawnify.com/api/projects/oldp/highlights?skipped=1", {}, env2, ctx);
+  const moved = await res2.json();
+  assert.equal(res2.status, 200, JSON.stringify(moved));
+  assert.deepEqual(moved.searches.map((s) => [s.id, s.title, s.brief]), [["oldp", "Kite trip the best", "Kite trip: the best jumps"]]);
+  assert.deepEqual([moved.wanted, moved.clips.done, moved.clips.skipped, moved.clips.pending, moved.highlights.length], [3, 2, 1, 0, 2]);
+  assert.deepEqual(moved.skipped.map((c) => c.reason), ["out of focus"]);
+  assert.equal(moved.highlights.find((h) => h.id === "oh1").pick, "keep", "a person's calls move with it");
+  assert.equal(old.db.prepare("SELECT brief FROM edit_projects WHERE id = 'oldp'").get().brief, "Kite trip: the best jumps");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(old.db.prepare("SELECT title FROM highlight_searches WHERE id = 'oldp'").get().title, "Kite trip the best", "the moved search gets its title, once");
+  // Asking again before the move is marked done would be safe; after it, nothing moves twice.
+  await app2.request("https://open-video.apps.clawnify.com/api/projects/oldp/highlights", {}, env2, ctx);
+  assert.equal(old.db.prepare("SELECT COUNT(*) AS n FROM highlight_searches").get().n, 1);
+  console.log("19 ok: highlights from before searches move into one search, with their calls, creating the tables when a build didn't; the project's brief stays");
 }

@@ -54,8 +54,10 @@ export interface InstructHighlight {
   speaker: string;
   score: number;
   kept: boolean;
-  /** One of the best the project asked for a number of (src/server/highlights.ts). */
+  /** One of the best its search asked for a number of (src/server/highlights.ts). */
   best?: boolean;
+  /** The title of the search that found it, or a person added it to. */
+  search?: string;
 }
 
 export interface InstructFailure {
@@ -667,12 +669,17 @@ const MAX_LISTED = 120;
 
 function describeHighlights(list: InstructHighlight[]): string {
   if (!list.length) return "";
+  // With several searches, each line names the one it came from, so the cut
+  // can follow what the person asked for ("the wipeouts").
+  const named = new Set(list.map((h) => h.search ?? "")).size > 1;
   const lines = list.slice(0, MAX_LISTED).map((h) => {
     const what = h.kind === "soundbite" ? `${h.speaker ? `${h.speaker}: ` : ""}"${h.text.slice(0, 160)}"` : h.text.slice(0, 120);
-    return `  ${h.id}: ${h.kind}, score ${h.score}${h.kept ? ", kept" : ""}${h.best ? ", best" : ""}, ${(h.end - h.start).toFixed(1)}s, ${what}`;
+    const from = named && h.search ? `, from "${h.search}"` : "";
+    return `  ${h.id}: ${h.kind}, score ${h.score}${h.kept ? ", kept" : ""}${h.best ? ", best" : ""}${from}, ${(h.end - h.start).toFixed(1)}s, ${what}`;
   });
   const best = list.some((h) => h.best) ? "; best means one of the best set the person asked for" : "";
-  return `\n\nHighlights from the footage (picked and scored from every clip; kept means a person chose it${best}):\n${lines.join("\n")}`;
+  const searches = named ? "; each names the search that found it" : "";
+  return `\n\nHighlights from the footage (picked and scored from every clip; kept means a person chose it${best}${searches}):\n${lines.join("\n")}`;
 }
 
 function describeVideos(list: InstructVideo[]): string {
