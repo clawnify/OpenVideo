@@ -22,11 +22,13 @@ libraryHighlights.use("*", async (_, next) => { await backfillHighlights(); awai
 libraryHighlights.get("/", async (c) => {
   const search = (c.req.query("search") ?? "").trim().slice(0, 200);
   const offset = Math.max(0, Math.min(1000000, Number.parseInt(c.req.query("offset") ?? "0") || 0));
+  // Each pick names the search that found it, while that search exists.
   const rows = await query(`SELECT h.*, a.name, a.key, a.content_type, a.size, a.duration, a.media_uid,
-      p.name AS project_name FROM library_highlights h JOIN assets a ON a.id = h.asset_id
+      p.name AS project_name, NULLIF(s.title, '') AS search_title FROM library_highlights h JOIN assets a ON a.id = h.asset_id
       LEFT JOIN edit_projects p ON p.id = h.source_project_id
+      LEFT JOIN footage_highlights fh ON fh.id = h.id LEFT JOIN highlight_searches s ON s.id = fh.search_id
     WHERE h.deleted_at IS NULL AND a.deleting = 0
-      AND (? = '' OR instr(lower(h.text || ' ' || h.speaker || ' ' || a.name), lower(?)) > 0)
+      AND (? = '' OR instr(lower(h.text || ' ' || h.speaker || ' ' || a.name || ' ' || COALESCE(s.title, '')), lower(?)) > 0)
     ORDER BY h.created_at DESC, h.id DESC LIMIT 49 OFFSET ?`, [search, search, offset]);
   return c.json({ items: rows.slice(0, 48), next_offset: rows.length > 48 ? offset + 48 : null });
 });

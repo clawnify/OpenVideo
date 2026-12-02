@@ -8,6 +8,8 @@ export interface LibraryHighlight {
   src_in: number; src_out: number; text: string; speaker: string;
   name: string; key: string; content_type: string; size: number;
   duration: number; media_uid: string | null; project_name: string | null;
+  /** The search that found it, while that search exists. */
+  search_title?: string | null;
 }
 export const highlightAsset = (h: LibraryHighlight): Asset => ({ ...h, id: h.asset_id });
 const time = (t: number) => `${Math.floor(t / 60)}:${(t % 60).toFixed(1).padStart(4, "0")}`;
@@ -91,7 +93,7 @@ export function SharedHighlights({ onAdd, navigate }: {
         <div className="p-3 space-y-2">
           <p className="text-body-sm line-clamp-3">{h.text || h.name}</p>
           <p className="text-fine text-muted truncate">{h.speaker || h.name}</p>
-          <p className="text-fine text-muted tabular-nums">{time(h.src_in)}–{time(h.src_out)} · {h.kind === "soundbite" ? "Soundbite" : "B-roll"}</p>
+          <p className="text-fine text-muted tabular-nums">{time(h.src_in)}–{time(h.src_out)} · {h.kind === "soundbite" ? "Soundbite" : "B-roll"}{h.search_title ? ` · ${h.search_title}` : ""}</p>
           {onAdd ? <button className={`${btnSecondary} w-full`} onClick={() => onAdd(h)}><Plus className="w-4 h-4" /> Add to timeline</button>
           : <div className="flex items-center justify-between gap-2">
             <label className="text-body-sm flex items-center gap-2"><input type="checkbox" checked={selected.has(h.id)} disabled={creating || (!selected.has(h.id) && selected.size >= 12)} onChange={e => setSelected(prev => { const next = new Set(prev); e.target.checked ? next.add(h.id) : next.delete(h.id); return next; })} /> Select clip</label>

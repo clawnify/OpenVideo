@@ -80,7 +80,7 @@ project analysis or timelines still use it.
    exists. It references the original video, without copying or moving it.
    Only ready videos uploaded through the editor or imported from Drive are
    supported; older storage-only videos remain editable on the timeline.
-3. Ask for highlights against the project's brief as below. Preparation and
+3. Ask for highlights as below: each prompt is a search of its own. Preparation and
    analysis run in the background; selections are separate in each project.
 4. To stop using a library video for Highlights, delete its reference with
    `DELETE /api/projects/{id}/footage/assets/{assetId}`. This removes that
@@ -157,28 +157,49 @@ them. Then add titles, music and transitions as usual.
 
 Rather than read every log yourself, ask for the project's **highlights**: for
 every logged clip, whether it is worth an editor's time (and why not, when it
-isn't) and the parts to cut from, each with a 1 to 5 score against the brief
-and the reason. They are read from the logs and transcripts in the background,
-a folder at a time, and clips logged later join by themselves.
+isn't) and the parts to cut from, each with a 1 to 5 score against what was
+asked for and the reason. They are read from the logs and transcripts in the
+background, a folder at a time, and clips logged later join by themselves.
+
+Each prompt is a **search**, saved with a short title written from it ("Clean
+landings", "Wipeouts"), with its own picks, number and order. A project has
+any number: a new prompt starts a new search and leaves the others as they
+are, so "the wipeouts as well" is a second search, not a rewrite of the
+first. The same prompt again returns the search it made. A search's prompt
+never changes the project's `brief`, which stays the video's purpose for the
+editor and `/instruct`.
 
 ```
-POST  /api/projects/{id}/highlights          { "brief"?: "…", "again"?: true, "wanted"?: 25 }
-PUT   /api/projects/{id}/highlights/wanted   { "wanted": 25 | null }   how many; nothing is read again
-POST  /api/projects/{id}/highlights/stop     stop reading; picks so far stay, asking again resumes
-GET   /api/projects/{id}/highlights          best first, 100 a page (limit up to 1000, offset)
-      &kind=soundbite|broll  &min_score=2..5  &folder=Day 1/Cam B
-      &pick=best|open|keep|drop|not_dropped|all   &sort=score|clip  &skipped=1
-PATCH /api/projects/{id}/highlights/{hid}    { "pick"?: "keep"|"drop"|null, "start"?, "end"?, "speaker"?, "text"? }
-POST  /api/projects/{id}/highlights/items    { "clip": "<clipId>", "start"?, "end"?, "kind"?, "text"? }
-GET   /api/projects/{id}/highlights/export?format=csv|xml&pick=best|keep|not_dropped&root=&fps=
+POST   /api/projects/{id}/highlights          { "brief"?: "…", "search"?: "<searchId>", "again"?: true, "wanted"?: 25 }
+                                              → { search: { id, title, brief }, pending }
+PUT    /api/projects/{id}/highlights/wanted   { "wanted": 25 | null, "search"? }   how many; nothing is read again
+POST   /api/projects/{id}/highlights/stop     { "search"? }  stop reading; picks so far stay, asking again resumes
+DELETE /api/projects/{id}/highlights/searches/{searchId}   a search and its picks; timelines keep their clips
+GET    /api/projects/{id}/highlights          best first, 100 a page (limit up to 1000, offset)
+       &search=<searchId>|all  &kind=soundbite|broll  &min_score=2..5  &folder=Day 1/Cam B
+       &pick=best|open|keep|drop|not_dropped|all   &sort=score|clip  &skipped=1
+PATCH  /api/projects/{id}/highlights/{hid}    { "pick"?: "keep"|"drop"|null, "start"?, "end"?, "speaker"?, "text"? }
+POST   /api/projects/{id}/highlights/items    { "clip": "<clipId>", "start"?, "end"?, "kind"?, "text"?, "search"? }
+GET    /api/projects/{id}/highlights/export?search=&format=csv|xml&pick=best|keep|not_dropped&root=&fps=
 ```
 
-`wanted` is how many highlights the video wants (1 to 200; null, the default:
-every pick worth a look). Write the number there, never in the brief: each
+`POST` with a `brief` and no `search` starts a search (the first one, with no
+`brief`, starts from the project's brief). With `search`, a new `brief`
+changes that search's prompt and title and reads every clip again; without
+one it reads the clips the search hasn't (and failed ones), and resumes it if
+it was stopped. Everything else that names no `search` means the latest.
+`GET` lists one search's picks and returns `searches: [{ id, title, brief,
+picks, reading }]` (oldest first) and `search`, the one listed. `search=all`
+lists every search's picks together (`all: true`, `search: null`), each with
+its `search` id; a moment two searches found is in both. The export takes
+`search=all` too.
+
+`wanted` is how many highlights a search wants (1 to 200; null, the default:
+every pick worth a look). Write the number there, never in the prompt: each
 reading sees a dozen clips, so a count in the brief only holds for each dozen.
 With a number, every clip is still read, then one more model call goes over
-all the picks and puts them in order for the brief: the best set of that many
-first (the mix the brief asks for, one clip may give most of it, never the
+the search's picks and puts them in order for its prompt: the best set of that many
+first (the mix the prompt asks for, one clip may give most of it, never the
 same moment twice), then stand-ins. `pick=best` lists that set, best scored
 first (or by clip with `sort=clip`): kept picks count first toward the number
 (when more are kept than wanted, the best of them), then the model's choice.
@@ -187,9 +208,11 @@ most every 15 minutes while footage is still coming in. The list says where it
 stands: `wanted`, `counts.best`, and `ranking: { status: waiting | running |
 done | failed, error, due }`.
 
-`again` reads every clip again; what a person kept or dropped stays as it is,
-and each reading learns from those calls (the latest 15 kept and 15 dropped)
-beside the brief. A `PATCH` with `pick` is how you teach it.
+`again` reads every clip again for the search; what a person kept or dropped
+stays as it is, and each reading learns from that search's calls (the latest
+15 kept and 15 dropped) beside its prompt. A `PATCH` with `pick` is how you
+teach it. Each new search reads every clip once, so a project with five
+searches costs five readings of each clip: delete a search no longer needed.
 A soundbite's `speaker` is who says it as the clip's log describes them; it
 names a person only when the clip itself does (said, shown or logged), so
 correct it with the person's name and title when you know them.
@@ -209,8 +232,9 @@ set Project Settings > Conform Options > Use Timecode to "From the source clip
 frame count" before importing. `format=csv` is the same list as a sheet, with
 each file's Drive link.
 
-`POST /api/projects/{id}/instruct` sees the highlights too: "make a 60 second
-cut from the kept soundbites" places them with its `add_highlight` operation.
+`POST /api/projects/{id}/instruct` sees the highlights too, from every search,
+each named by its search's title: "make a 60 second cut from the kept
+wipeouts" places them with its `add_highlight` operation.
 
 `/instruct` also sees the videos that are not in the cut yet: this project's
 footage first, then the library, newest first (40 at most). "Make a 30 second
@@ -368,10 +392,11 @@ in line, and asks Drive again now for the clips waiting on it. `DELETE /api/proj
 | POST | `/api/projects/{id}/footage/folders` | `{ url, language? }` adds a Drive folder shared with the link |
 | POST | `/api/projects/{id}/footage/sync` | Takes in files added to the folders since → `{ added }` |
 | POST | `/api/projects/{id}/footage/retry` | Puts failed imports and logs back in line → `{ imports, logs }` |
-| POST | `/api/projects/{id}/highlights` | Find the footage's highlights `{ brief?, again?, wanted? }` (in the background) |
-| PUT  | `/api/projects/{id}/highlights/wanted` | How many highlights `{ wanted: 1..200 \| null }`: the best that many are chosen from all the picks |
-| POST | `/api/projects/{id}/highlights/stop` | Stop reading: clips in line go back, later clips wait until asked again |
-| GET  | `/api/projects/{id}/highlights` | The highlights, best first, filtered and paged → `{ clips, counts, highlights, next_offset, paused }` |
+| POST | `/api/projects/{id}/highlights` | Find highlights as a search `{ brief?, search?, again?, wanted? }` (in the background) |
+| PUT  | `/api/projects/{id}/highlights/wanted` | How many highlights `{ wanted: 1..200 \| null, search? }`: the best that many are chosen from the search's picks |
+| POST | `/api/projects/{id}/highlights/stop` | Stop a search reading `{ search? }`: clips in line go back, later clips wait until asked again |
+| DELETE | `/api/projects/{id}/highlights/searches/{searchId}` | Delete a search and its picks |
+| GET  | `/api/projects/{id}/highlights` | One search's highlights (`search=`, else the latest), best first, filtered and paged → `{ searches, search, clips, counts, highlights, next_offset, paused }` |
 | PATCH | `/api/projects/{id}/highlights/{hid}` | A person's call `{ pick?: keep\|drop\|null, start?, end?, speaker?, text? }` |
 | POST | `/api/projects/{id}/highlights/items` | A person's own pick `{ clip, start?, end?, kind?, text? }`, kept |
 | GET  | `/api/projects/{id}/highlights/export` | `format=csv\|xml`: a sheet, or a Premiere Pro / Resolve timeline of the picks |

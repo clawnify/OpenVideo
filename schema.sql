@@ -478,3 +478,42 @@ ALTER TABLE ask_jobs ADD COLUMN reverted_at TEXT;
 -- highlights and its conversation. NULL: a project (and its first video).
 ALTER TABLE edit_projects ADD COLUMN parent_id TEXT;
 CREATE INDEX IF NOT EXISTS idx_edit_projects_parent ON edit_projects(parent_id);
+
+-- Highlight searches: each one prompt, read against every clip of its project,
+-- with its own picks, its own number and order of the best, and a short title
+-- written from the prompt (src/server/searches.ts). A project has any number.
+-- The project's brief is the editor's own and no search writes it. Projects
+-- that asked for highlights before searches get theirs moved once, into a
+-- search with the project's id.
+CREATE TABLE IF NOT EXISTS highlight_searches (
+  id TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(8)))),
+  project_id TEXT NOT NULL,
+  title TEXT NOT NULL DEFAULT '',
+  brief TEXT NOT NULL DEFAULT '',
+  wanted INTEGER,
+  rank_status TEXT,
+  rank_error TEXT,
+  rank_at TEXT,
+  stopped_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_highlight_searches_project ON highlight_searches(project_id, created_at);
+-- Each search's reading of each clip: waiting → running → done | failed. A
+-- ready, logged clip with no row is one the search hasn't read yet; a stopped
+-- search adds none.
+CREATE TABLE IF NOT EXISTS search_clips (
+  search_id TEXT NOT NULL,
+  footage_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'waiting',
+  error TEXT,
+  skip_reason TEXT,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (search_id, footage_id)
+);
+CREATE INDEX IF NOT EXISTS idx_search_clips_project ON search_clips(project_id, status);
+CREATE INDEX IF NOT EXISTS idx_search_clips_footage ON search_clips(footage_id);
+-- The search a pick was found for (or a person added it to).
+ALTER TABLE footage_highlights ADD COLUMN search_id TEXT;
+CREATE INDEX IF NOT EXISTS idx_footage_highlights_search ON footage_highlights(search_id, score);

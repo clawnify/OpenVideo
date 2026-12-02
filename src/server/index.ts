@@ -46,6 +46,7 @@ import { createImport, listImports, readImport, importView, cancelImport, retryI
 import { parseDriveLink, type FolderVideo } from "./drive-link";
 import { addFolderVideos, bookStep, readFolder, removeCopy, stepFootage, type DriveSource, type StepOutcome } from "./footage";
 import { HIGHLIGHTS_NO_KEY, MAX_WANTED, highlightsPending, rankingDue, stepHighlights, type HighlightKind } from "./highlights";
+import { fallbackTitle, fillTitles, latestSearch, moveToSearches, searchIn, searchesOf, writeTitle, type Search } from "./searches";
 import { highlightsCsv, highlightsXml, rateOf } from "./nle";
 import { starterEdl, validateEdl, type Edl } from "./edl";
 import { findFormat, renderDoc } from "../shared/formats";
@@ -78,6 +79,9 @@ const app = new Hono<{ Bindings: Bindings }>();
 const init: MiddlewareHandler<{ Bindings: Bindings }> = async (c, next) => {
   initDB(c.env);
   initUploads(c.env.UPLOADS);
+  // Highlights from before searches existed move into one, once. A failure
+  // is tried again on the next request, and never stops this one.
+  await moveToSearches().catch((err) => console.error("highlight searches move:", String(err)));
   await next();
 };
 app.use("/api/*", init);
@@ -964,18 +968,24 @@ app.put("/api/projects/:id", async (c) => {
 async function instructHighlights(videoId: string): Promise<InstructHighlight[]> {
   // Footage and its highlights belong to the project, whichever of its videos asks.
   const projectId = (await projectOf(videoId)) ?? videoId;
-  const project = await get<{ highlights_wanted: number | null }>("SELECT highlights_wanted FROM edit_projects WHERE id = ?", [projectId]);
-  const wanted = project?.highlights_wanted ?? 0;
-  const rows = await query<{ id: string; asset_id: string; kind: HighlightKind; src_in: number; src_out: number; text: string; speaker: string; score: number; pick: string | null }>(
-    `SELECT h.id, f.asset_id, h.kind, h.src_in, h.src_out, h.text, h.speaker, h.score, h.pick
+  const rows = await query<{ id: string; asset_id: string; kind: HighlightKind; src_in: number; src_out: number; text: string; speaker: string; score: number; pick: string | null; search_id: string | null }>(
+    `SELECT h.id, f.asset_id, h.kind, h.src_in, h.src_out, h.text, h.speaker, h.score, h.pick, h.search_id
        FROM footage_highlights h JOIN project_footage f ON f.id = h.footage_id
       WHERE h.project_id = ? AND f.status = 'ready' AND f.asset_id IS NOT NULL AND (h.pick IS NULL OR h.pick = 'keep')
       ORDER BY h.pick IS NULL, COALESCE(h.rank, 1000000000), h.score DESC, f.folder, f.name, h.src_in
       LIMIT 120`,
     [projectId],
   );
-  return rows.map((r, i) => ({
-    best: i < wanted,
+  // Each search's best set, for the searches that asked for a number.
+  const searches = await searchesOf(projectId);
+  const best = new Set<string>();
+  for (const s of searches) {
+    if (!s.wanted) continue;
+    for (const r of await query<{ id: string }>(BEST_PICKS, [s.id, s.wanted])) best.add(r.id);
+  }
+  const titles = new Map(searches.map((s) => [s.id, s.title || fallbackTitle(s.brief)]));
+  return rows.map((r) => ({
+    best: best.has(r.id),
     id: r.id,
     src: `asset:${r.asset_id}`,
     kind: r.kind,
@@ -985,6 +995,7 @@ async function instructHighlights(videoId: string): Promise<InstructHighlight[]>
     speaker: r.speaker,
     score: r.score,
     kept: r.pick === "keep",
+    ...(r.search_id && titles.has(r.search_id) ? { search: titles.get(r.search_id)! } : {}),
   }));
 }
 
@@ -1485,6 +1496,8 @@ app.delete("/api/projects/:id", async (c) => {
   }
   await run("DELETE FROM footage_sources WHERE project_id = ?", [id]);
   await run("DELETE FROM footage_highlights WHERE project_id = ?", [id]);
+  await run("DELETE FROM search_clips WHERE project_id = ?", [id]);
+  await run("DELETE FROM highlight_searches WHERE project_id = ?", [id]);
   await deleteVideoRows(id);
   return c.json({ ok: true });
 });
@@ -1824,8 +1837,9 @@ app.delete("/api/projects/:id/footage/assets/:asset", async (c) => {
   if (row) {
     await run("UPDATE project_footage SET status = 'removed' WHERE id = ?", [row.id]);
     await run("DELETE FROM footage_highlights WHERE footage_id = ? AND project_id = ?", [row.id, id]);
+    await run("DELETE FROM search_clips WHERE footage_id = ?", [row.id]);
     await run("DELETE FROM project_footage WHERE id = ?", [row.id]);
-    await run("UPDATE edit_projects SET highlights_rank_status = 'waiting', highlights_rank_at = NULL WHERE id = ? AND highlights_wanted IS NOT NULL", [id]);
+    await run("UPDATE highlight_searches SET rank_status = 'waiting', rank_at = NULL WHERE project_id = ? AND wanted IS NOT NULL", [id]);
   }
   return c.json({ ok: true });
 });
@@ -1900,6 +1914,7 @@ interface HighlightListRow {
   reason: string;
   pick: "keep" | "drop" | null;
   origin: string;
+  search_id: string | null;
   name: string;
   folder: string;
   drive_file_id: string;
@@ -1924,6 +1939,8 @@ function highlightOut(r: HighlightListRow) {
     reason: r.reason,
     pick: r.pick,
     origin: r.origin,
+    // The search that found it (or a person added it to).
+    search: r.search_id,
   };
 }
 
@@ -1931,19 +1948,26 @@ const PICKS = ["open", "keep", "drop", "not_dropped", "all", "best"] as const;
 type PickFilter = (typeof PICKS)[number];
 
 /**
- * The project's best `wanted` picks: the kept ones first, then the first in
+ * A search's best `wanted` picks: the kept ones first, then the first in
  * the order the model put them in (src/server/highlights.ts), then by score
  * for any it hasn't placed yet. Dropping one brings in the next.
  */
 const BEST_PICKS = `SELECT b.id FROM footage_highlights b JOIN project_footage bf ON bf.id = b.footage_id
-   WHERE b.project_id = ? AND bf.status != 'removed' AND (b.pick IS NULL OR b.pick = 'keep')
+   WHERE b.search_id = ? AND bf.status != 'removed' AND (b.pick IS NULL OR b.pick = 'keep')
    ORDER BY b.pick IS NULL, COALESCE(b.rank, 1000000000), b.score DESC, bf.folder, bf.name, b.src_in, b.id
    LIMIT ?`;
 
-/** The WHERE for a project's highlights, narrowed by the list's and export's shared filters. */
-function highlightFilter(projectId: string, q: (k: string) => string | undefined, defaultPick: PickFilter, wanted: number | null) {
+/**
+ * The WHERE for one search's highlights (null: every search's), narrowed by
+ * the list's and export's shared filters.
+ */
+function highlightFilter(projectId: string, searchId: string | null, q: (k: string) => string | undefined, defaultPick: PickFilter, wanted: number | null) {
   const where = ["h.project_id = ?", "f.status != 'removed'"];
   const params: unknown[] = [projectId];
+  if (searchId) {
+    where.push("h.search_id = ?");
+    params.push(searchId);
+  }
   const kind = q("kind");
   if (kind === "soundbite" || kind === "broll") {
     where.push("h.kind = ?");
@@ -1955,15 +1979,15 @@ function highlightFilter(projectId: string, q: (k: string) => string | undefined
     params.push(min);
   }
   let pick = (PICKS as readonly string[]).includes(q("pick") ?? "") ? (q("pick") as PickFilter) : defaultPick;
-  // Without a number asked for, there is no best set: everything not dropped.
-  if (pick === "best" && !wanted) pick = "not_dropped";
+  // Without a number asked for (or across searches), there is no best set: everything not dropped.
+  if (pick === "best" && (!wanted || !searchId)) pick = "not_dropped";
   if (pick === "open") where.push("h.pick IS NULL");
   else if (pick === "keep") where.push("h.pick = 'keep'");
   else if (pick === "drop") where.push("h.pick = 'drop'");
   else if (pick === "not_dropped") where.push("(h.pick IS NULL OR h.pick = 'keep')");
   else if (pick === "best") {
     where.push(`h.id IN (${BEST_PICKS})`);
-    params.push(projectId, wanted);
+    params.push(searchId, wanted);
   }
   const folder = q("folder")?.replace(/\/+$/, "");
   if (folder) {
@@ -1973,7 +1997,7 @@ function highlightFilter(projectId: string, q: (k: string) => string | undefined
   return { where: where.join(" AND "), params, pick };
 }
 
-const HIGHLIGHT_COLUMNS = `h.id, h.footage_id, h.kind, h.src_in, h.src_out, h.text, h.speaker, h.score, h.reason, h.pick, h.origin,
+const HIGHLIGHT_COLUMNS = `h.id, h.footage_id, h.kind, h.src_in, h.src_out, h.text, h.speaker, h.score, h.reason, h.pick, h.origin, h.search_id,
        f.name, f.folder, f.source_kind, f.drive_file_id, f.asset_id, f.fps, f.width, f.height, a.media_uid, a.duration`;
 
 /** `wanted` as a request gives it: a whole number of highlights, null for no number, undefined when left out. */
@@ -1984,170 +2008,270 @@ function wantedOf(v: unknown): number | null | undefined | "invalid" {
 }
 const WANTED_INVALID = `wanted is a whole number of highlights from 1 to ${MAX_WANTED}, or null for every pick worth a look`;
 
-// Ask for highlights, or ask again. Without `again`, only clips not yet read
-// (and ones that failed) are read; with it, every logged clip is read again,
-// and what a person kept or dropped stays as it is. `brief`, when given,
-// becomes the project's brief: what the video is for. `wanted`, when given,
-// is how many highlights the video wants (null: no number).
+// Ask for highlights, as a search. With `search` (one of the project's), that
+// search: a new `brief` changes its prompt and title and reads every clip
+// again, `again` reads every clip again, and neither reads only the clips it
+// hasn't (and ones that failed) and resumes it if it was stopped. Without
+// `search`, a `brief` starts a new search; `again`, or no brief, acts on the
+// latest one (a project with none starts its first from the project's brief).
+// What a person kept or dropped always stays. `wanted`, when given, is how
+// many highlights the search wants (null: no number). No search writes the
+// project's brief: that is the editor's.
 app.post("/api/projects/:id/highlights", async (c) => {
   const id = c.req.param("id");
-  if (!(await get("SELECT 1 AS found FROM edit_projects WHERE id = ?", [id]))) return c.json({ error: "Not found" }, 404);
-  const b = await c.req
-    .json<{ brief?: unknown; again?: unknown; wanted?: unknown }>()
-    .catch(() => ({}) as { brief?: unknown; again?: unknown; wanted?: unknown });
+  const project = await get<{ brief: string }>("SELECT brief FROM edit_projects WHERE id = ?", [id]);
+  if (!project) return c.json({ error: "Not found" }, 404);
+  type Body = { brief?: unknown; again?: unknown; wanted?: unknown; search?: unknown };
+  const b = await c.req.json<Body>().catch(() => ({}) as Body);
   const brief = typeof b.brief === "string" ? b.brief.trim().slice(0, 2000) : null;
   const wanted = wantedOf(b.wanted);
   if (wanted === "invalid") return c.json({ error: "invalid_request", detail: WANTED_INVALID }, 400);
-  if (wanted !== undefined) await setWanted(id, wanted);
+  const named = b.search !== undefined && b.search !== null;
+  let search = named ? await searchIn(id, String(b.search)) : null;
+  if (named && !search) return c.json({ error: "not_found", detail: "no such search in this project" }, 404);
+  if (!search && (b.again === true || brief === null)) search = await latestSearch(id);
+  const all = await searchesOf(id);
+  // The same prompt again (an agent asking twice) is the search it made, not a copy.
+  if (!search && brief) search = all.find((s) => s.brief.trim() === brief) ?? null;
+  let again = b.again === true;
+  const others = all.filter((s) => s.id !== search?.id).map((s) => s.title || fallbackTitle(s.brief));
+  if (!search) {
+    const text = brief ?? project.brief;
+    const sid = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
+    const title = await writeTitle(c.env.OPENROUTER_API_KEY, text, others);
+    // Milliseconds: two searches started in one second still keep their order.
+    await run("INSERT INTO highlight_searches (id, project_id, title, brief, created_at) VALUES (?, ?, ?, ?, strftime('%Y-%m-%d %H:%M:%f', 'now'))", [
+      sid,
+      id,
+      title,
+      text,
+    ]);
+    search = (await searchIn(id, sid))!;
+  } else if (brief !== null && brief !== search.brief) {
+    // A new prompt: a new title, and every clip read again against it.
+    const title = await writeTitle(c.env.OPENROUTER_API_KEY, brief, others);
+    await run("UPDATE highlight_searches SET brief = ?, title = ?, updated_at = datetime('now') WHERE id = ?", [brief, title, search.id]);
+    again = true;
+  }
+  if (wanted !== undefined) await setWanted(search.id, wanted);
+  await run("UPDATE highlight_searches SET stopped_at = NULL WHERE id = ?", [search.id]);
+  // Every clip it hasn't read waits in line now, so the page shows the reading at once.
   await run(
-    "UPDATE edit_projects SET highlights_at = COALESCE(highlights_at, datetime('now')), highlights_stopped_at = NULL, brief = COALESCE(?, brief) WHERE id = ?",
-    [brief, id],
+    `INSERT OR IGNORE INTO search_clips (search_id, footage_id, project_id)
+     SELECT ?, id, project_id FROM project_footage WHERE project_id = ? AND status = 'ready' AND log_status = 'done'`,
+    [search.id, id],
   );
   // (Picks this reading finds put the best in order again, as they land.)
   await run(
-    `UPDATE project_footage SET highlights_status = 'waiting', highlights_error = NULL
-      WHERE project_id = ? AND status = 'ready' AND log_status = 'done'
-        AND (highlights_status IS NULL OR highlights_status = 'failed' OR (? AND highlights_status = 'done'))`,
-    [id, b.again === true ? 1 : 0],
+    `UPDATE search_clips SET status = 'waiting', error = NULL, updated_at = datetime('now')
+      WHERE search_id = ? AND (status = 'failed' OR (? AND status = 'done'))`,
+    [search.id, again ? 1 : 0],
   );
-  const pending = await highlightsPending(id);
+  const pending = await highlightsPending(id, search.id);
   const nextStepAt = c.env.OPENROUTER_API_KEY && (await highlightsWork(id)) ? await keepFootageMoving(c, id, "read") : null;
-  return c.json({ ok: true, pending, next_step_at: nextStepAt, paused: c.env.OPENROUTER_API_KEY ? null : HIGHLIGHTS_NO_KEY }, 202);
+  const saved = (await searchIn(id, search.id))!;
+  return c.json(
+    {
+      ok: true,
+      search: { id: saved.id, title: saved.title, brief: saved.brief },
+      pending,
+      next_step_at: nextStepAt,
+      paused: c.env.OPENROUTER_API_KEY ? null : HIGHLIGHTS_NO_KEY,
+    },
+    202,
+  );
 });
 
-/** Set how many highlights a project wants; with a number, its picks wait to be put in order. */
-async function setWanted(projectId: string, wanted: number | null): Promise<void> {
-  // A person's number is put in order at once: no wait for footage still coming.
-  await run(
-    `UPDATE edit_projects SET highlights_wanted = ?, highlights_rank_error = NULL, highlights_rank_at = NULL,
-        highlights_rank_status = CASE WHEN ? IS NULL THEN NULL ELSE 'waiting' END
-      WHERE id = ?`,
-    [wanted, wanted, projectId],
-  );
-  // No number, no order: the AI editor goes back to kept first, then score.
-  if (wanted === null) await run("UPDATE footage_highlights SET rank = NULL WHERE project_id = ? AND rank IS NOT NULL", [projectId]);
+/** The search a request names, or the latest when it names none; never another project's. */
+async function targetSearch(projectId: string, raw: unknown): Promise<Search | null> {
+  return raw === undefined || raw === null ? latestSearch(projectId) : searchIn(projectId, String(raw));
 }
 
-// How many highlights the video wants, changed on its own: the picks found so
-// far are put in order again (one model call, in the background), and nothing
-// is read again. null: no number, every pick worth a look.
+/** Set how many highlights a search wants; with a number, its picks wait to be put in order. */
+async function setWanted(searchId: string, wanted: number | null): Promise<void> {
+  // A person's number is put in order at once: no wait for footage still coming.
+  await run(
+    `UPDATE highlight_searches SET wanted = ?, rank_error = NULL, rank_at = NULL,
+        rank_status = CASE WHEN ? IS NULL THEN NULL ELSE 'waiting' END
+      WHERE id = ?`,
+    [wanted, wanted, searchId],
+  );
+  // No number, no order: the AI editor goes back to kept first, then score.
+  if (wanted === null) await run("UPDATE footage_highlights SET rank = NULL WHERE search_id = ? AND rank IS NOT NULL", [searchId]);
+}
+
+// How many highlights a search wants (`search`, else the latest), changed on
+// its own: the picks found so far are put in order again (one model call, in
+// the background), and nothing is read again. null: no number, every pick
+// worth a look.
 app.put("/api/projects/:id/highlights/wanted", async (c) => {
   const id = c.req.param("id");
   if (!(await get("SELECT 1 AS found FROM edit_projects WHERE id = ?", [id]))) return c.json({ error: "Not found" }, 404);
-  const b = await c.req.json<{ wanted?: unknown }>().catch(() => ({}) as { wanted?: unknown });
+  const b = await c.req.json<{ wanted?: unknown; search?: unknown }>().catch(() => ({}) as { wanted?: unknown; search?: unknown });
   const wanted = wantedOf(b.wanted);
   if (wanted === "invalid" || wanted === undefined) return c.json({ error: "invalid_request", detail: WANTED_INVALID }, 400);
-  await setWanted(id, wanted);
-  const due = await rankingDue(id);
+  const search = await targetSearch(id, b.search);
+  if (!search) return c.json({ error: "not_found", detail: "no such search in this project: ask for highlights first" }, 404);
+  await setWanted(search.id, wanted);
+  const due = await rankingDue(id, search.id);
   const nextStepAt = c.env.OPENROUTER_API_KEY && due ? await keepFootageMoving(c, id, "read") : null;
   return c.json({ ok: true, wanted, next_step_at: nextStepAt, paused: due && !c.env.OPENROUTER_API_KEY ? HIGHLIGHTS_NO_KEY : null });
 });
 
-// Stop reading. Clips in line go back to how they were (read before: their
-// picks stay; never read: not asked), and clips logged later don't join until
-// highlights are asked for again. A batch already with the model still lands.
+// Stop a search's reading (`search`, else the latest). Clips in line go back
+// to how they were (read before: their picks stay; never read: not asked), and
+// clips logged later don't join it until it is asked again. A batch already
+// with the model still lands.
 app.post("/api/projects/:id/highlights/stop", async (c) => {
   const id = c.req.param("id");
   if (!(await get("SELECT 1 AS found FROM edit_projects WHERE id = ?", [id]))) return c.json({ error: "Not found" }, 404);
-  await run("UPDATE edit_projects SET highlights_stopped_at = datetime('now') WHERE id = ? AND highlights_at IS NOT NULL", [id]);
+  const b = await c.req.json<{ search?: unknown }>().catch(() => ({}) as { search?: unknown });
+  const search = await targetSearch(id, b.search);
+  if (!search) return c.json({ ok: true, pending: 0 });
+  await run("UPDATE highlight_searches SET stopped_at = datetime('now') WHERE id = ?", [search.id]);
   await run(
-    `UPDATE project_footage SET highlights_status = CASE
-        WHEN skip_reason IS NOT NULL OR EXISTS (SELECT 1 FROM footage_highlights h WHERE h.footage_id = project_footage.id) THEN 'done'
-        ELSE NULL END
-      WHERE project_id = ? AND highlights_status IN ('waiting', 'running')`,
-    [id],
+    `UPDATE search_clips SET status = 'done'
+      WHERE search_id = ? AND status IN ('waiting', 'running')
+        AND (skip_reason IS NOT NULL OR EXISTS (SELECT 1 FROM footage_highlights h WHERE h.footage_id = search_clips.footage_id AND h.search_id = search_clips.search_id))`,
+    [search.id],
   );
-  return c.json({ ok: true, pending: await highlightsPending(id) });
+  await run("DELETE FROM search_clips WHERE search_id = ? AND status = 'waiting'", [search.id]);
+  return c.json({ ok: true, pending: await highlightsPending(id, search.id) });
 });
 
-// The highlights, best first by default. Filters: kind=soundbite|broll,
-// min_score=2..5, pick=best|open|keep|drop|not_dropped|all (default all),
-// folder= (a folder and everything inside it), sort=score|clip. Pages of 100,
-// at most 1000. skipped=1 adds the clips judged not worth using, and why.
-// pick=best is the project's best `wanted`: which they are is the model's
+// Delete a search, with its picks and its reading. Clips already on a
+// timeline stay, and so does the library's copy of each pick.
+app.delete("/api/projects/:id/highlights/searches/:sid", async (c) => {
+  const id = c.req.param("id");
+  const search = await searchIn(id, c.req.param("sid"));
+  if (!search) return c.json({ error: "Not found" }, 404);
+  await run("DELETE FROM footage_highlights WHERE project_id = ? AND search_id = ?", [id, search.id]);
+  await run("DELETE FROM search_clips WHERE search_id = ?", [search.id]);
+  await run("DELETE FROM highlight_searches WHERE id = ?", [search.id]);
+  return c.json({ ok: true });
+});
+
+// One search's highlights (`search`, else the latest), best first by
+// default, with the project's searches for choosing among them. Filters:
+// kind=soundbite|broll, min_score=2..5,
+// pick=best|open|keep|drop|not_dropped|all (default all), folder= (a folder
+// and everything inside it), sort=score|clip. Pages of 100, at most 1000.
+// skipped=1 adds the clips the search judged not worth using, and why.
+// pick=best is the search's best `wanted`: which they are is the model's
 // call; they are listed best scored first like the rest (the model's order
 // breaks ties; it lists a set as it read it, not by strength).
 app.get("/api/projects/:id/highlights", async (c) => {
   const id = c.req.param("id");
-  const project = await get<{
-    brief: string;
-    highlights_at: string | null;
-    highlights_stopped_at: string | null;
-    highlights_wanted: number | null;
-    highlights_rank_status: string | null;
-    highlights_rank_error: string | null;
-  }>(
-    "SELECT brief, highlights_at, highlights_stopped_at, highlights_wanted, highlights_rank_status, highlights_rank_error FROM edit_projects WHERE id = ?",
-    [id],
-  );
+  const project = await get<{ brief: string }>("SELECT brief FROM edit_projects WHERE id = ?", [id]);
   if (!project) return c.json({ error: "Not found" }, 404);
   const q = (k: string) => c.req.query(k);
-  const { where, params, pick } = highlightFilter(id, q, "all", project.highlights_wanted);
+  const all = await searchesOf(id);
+  const named = q("search");
+  // search=all: every search's picks together, each naming its search.
+  const allView = named === "all";
+  const search = allView ? undefined : named ? all.find((s) => s.id === named) : all[all.length - 1];
+  if (named && !allView && !search) return c.json({ error: "not_found", detail: "no such search in this project" }, 404);
+  // Searches moved from before titles existed get theirs, once, in the background.
+  if (all.some((s) => !s.title)) {
+    c.executionCtx.waitUntil(fillTitles(c.env.OPENROUTER_API_KEY, id).catch((err) => console.error("search titles:", String(err))));
+  }
   const limit = intParam(q("limit"), 100, 1, 1000);
   const offset = intParam(q("offset"), 0, 0, 1_000_000);
-  const order =
-    q("sort") === "clip"
-      ? "f.folder, f.name, h.src_in"
-      : pick === "best"
-        ? "h.score DESC, COALESCE(h.rank, 1000000000), f.folder, f.name, h.src_in"
-        : "h.score DESC, f.folder, f.name, h.src_in";
-  const rows = await query<HighlightListRow>(
-    `SELECT ${HIGHLIGHT_COLUMNS}
-       FROM footage_highlights h JOIN project_footage f ON f.id = h.footage_id LEFT JOIN assets a ON a.id = f.asset_id
-      WHERE ${where}
-      ORDER BY ${order}, h.id
-      LIMIT ? OFFSET ?`,
-    [...params, limit, offset],
-  );
-  const clips = await query<{ highlights_status: string | null; skipped: number; n: number }>(
-    `SELECT highlights_status, skip_reason IS NOT NULL AS skipped, COUNT(*) AS n FROM project_footage
-      WHERE project_id = ? AND status = 'ready' AND log_status = 'done' GROUP BY highlights_status, skipped`,
+  const wanted = search?.wanted ?? null;
+  let rows: HighlightListRow[] = [];
+  if (search || (allView && all.length)) {
+    const { where, params, pick } = highlightFilter(id, search?.id ?? null, q, "all", wanted);
+    const order =
+      q("sort") === "clip"
+        ? "f.folder, f.name, h.src_in"
+        : pick === "best"
+          ? "h.score DESC, COALESCE(h.rank, 1000000000), f.folder, f.name, h.src_in"
+          : "h.score DESC, f.folder, f.name, h.src_in";
+    rows = await query<HighlightListRow>(
+      `SELECT ${HIGHLIGHT_COLUMNS}
+         FROM footage_highlights h JOIN project_footage f ON f.id = h.footage_id LEFT JOIN assets a ON a.id = f.asset_id
+        WHERE ${where}
+        ORDER BY ${order}, h.id
+        LIMIT ? OFFSET ?`,
+      [...params, limit, offset],
+    );
+  }
+  const sid = search?.id ?? "";
+  // Across searches a clip counts once: read by any of them, failed in any.
+  const reads = allView
+    ? await query<{ status: string; skipped: number; n: number }>(
+        `SELECT sc.status, 0 AS skipped, COUNT(DISTINCT sc.footage_id) AS n
+           FROM search_clips sc JOIN project_footage f ON f.id = sc.footage_id
+          WHERE sc.project_id = ? AND sc.status IN ('done', 'failed') AND f.status = 'ready' AND f.log_status = 'done' GROUP BY sc.status`,
+        [id],
+      )
+    : await query<{ status: string; skipped: number; n: number }>(
+        `SELECT sc.status, sc.skip_reason IS NOT NULL AS skipped, COUNT(*) AS n
+           FROM search_clips sc JOIN project_footage f ON f.id = sc.footage_id
+          WHERE sc.search_id = ? AND f.status = 'ready' AND f.log_status = 'done' GROUP BY sc.status, skipped`,
+        [sid],
+      );
+  const picks = await query<{ search_id: string; kind: string; pick: string | null; n: number }>(
+    `SELECT h.search_id, h.kind, h.pick, COUNT(*) AS n FROM footage_highlights h JOIN project_footage f ON f.id = h.footage_id
+      WHERE h.project_id = ? AND f.status != 'removed' GROUP BY h.search_id, h.kind, h.pick`,
     [id],
   );
-  const picks = await query<{ kind: string; pick: string | null; n: number }>(
-    `SELECT h.kind, h.pick, COUNT(*) AS n FROM footage_highlights h JOIN project_footage f ON f.id = h.footage_id
-      WHERE h.project_id = ? AND f.status != 'removed' GROUP BY h.kind, h.pick`,
-    [id],
-  );
-  const preparation = await get<{ total: number; preparing: number; logging: number; failed: number }>(
+  const preparation = await get<{ total: number; preparing: number; logging: number; failed: number; logged: number }>(
     `SELECT COUNT(*) AS total,
       COALESCE(SUM(status IN ('waiting', 'importing') OR (status = 'ready' AND (log_status IS NULL OR log_status IN ('preparing', 'running')))), 0) AS preparing,
       COALESCE(SUM(status = 'ready' AND (log_status IS NULL OR log_status IN ('preparing', 'running'))), 0) AS logging,
-      COALESCE(SUM(status = 'failed' OR log_status = 'failed'), 0) AS failed
+      COALESCE(SUM(status = 'failed' OR log_status = 'failed'), 0) AS failed,
+      COALESCE(SUM(status = 'ready' AND log_status = 'done'), 0) AS logged
      FROM project_footage WHERE project_id = ? AND status != 'removed'`, [id]);
-  const clipCount = (pick: (r: { highlights_status: string | null; skipped: number }) => boolean) =>
-    clips.filter(pick).reduce((sum, r) => sum + r.n, 0);
-  const pickCount = (pick: (r: { kind: string; pick: string | null }) => boolean) =>
-    picks.filter(pick).reduce((sum, r) => sum + r.n, 0);
-  const pending = clipCount((r) => r.highlights_status === "waiting" || r.highlights_status === "running");
-  const rankDue = await rankingDue(id);
-  const nextStepAt = (preparation?.logging ?? 0) > 0 || ((pending > 0 || rankDue) && c.env.OPENROUTER_API_KEY)
+  const readCount = (pick: (r: { status: string; skipped: number }) => boolean) => reads.filter(pick).reduce((sum, r) => sum + r.n, 0);
+  const pickCount = (pick: (r: { search_id: string; kind: string; pick: string | null }) => boolean) =>
+    picks.filter((r) => (allView || r.search_id === sid) && pick(r)).reduce((sum, r) => sum + r.n, 0);
+  const logged = preparation?.logged ?? 0;
+  // A search not stopped takes in every logged clip: one with no row yet is
+  // waiting for the next step to add it (highlightsPending counts it too).
+  const pendingOf = new Map<string, number>();
+  for (const s of all) pendingOf.set(s.id, await highlightsPending(id, s.id));
+  const pending = search ? (pendingOf.get(search.id) ?? 0) : allView ? [...pendingOf.values()].reduce((a, b) => a + b, 0) : 0;
+  const rankDue = search ? await rankingDue(id, search.id) : false;
+  const nextStepAt = (preparation?.logging ?? 0) > 0 || (c.env.OPENROUTER_API_KEY && (await highlightsWork(id)))
     ? await keepFootageMoving(c, id, "read") : null;
-  const wanted = project.highlights_wanted;
   const skipped =
-    q("skipped") === "1"
+    search && q("skipped") === "1"
       ? await query<{ id: string; name: string; folder: string; skip_reason: string; asset_id: string | null; media_uid: string | null; duration: number | null }>(
-          `SELECT f.id, f.name, f.folder, f.skip_reason, f.asset_id, a.media_uid, a.duration
-             FROM project_footage f LEFT JOIN assets a ON a.id = f.asset_id
-            WHERE f.project_id = ? AND f.status = 'ready' AND f.skip_reason IS NOT NULL
+          `SELECT f.id, f.name, f.folder, sc.skip_reason, f.asset_id, a.media_uid, a.duration
+             FROM search_clips sc JOIN project_footage f ON f.id = sc.footage_id LEFT JOIN assets a ON a.id = f.asset_id
+            WHERE sc.search_id = ? AND f.status = 'ready' AND sc.skip_reason IS NOT NULL
             ORDER BY f.folder, f.name`,
-          [id],
+          [search.id],
         )
       : undefined;
   return c.json({
-    asked: !!project.highlights_at,
-    stopped: !!project.highlights_stopped_at,
-    brief: project.brief,
+    // The project's searches, oldest first, each with how many picks it has
+    // and whether it is still reading; `search` is the one shown.
+    searches: all.map((s) => ({
+      id: s.id,
+      title: s.title || fallbackTitle(s.brief),
+      brief: s.brief,
+      picks: picks.filter((r) => r.search_id === s.id).reduce((sum, r) => sum + r.n, 0),
+      reading: (pendingOf.get(s.id) ?? 0) > 0,
+    })),
+    search: search ? { id: search.id, title: search.title || fallbackTitle(search.brief), brief: search.brief } : null,
+    all: allView,
+    asked: allView ? all.length > 0 : !!search,
+    stopped: !!search?.stopped_at,
+    // The shown search's prompt; before any search, the project's brief, to start from.
+    brief: search?.brief ?? project.brief,
     clips: {
       total: preparation?.total ?? 0,
       preparing: preparation?.preparing ?? 0,
       preparation_failed: preparation?.failed ?? 0,
-      logged: clipCount(() => true),
-      done: clipCount((r) => r.highlights_status === "done"),
+      logged,
+      done: readCount((r) => r.status === "done"),
       pending,
-      failed: clipCount((r) => r.highlights_status === "failed"),
-      skipped: clipCount((r) => r.highlights_status === "done" && r.skipped === 1),
-      not_asked: clipCount((r) => r.highlights_status === null),
+      failed: readCount((r) => r.status === "failed"),
+      skipped: readCount((r) => r.status === "done" && r.skipped === 1),
+      // Logged clips a stopped search never took in.
+      not_asked: search?.stopped_at ? Math.max(0, logged - readCount(() => true)) : 0,
     },
     counts: {
       total: pickCount(() => true),
@@ -2158,14 +2282,12 @@ app.get("/api/projects/:id/highlights", async (c) => {
       open: pickCount((r) => r.pick === null),
       best: wanted ? Math.min(wanted, pickCount((r) => r.pick !== "drop")) : 0,
     },
-    // How many the video wants (null: every pick worth a look), and where
+    // How many the search wants (null: every pick worth a look), and where
     // putting them in order stands: `due`, it runs on the next step; waiting
     // and not due, footage is still coming in and it runs again shortly.
     wanted,
-    ranking: wanted
-      ? { status: project.highlights_rank_status, error: project.highlights_rank_error, due: rankDue }
-      : null,
-    paused: project.highlights_at && (pending > 0 || rankDue) && !c.env.OPENROUTER_API_KEY ? HIGHLIGHTS_NO_KEY : null,
+    ranking: search && wanted ? { status: search.rank_status, error: search.rank_error, due: rankDue } : null,
+    paused: (search || allView) && (pending > 0 || rankDue) && !c.env.OPENROUTER_API_KEY ? HIGHLIGHTS_NO_KEY : null,
     next_step_at: nextStepAt,
     highlights: rows.map(highlightOut),
     next_offset: rows.length === limit ? offset + limit : null,
@@ -2217,12 +2339,12 @@ app.patch("/api/projects/:id/highlights/:hid", async (c) => {
   return c.json(highlightOut(updated!));
 });
 
-// A person's own pick, for a part the model passed over or a clip it skipped.
-// It starts out kept.
+// A person's own pick, for a part the model passed over or a clip it skipped,
+// in a search (`search`, else the latest). It starts out kept.
 app.post("/api/projects/:id/highlights/items", async (c) => {
   const id = c.req.param("id");
   const b = await c.req
-    .json<{ clip?: unknown; start?: unknown; end?: unknown; kind?: unknown; text?: unknown }>()
+    .json<{ clip?: unknown; start?: unknown; end?: unknown; kind?: unknown; text?: unknown; search?: unknown }>()
     .catch(() => ({}) as Record<string, unknown>);
   const clip = await get<{ id: string; duration: number | null }>(
     `SELECT f.id, a.duration FROM project_footage f JOIN assets a ON a.id = f.asset_id WHERE f.project_id = ? AND f.id = ? AND f.status = 'ready'`,
@@ -2236,12 +2358,24 @@ app.post("/api/projects/:id/highlights/items", async (c) => {
   if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end > length + 0.05 || end - start < 0.2) {
     return c.json({ error: "invalid_request", detail: "start and end must lie inside the clip, end after start" }, 400);
   }
+  let search = await targetSearch(id, b.search);
+  if (!search && (b.search === undefined || b.search === null)) {
+    // A pick added before any search: it gets one of its own, stopped, so
+    // nothing is read until someone asks.
+    const sid = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
+    await run(
+      "INSERT INTO highlight_searches (id, project_id, title, created_at, stopped_at) VALUES (?, ?, 'Your picks', strftime('%Y-%m-%d %H:%M:%f', 'now'), datetime('now'))",
+      [sid, id],
+    );
+    search = await searchIn(id, sid);
+  }
+  if (!search) return c.json({ error: "not_found", detail: "no such search in this project" }, 404);
   const hid = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
   await run(
-    `INSERT INTO footage_highlights (id, project_id, footage_id, kind, src_in, src_out, text, score, reason, pick, origin)
-     SELECT ?, ?, ?, ?, ?, ?, ?, 3, '', 'keep', 'person'
+    `INSERT INTO footage_highlights (id, project_id, search_id, footage_id, kind, src_in, src_out, text, score, reason, pick, origin)
+     SELECT ?, ?, ?, ?, ?, ?, ?, ?, 3, '', 'keep', 'person'
        WHERE EXISTS (SELECT 1 FROM project_footage WHERE id = ? AND project_id = ? AND status = 'ready')`,
-    [hid, id, clip.id, kind, Math.round(start * 100) / 100, Math.round(Math.min(end, length) * 100) / 100, typeof b.text === "string" ? b.text.trim().slice(0, 1000) : "", clip.id, id],
+    [hid, id, search.id, clip.id, kind, Math.round(start * 100) / 100, Math.round(Math.min(end, length) * 100) / 100, typeof b.text === "string" ? b.text.trim().slice(0, 1000) : "", clip.id, id],
   );
   const row = await get<HighlightListRow>(
     `SELECT ${HIGHLIGHT_COLUMNS}
@@ -2255,14 +2389,18 @@ app.post("/api/projects/:id/highlights/items", async (c) => {
 
 // The highlights as a file for an editor's own software. format=csv (a sheet)
 // or xml (a Premiere Pro / DaVinci Resolve timeline). Same filters as the
-// list (pick=best: the project's best `wanted`); by default everything not
-// dropped.
+// list, for one search (`search`, else the latest; pick=best: its best
+// `wanted`); by default everything not dropped.
 app.get("/api/projects/:id/highlights/export", async (c) => {
   const id = c.req.param("id");
-  const project = await get<{ name: string; highlights_wanted: number | null }>("SELECT name, highlights_wanted FROM edit_projects WHERE id = ?", [id]);
+  const project = await get<{ name: string }>("SELECT name FROM edit_projects WHERE id = ?", [id]);
   if (!project) return c.json({ error: "Not found" }, 404);
   const q = (k: string) => c.req.query(k);
-  const { where, params } = highlightFilter(id, q, "not_dropped", project.highlights_wanted);
+  // search=all: every search's picks in one file.
+  const allView = q("search") === "all";
+  const search = allView ? null : await targetSearch(id, q("search"));
+  if (!search && !allView) return c.json({ error: "not_found", detail: "no such search in this project: ask for highlights first" }, 404);
+  const { where, params } = highlightFilter(id, search?.id ?? null, q, "not_dropped", search?.wanted ?? null);
   const rows = await query<HighlightListRow>(
     `SELECT ${HIGHLIGHT_COLUMNS}
        FROM footage_highlights h JOIN project_footage f ON f.id = h.footage_id LEFT JOIN assets a ON a.id = f.asset_id
@@ -2271,7 +2409,9 @@ app.get("/api/projects/:id/highlights/export", async (c) => {
       LIMIT 5000`,
     params,
   );
-  const base = `${project.name.replace(/[^\w .-]+/g, "").trim() || "highlights"} highlights`;
+  // "Kite trip Clean landings": a file per search, told apart by its title.
+  const title = search ? search.title || fallbackTitle(search.brief) : "All highlights";
+  const base = `${`${project.name} - ${title}`.replace(/[^\w .-]+/g, "").trim() || "highlights"}`;
   const format = q("format") === "xml" ? "xml" : "csv";
   if (format === "csv") {
     return new Response(highlightsCsv(rows), {
@@ -2286,7 +2426,7 @@ app.get("/api/projects/:id/highlights/export", async (c) => {
   // found without relinking; fps= sets the timeline's rate.
   const fps = Number(q("fps"));
   const xml = highlightsXml(
-    `${project.name.trim() || "Highlights"} highlights`,
+    `${project.name.trim() || "Highlights"}: ${title}`,
     rows.map((r) => ({
       kind: r.kind,
       src_in: r.src_in,

@@ -383,7 +383,7 @@ export interface HighlightsFailure {
 }
 
 /** One structured call to the model: its answer as JSON, or why there is none. */
-async function askModel(
+export async function askModel(
   key: string | undefined,
   prompt: string,
   schema: { name: string; schema: object; maxTokens: number },
@@ -612,54 +612,69 @@ interface WaitingRow {
 }
 
 
-export async function highlightsPending(projectId: string): Promise<number> {
+/**
+ * Clips waiting to be read, or being read: by one search, or by every search
+ * of the project. A ready, logged clip that a search not stopped has no row
+ * for yet counts too: the next step adds it.
+ */
+export async function highlightsPending(projectId: string, searchId: string | null = null): Promise<number> {
   const n = await get<{ n: number }>(
-    "SELECT COUNT(*) AS n FROM project_footage WHERE project_id = ? AND status = 'ready' AND highlights_status IN ('waiting', 'running')",
-    [projectId],
+    `SELECT (SELECT COUNT(*) FROM search_clips sc JOIN project_footage f ON f.id = sc.footage_id
+              WHERE sc.project_id = ? AND f.status = 'ready' AND sc.status IN ('waiting', 'running') AND (? IS NULL OR sc.search_id = ?))
+          + (SELECT COUNT(*) FROM highlight_searches s JOIN project_footage f ON f.project_id = s.project_id
+              WHERE s.project_id = ? AND s.stopped_at IS NULL AND f.status = 'ready' AND f.log_status = 'done' AND (? IS NULL OR s.id = ?)
+                AND NOT EXISTS (SELECT 1 FROM search_clips sc WHERE sc.search_id = s.id AND sc.footage_id = f.id)) AS n`,
+    [projectId, searchId, searchId, projectId, searchId, searchId],
   );
   return n?.n ?? 0;
 }
 
-// The ordering, on the project: NULL (no number asked for) → waiting →
+// The ordering, on each search: NULL (no number asked for) → waiting →
 // running → done | failed. Waiting again whenever new picks land, the number
-// changes or highlights are asked for again; it runs once nothing is left to
-// read, on a delivery like the reading.
-
-/**
- * Whether a project's picks wait to be put in order now (a claim left by a
- * step that died counts). While footage is still coming in, new picks land a
- * few at a time for hours: then the order is made again at most every
- * `RANK_EVERY`, and once more when the last clip is read. A number a person
- * sets clears `highlights_rank_at`, so it never waits.
- */
-export async function rankingDue(projectId: string): Promise<boolean> {
-  const row = await get<{ n: number }>(
-    `SELECT COUNT(*) AS n FROM edit_projects p
-      WHERE p.id = ? AND p.highlights_at IS NOT NULL AND p.highlights_wanted IS NOT NULL
-        AND ((p.highlights_rank_status = 'waiting'
-              AND (p.highlights_rank_at IS NULL OR p.highlights_rank_at < datetime('now', ?)
-                   OR NOT EXISTS (SELECT 1 FROM project_footage f WHERE f.project_id = p.id
-                        AND (f.status IN ('waiting', 'importing')
-                             OR (f.status = 'ready' AND (f.log_status IS NULL OR f.log_status IN ('preparing', 'running')))))))
-             OR (p.highlights_rank_status = 'running' AND p.highlights_rank_at < datetime('now', '-5 minutes')))`,
-    [projectId, `-${RANK_EVERY_MINUTES} minutes`],
-  );
-  return (row?.n ?? 0) > 0;
-}
+// changes or the search is asked again; it runs once the search has nothing
+// left to read, on a delivery like the reading.
 
 /** How often, at most, the order is made again while footage is still coming in. */
 export const RANK_EVERY_MINUTES = 15;
 
-/** Each candidate's place, 1 the best: a JSON list a statement, whatever the project's size. */
-async function saveOrder(projectId: string, ids: string[]): Promise<void> {
+/**
+ * The searches whose picks wait to be put in order now (a claim left by a
+ * step that died counts), newest first. While footage is still coming in, new
+ * picks land a few at a time for hours: then the order is made again at most
+ * every `RANK_EVERY_MINUTES`, and once more when the last clip is read. A
+ * number a person sets clears `rank_at`, so it never waits.
+ */
+async function dueRankings(projectId: string, searchId: string | null = null): Promise<string[]> {
+  const rows = await query<{ id: string }>(
+    `SELECT s.id FROM highlight_searches s
+      WHERE s.project_id = ? AND (? IS NULL OR s.id = ?) AND s.wanted IS NOT NULL
+        AND ((s.rank_status = 'waiting'
+              AND (s.rank_at IS NULL OR s.rank_at < datetime('now', ?)
+                   OR NOT EXISTS (SELECT 1 FROM project_footage f WHERE f.project_id = s.project_id
+                        AND (f.status IN ('waiting', 'importing')
+                             OR (f.status = 'ready' AND (f.log_status IS NULL OR f.log_status IN ('preparing', 'running')))))))
+             OR (s.rank_status = 'running' AND s.rank_at < datetime('now', '-5 minutes')))
+      ORDER BY s.created_at DESC, s.id`,
+    [projectId, searchId, searchId, `-${RANK_EVERY_MINUTES} minutes`],
+  );
+  return rows.map((r) => r.id);
+}
+
+/** Whether one search's picks (or any search's, without one) wait to be put in order now. */
+export async function rankingDue(projectId: string, searchId: string | null = null): Promise<boolean> {
+  return (await dueRankings(projectId, searchId)).length > 0;
+}
+
+/** Each candidate's place, 1 the best: a JSON list a statement, whatever the search's size. */
+async function saveOrder(searchId: string, ids: string[]): Promise<void> {
   // A dropped pick holds no place: undropped later, it waits behind the rest.
-  await run("UPDATE footage_highlights SET rank = NULL WHERE project_id = ? AND pick = 'drop' AND rank IS NOT NULL", [projectId]);
+  await run("UPDATE footage_highlights SET rank = NULL WHERE search_id = ? AND pick = 'drop' AND rank IS NOT NULL", [searchId]);
   for (let i = 0; i < ids.length; i += 500) {
     const chunk = JSON.stringify(ids.slice(i, i + 500));
     await run(
       `UPDATE footage_highlights SET rank = ? + (SELECT key FROM json_each(?) WHERE value = footage_highlights.id)
-        WHERE project_id = ? AND id IN (SELECT value FROM json_each(?))`,
-      [i + 1, chunk, projectId, chunk],
+        WHERE search_id = ? AND id IN (SELECT value FROM json_each(?))`,
+      [i + 1, chunk, searchId, chunk],
     );
   }
 }
@@ -678,26 +693,24 @@ interface RankRow {
   folder: string;
 }
 
-/** Put a project's picks in order, if they wait for it. */
-export async function stepRanking(key: string | undefined, projectId: string): Promise<{ moving: boolean; blocked: string | null }> {
-  if (!(await rankingDue(projectId))) return { moving: false, blocked: null };
+/** Put one search's picks in order, if they wait for it. */
+export async function stepRanking(key: string | undefined, projectId: string, searchId: string): Promise<{ moving: boolean; blocked: string | null }> {
+  if (!(await rankingDue(projectId, searchId))) return { moving: false, blocked: null };
   if (!key) return { moving: false, blocked: HIGHLIGHTS_NO_KEY };
   const claimed = await run(
-    `UPDATE edit_projects SET highlights_rank_status = 'running', highlights_rank_at = datetime('now')
-      WHERE id = ? AND (highlights_rank_status = 'waiting' OR (highlights_rank_status = 'running' AND highlights_rank_at < datetime('now', '-5 minutes')))`,
-    [projectId],
+    `UPDATE highlight_searches SET rank_status = 'running', rank_at = datetime('now')
+      WHERE id = ? AND (rank_status = 'waiting' OR (rank_status = 'running' AND rank_at < datetime('now', '-5 minutes')))`,
+    [searchId],
   );
   if (!claimed.changes) return { moving: false, blocked: null };
-  const project = await get<{ brief: string; highlights_wanted: number | null }>("SELECT brief, highlights_wanted FROM edit_projects WHERE id = ?", [
-    projectId,
-  ]);
-  // The number was taken away (or the project deleted) since: nothing to choose.
-  if (!project?.highlights_wanted) return { moving: false, blocked: null };
+  const search = await get<{ brief: string; wanted: number | null }>("SELECT brief, wanted FROM highlight_searches WHERE id = ?", [searchId]);
+  // The number was taken away (or the search deleted) since: nothing to choose.
+  if (!search?.wanted) return { moving: false, blocked: null };
   const rows = await query<RankRow>(
     `SELECT h.id, h.kind, h.src_in, h.src_out, h.text, h.speaker, h.score, h.reason, h.pick, f.name, f.folder
        FROM footage_highlights h JOIN project_footage f ON f.id = h.footage_id
-      WHERE h.project_id = ? AND f.status != 'removed' AND (h.pick IS NULL OR h.pick = 'keep')`,
-    [projectId],
+      WHERE h.search_id = ? AND f.status != 'removed' AND (h.pick IS NULL OR h.pick = 'keep')`,
+    [searchId],
   );
   const candidates: RankCandidate[] = rows.map((r) => ({
     id: r.id,
@@ -712,7 +725,7 @@ export async function stepRanking(key: string | undefined, projectId: string): P
     name: r.name,
     folder: r.folder,
   }));
-  const wanted = project.highlights_wanted;
+  const wanted = search.wanted;
   let order: string[];
   if (candidates.length <= wanted) {
     // Every one of them is in: there is nothing to choose.
@@ -720,29 +733,27 @@ export async function stepRanking(key: string | undefined, projectId: string): P
   } else {
     const reviewed = await query<ReviewedPick>(
       `SELECT text, pick, kind, speaker, score, origin FROM footage_highlights
-        WHERE project_id = ? AND pick IS NOT NULL ORDER BY updated_at DESC, id`,
-      [projectId],
+        WHERE search_id = ? AND pick IS NOT NULL ORDER BY updated_at DESC, id`,
+      [searchId],
     );
-    const ranked = await rankHighlights(key, project.brief, candidates, wanted, tasteFrom(reviewed));
+    const ranked = await rankHighlights(key, search.brief, candidates, wanted, tasteFrom(reviewed));
     if ("failure" in ranked) {
       // Busy or unreachable: again on a later step. Anything else would fail
       // the same way again, so it says why and waits for a person.
       const { retry, detail } = ranked.failure;
-      await run(
-        "UPDATE edit_projects SET highlights_rank_status = ?, highlights_rank_error = ? WHERE id = ? AND highlights_rank_status = 'running'",
-        [retry ? "waiting" : "failed", retry ? null : detail, projectId],
-      );
+      await run("UPDATE highlight_searches SET rank_status = ?, rank_error = ? WHERE id = ? AND rank_status = 'running'", [
+        retry ? "waiting" : "failed",
+        retry ? null : detail,
+        searchId,
+      ]);
       return { moving: retry, blocked: retry ? null : detail };
     }
     order = ranked.order;
   }
-  await saveOrder(projectId, order);
+  await saveOrder(searchId, order);
   // New picks, a new number or a new ask while this ran leave it waiting.
-  const done = await run(
-    "UPDATE edit_projects SET highlights_rank_status = 'done', highlights_rank_error = NULL WHERE id = ? AND highlights_rank_status = 'running'",
-    [projectId],
-  );
-  return { moving: done.changes === 0 && (await rankingDue(projectId)), blocked: null };
+  const done = await run("UPDATE highlight_searches SET rank_status = 'done', rank_error = NULL WHERE id = ? AND rank_status = 'running'", [searchId]);
+  return { moving: done.changes === 0 && (await rankingDue(projectId, searchId)), blocked: null };
 }
 
 async function setClip(id: string, fields: Record<string, unknown>, where = ""): Promise<boolean> {
@@ -754,82 +765,74 @@ async function setClip(id: string, fields: Record<string, unknown>, where = ""):
   return res.changes > 0;
 }
 
-/** Replace a clip's unreviewed picks with a new verdict's. */
-export async function saveVerdict(projectId: string, v: ClipVerdict): Promise<void> {
+/** Where one search's reading of one clip stands. */
+async function setRead(searchId: string, footageId: string, fields: Record<string, unknown>, where = ""): Promise<boolean> {
+  const keys = Object.keys(fields);
+  const res = await run(
+    `UPDATE search_clips SET ${keys.map((k) => `${k} = ?`).join(", ")}, updated_at = datetime('now') WHERE search_id = ? AND footage_id = ?${where}`,
+    [...keys.map((k) => fields[k]), searchId, footageId],
+  );
+  return res.changes > 0;
+}
+
+/** Replace a clip's unreviewed picks for one search with a new verdict's. */
+export async function saveVerdict(projectId: string, searchId: string, v: ClipVerdict): Promise<void> {
   await backfillHighlights();
-  await run("DELETE FROM footage_highlights WHERE footage_id = ? AND pick IS NULL", [v.id]);
+  await run("DELETE FROM footage_highlights WHERE footage_id = ? AND search_id = ? AND pick IS NULL", [v.id, searchId]);
   // VALUES keeps this one SELECT: D1 limits compound SELECT terms more
-  // tightly than local SQLite. Eight rows plus the shared guard use 74 binds.
+  // tightly than local SQLite. Eight rows plus the shared guard use 82 binds.
   for (let i = 0; i < v.highlights.length; i += 8) {
     const chunk = v.highlights.slice(i, i + 8);
     await run(
-      `WITH picks(project_id, footage_id, kind, src_in, src_out, text, speaker, score, reason) AS (
-         VALUES ${chunk.map(() => "(?, ?, ?, ?, ?, ?, ?, ?, ?)").join(", ")}
+      `WITH picks(project_id, search_id, footage_id, kind, src_in, src_out, text, speaker, score, reason) AS (
+         VALUES ${chunk.map(() => "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").join(", ")}
        )
-       INSERT INTO footage_highlights (project_id, footage_id, kind, src_in, src_out, text, speaker, score, reason, origin)
+       INSERT INTO footage_highlights (project_id, search_id, footage_id, kind, src_in, src_out, text, speaker, score, reason, origin)
        SELECT picks.*, 'ai' FROM picks
        WHERE EXISTS (SELECT 1 FROM project_footage WHERE id = ? AND project_id = ? AND status = 'ready')`,
-      [...chunk.flatMap((h) => [projectId, v.id, h.kind, h.start, h.end, h.text, h.speaker, h.score, h.reason]), v.id, projectId],
+      [...chunk.flatMap((h) => [projectId, searchId, v.id, h.kind, h.start, h.end, h.text, h.speaker, h.score, h.reason]), v.id, projectId],
     );
   }
-  await setClip(v.id, { highlights_status: "done", highlights_error: null, skip_reason: v.skip });
+  await setRead(searchId, v.id, { status: "done", error: null, skip_reason: v.skip });
 }
 
 /**
- * Read the next few batches of a project's waiting clips. Clips logged since
- * the project asked for highlights join first, and a claim left by a step
- * that died goes back in line. With nothing left to read, the picks are put
- * in order if the project asked for a number of them.
+ * Read the next few batches of a project's waiting clips, the newest search's
+ * first. Clips logged since a search was asked join it (unless it was
+ * stopped), and a claim left by a step that died goes back in line. A search
+ * with nothing left to read puts its picks in order, if it asked for a number.
  */
 export async function stepHighlights(cfg: MediaConfig, key: string | undefined, projectId: string): Promise<HighlightsOutcome> {
-  const project = await get<{ brief: string; highlights_at: string | null; highlights_stopped_at: string | null }>(
-    "SELECT brief, highlights_at, highlights_stopped_at FROM edit_projects WHERE id = ?",
-    [projectId],
-  );
-  if (!project?.highlights_at) return { pending: 0, moving: false, blocked: null };
-  // Stopped, nothing more is read, but what was found is still put in order.
-  if (project.highlights_stopped_at) return { pending: 0, ...(await stepRanking(key, projectId)) };
+  const searches = await query<{ id: string; brief: string }>("SELECT id, brief FROM highlight_searches WHERE project_id = ?", [projectId]);
+  if (!searches.length) return { pending: 0, moving: false, blocked: null };
+  const briefs = new Map(searches.map((s) => [s.id, s.brief]));
   await run(
-    `UPDATE project_footage SET highlights_status = 'waiting'
-      WHERE project_id = ? AND status = 'ready' AND log_status = 'done' AND highlights_status IS NULL`,
+    `INSERT OR IGNORE INTO search_clips (search_id, footage_id, project_id)
+     SELECT s.id, f.id, s.project_id FROM highlight_searches s JOIN project_footage f ON f.project_id = s.project_id
+      WHERE s.project_id = ? AND s.stopped_at IS NULL AND f.status = 'ready' AND f.log_status = 'done'`,
     [projectId],
   );
   await run(
-    `UPDATE project_footage SET highlights_status = 'waiting'
-      WHERE project_id = ? AND highlights_status = 'running' AND updated_at < datetime('now', '-5 minutes')`,
+    "UPDATE search_clips SET status = 'waiting' WHERE project_id = ? AND status = 'running' AND updated_at < datetime('now', '-5 minutes')",
     [projectId],
   );
   if (!key) return { pending: await highlightsPending(projectId), moving: false, blocked: HIGHLIGHTS_NO_KEY };
 
-  const rows = await query<WaitingRow>(
-    `SELECT f.id, f.name, f.folder, f.language, f.log, f.fps, a.id AS asset_id, a.duration, a.media_uid, a.transcript, a.transcript_lang
-       FROM project_footage f JOIN assets a ON a.id = f.asset_id
-      WHERE f.project_id = ? AND f.status = 'ready' AND f.highlights_status = 'waiting'
-      ORDER BY f.folder, f.name
+  const rows = await query<WaitingRow & { search_id: string }>(
+    `SELECT sc.search_id, f.id, f.name, f.folder, f.language, f.log, f.fps, a.id AS asset_id, a.duration, a.media_uid, a.transcript, a.transcript_lang
+       FROM search_clips sc JOIN highlight_searches s ON s.id = sc.search_id
+       JOIN project_footage f ON f.id = sc.footage_id JOIN assets a ON a.id = f.asset_id
+      WHERE sc.project_id = ? AND sc.status = 'waiting' AND f.status = 'ready'
+      ORDER BY s.created_at DESC, s.id, f.folder, f.name
       LIMIT ?`,
     [projectId, HIGHLIGHT_CALLS * BATCH.clips],
   );
-  // What a person reviewed, latest first: each clip's own stretches are never
-  // picked again, and the latest calls across the project are the taste the
-  // reading learns from.
-  const taken = new Map<string, Reviewed[]>();
-  let taste: Taste | undefined;
-  if (rows.length) {
-    const reviewed = await query<ReviewedPick & { footage_id: string; src_in: number; src_out: number }>(
-      `SELECT footage_id, src_in, src_out, text, pick, kind, speaker, score, origin FROM footage_highlights
-        WHERE project_id = ? AND pick IS NOT NULL ORDER BY updated_at DESC, id`,
-      [projectId],
-    );
-    for (const r of reviewed) {
-      taken.set(r.footage_id, [...(taken.get(r.footage_id) ?? []), { start: r.src_in, end: r.src_out, text: r.text, pick: r.pick }]);
-    }
-    taste = tasteFrom(reviewed);
-  }
 
   // The rate and size a timeline for the editor's own software needs, for
   // clips that don't have them yet: fetched together, a few at a time, since
-  // one by one they took most of a step.
-  const missing = rows.filter((r) => r.fps === null && r.media_uid);
+  // one by one they took most of a step. Once per clip, whichever searches wait on it.
+  const seen = new Set<string>();
+  const missing = rows.filter((r) => r.fps === null && r.media_uid && !seen.has(r.id) && !!seen.add(r.id));
   for (let i = 0; i < missing.length; i += 8) {
     await Promise.all(
       missing.slice(i, i + 8).map(async (r) => {
@@ -839,7 +842,8 @@ export async function stepHighlights(cfg: MediaConfig, key: string | undefined, 
     );
   }
 
-  const clips: HighlightClip[] = [];
+  const transcripts = new Map<string, string | null>();
+  const bySearch = new Map<string, HighlightClip[]>();
   for (const r of rows) {
     let log: ClipLog | null = null;
     try {
@@ -848,61 +852,86 @@ export async function stepHighlights(cfg: MediaConfig, key: string | undefined, 
       log = null;
     }
     if (!log || !r.duration) {
-      await setClip(r.id, { highlights_status: "failed", highlights_error: "this clip has no log to read" });
+      await setRead(r.search_id, r.id, { status: "failed", error: "this clip has no log to read" });
       continue;
     }
-    let transcript = r.transcript_lang === r.language ? r.transcript : null;
-    if (transcript === null && r.media_uid) {
-      // Made when the clip was prepared for its log; usually here by now.
-      transcript = await mediaTranscript(cfg, r.media_uid, r.language).catch(() => null);
-      if (transcript !== null) {
-        await run("UPDATE assets SET transcript = ?, transcript_lang = ? WHERE id = ?", [transcript, r.language, r.asset_id]);
+    let transcript = transcripts.get(r.id);
+    if (transcript === undefined) {
+      transcript = r.transcript_lang === r.language ? r.transcript : null;
+      if (transcript === null && r.media_uid) {
+        // Made when the clip was prepared for its log; usually here by now.
+        transcript = await mediaTranscript(cfg, r.media_uid, r.language).catch(() => null);
+        if (transcript !== null) {
+          await run("UPDATE assets SET transcript = ?, transcript_lang = ? WHERE id = ?", [transcript, r.language, r.asset_id]);
+        }
       }
+      transcripts.set(r.id, transcript);
     }
-    clips.push({ id: r.id, name: r.name, folder: r.folder, duration: r.duration, log, transcript: transcript || null, taken: taken.get(r.id) });
+    const clip: HighlightClip = { id: r.id, name: r.name, folder: r.folder, duration: r.duration, log, transcript: transcript || null };
+    bySearch.set(r.search_id, [...(bySearch.get(r.search_id) ?? []), clip]);
   }
 
   // Claim each batch's clips; a clip another step claimed first is left to it.
-  const batches: HighlightClip[][] = [];
-  for (const b of batchClips(clips).slice(0, HIGHLIGHT_CALLS)) {
-    const mine: HighlightClip[] = [];
-    for (const c of b) {
-      if (await setClip(c.id, { highlights_status: "running", highlights_error: null }, " AND highlights_status = 'waiting'")) mine.push(c);
+  // What a person reviewed in a search, latest first: each clip's own stretches
+  // are never picked again for it, and the latest calls are the taste its
+  // reading learns from.
+  const batches: { searchId: string; brief: string; taste: Taste; clips: HighlightClip[] }[] = [];
+  for (const [searchId, clips] of bySearch) {
+    if (batches.length >= HIGHLIGHT_CALLS) break;
+    const reviewed = await query<ReviewedPick & { footage_id: string; src_in: number; src_out: number }>(
+      `SELECT footage_id, src_in, src_out, text, pick, kind, speaker, score, origin FROM footage_highlights
+        WHERE search_id = ? AND pick IS NOT NULL ORDER BY updated_at DESC, id`,
+      [searchId],
+    );
+    const taken = new Map<string, Reviewed[]>();
+    for (const r of reviewed) {
+      taken.set(r.footage_id, [...(taken.get(r.footage_id) ?? []), { start: r.src_in, end: r.src_out, text: r.text, pick: r.pick }]);
     }
-    if (mine.length) batches.push(mine);
+    for (const c of clips) c.taken = taken.get(c.id);
+    const taste = tasteFrom(reviewed);
+    for (const b of batchClips(clips)) {
+      if (batches.length >= HIGHLIGHT_CALLS) break;
+      const mine: HighlightClip[] = [];
+      for (const c of b) {
+        if (await setRead(searchId, c.id, { status: "running", error: null }, " AND status = 'waiting'")) mine.push(c);
+      }
+      if (mine.length) batches.push({ searchId, brief: briefs.get(searchId) ?? "", taste, clips: mine });
+    }
   }
 
   let blocked: string | null = null;
-  let saved = false;
+  const saved = new Set<string>();
   await Promise.all(
     batches.map(async (b) => {
-      const found = await findHighlights(key, project.brief, b, taste);
+      const found = await findHighlights(key, b.brief, b.clips, b.taste);
       if ("failure" in found) {
         // Busy or unreachable: back in line for a later step. Anything else
         // would fail the same way again, so the clips say why.
-        for (const c of b) {
-          await setClip(c.id, found.failure.retry ? { highlights_status: "waiting" } : { highlights_status: "failed", highlights_error: found.failure.detail });
+        for (const c of b.clips) {
+          await setRead(b.searchId, c.id, found.failure.retry ? { status: "waiting" } : { status: "failed", error: found.failure.detail });
         }
         if (!found.failure.retry) blocked = found.failure.detail;
         return;
       }
       const answered = new Set(found.verdicts.map((v) => v.id));
-      for (const v of found.verdicts) await saveVerdict(projectId, v);
-      saved ||= found.verdicts.length > 0;
-      for (const c of b) {
-        if (!answered.has(c.id)) await setClip(c.id, { highlights_status: "failed", highlights_error: "the model gave no answer for this clip" });
+      for (const v of found.verdicts) await saveVerdict(projectId, b.searchId, v);
+      if (found.verdicts.length) saved.add(b.searchId);
+      for (const c of b.clips) {
+        if (!answered.has(c.id)) await setRead(b.searchId, c.id, { status: "failed", error: "the model gave no answer for this clip" });
       }
     }),
   );
   // New picks: the order has to take them in.
-  if (saved) {
-    await run(
-      "UPDATE edit_projects SET highlights_rank_status = 'waiting', highlights_rank_error = NULL WHERE id = ? AND highlights_wanted IS NOT NULL",
-      [projectId],
-    );
+  for (const id of saved) {
+    await run("UPDATE highlight_searches SET rank_status = 'waiting', rank_error = NULL WHERE id = ? AND wanted IS NOT NULL", [id]);
+  }
+  let ranking = false;
+  for (const id of await dueRankings(projectId)) {
+    if ((await highlightsPending(projectId, id)) > 0) continue;
+    const r = await stepRanking(key, projectId, id);
+    ranking ||= r.moving;
+    blocked ??= r.blocked;
   }
   const pending = await highlightsPending(projectId);
-  if (pending > 0) return { pending, moving: !blocked, blocked };
-  const ranking = await stepRanking(key, projectId);
-  return { pending, moving: ranking.moving, blocked: blocked ?? ranking.blocked };
+  return { pending, moving: (pending > 0 && !blocked) || ranking, blocked };
 }
