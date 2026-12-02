@@ -157,7 +157,9 @@ export function HighlightsRoute({ id, navigate }: { id: string; navigate: (to: s
       .get<{ items: { folder: string; status: string; asset: Asset | null }[] }>(`/api/projects/${id}/footage?logs=0&step=0&limit=3000`)
       .then((f) => {
         setFolders([...new Set(f.items.map((i) => i.folder))].sort());
-        setPreview(f.items.slice(0, 3).map((i) => (i.status === "ready" ? i.asset : null)));
+        // Ready clips first: one still importing has no picture to show yet.
+        const ready = (i: { status: string; asset: Asset | null }) => i.status === "ready" && !!i.asset;
+        setPreview([...f.items].sort((a, b) => Number(ready(b)) - Number(ready(a))).slice(0, 3).map((i) => (ready(i) ? i.asset : null)));
       })
       .catch(() => {});
   }, [id, footageRev]);
@@ -324,6 +326,7 @@ export function HighlightsRoute({ id, navigate }: { id: string; navigate: (to: s
           projectId={id}
           total={list.clips.total}
           analysed={list.clips.logged}
+          preparing={list.clips.preparing}
           preview={preview}
           onChanged={() => {
             setFootageRev((r) => r + 1);
@@ -438,12 +441,15 @@ function LibrarySources({
   projectId,
   total,
   analysed,
+  preparing,
   preview,
   onChanged,
 }: {
   projectId: string;
   total: number;
   analysed: number;
+  /** Still importing or being analysed; a clip that failed is neither. */
+  preparing: number;
   preview: (Asset | null)[];
   onChanged: () => void;
 }) {
@@ -488,9 +494,11 @@ function LibrarySources({
         <p className="text-fine text-muted">
           {total === 0
             ? "Add one from your library, or add a Drive folder in the editor."
-            : analysed >= total
-              ? "All of them are read for highlights."
-              : `${analysed} of ${total} analysed. The rest join as they finish.`}
+            : preparing > 0
+              ? `${analysed} of ${total} analysed, ${preparing} still on the way.`
+              : analysed < total
+                ? `${analysed} of ${total} analysed.`
+                : "All of them are read for highlights."}
         </p>
       </div>
       <button className={btnSecondary} onClick={() => setOpen(!open)} aria-expanded={open}>
