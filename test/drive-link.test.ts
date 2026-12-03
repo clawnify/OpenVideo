@@ -156,3 +156,10 @@ describe("isCameraOriginal", () => {
     expect(isCameraOriginal("insv.mp4")).toBe(false);
   });
 });
+
+describe("an Insta360 preview", () => {
+  it("is a video whatever type Drive gives it, so a 360 take is logged from it", () => {
+    expect(isVideoEntry({ id: "x".repeat(28), name: "LRV_20261202_170726_01_009.lrv", folder: false, mimeType: "application/octet-stream" })).toBe(true);
+    expect(isVideoEntry({ id: "x".repeat(28), name: "VID_20261202_170726_00_009.insv", folder: false, mimeType: "application/octet-stream" })).toBe(false);
+  });
+});

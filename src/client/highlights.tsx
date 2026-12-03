@@ -24,7 +24,8 @@ import {
   X,
 } from "lucide-react";
 import { api, frameUrl, MediaVideo, type Asset } from "./edit";
-import { EmptyState, Kbd, Popover, PopoverContent, PopoverTrigger, SelectTrigger, btnDanger, btnGhost, btnIcon, btnPrimary, btnSecondary, card } from "./ui";
+import { isPreview360, Render360 } from "./render360";
+import { EmptyState, Kbd, Popover, PopoverContent, PopoverTrigger, Segmented, SelectTrigger, btnDanger, btnGhost, btnIcon, btnPrimary, btnSecondary, card } from "./ui";
 
 type Kind = "soundbite" | "broll";
 type Pick = "keep" | "drop" | null;
@@ -429,7 +430,7 @@ export function HighlightsRoute({ id, navigate }: { id: string; navigate: (to: s
                   )}
                 </div>
                 <div className="order-1 lg:order-2 lg:sticky lg:top-4">
-                  {current && <Viewer h={current} onPick={decide} onSpeaker={(name) => setSpeaker(current, name)} />}
+                  {current && <Viewer projectId={id} h={current} onPick={decide} onSpeaker={(name) => setSpeaker(current, name)} />}
                 </div>
               </div>
             )}
@@ -1040,34 +1041,6 @@ function Searches({
   );
 }
 
-function Segmented<T extends string | number>({
-  value,
-  options,
-  onChange,
-  label,
-}: {
-  value: T;
-  options: { value: T; label: string }[];
-  onChange: (v: T) => void;
-  label: string;
-}) {
-  return (
-    <div role="radiogroup" aria-label={label} className="inline-flex rounded-sm bg-surface-sunken p-0.5">
-      {options.map((o) => (
-        <button
-          key={String(o.value)}
-          role="radio"
-          aria-checked={value === o.value}
-          onClick={() => onChange(o.value)}
-          className={`h-6 px-2 rounded-xs text-fine whitespace-nowrap ${value === o.value ? "bg-surface text-foreground shadow-raised" : "text-muted hover:text-foreground"}`}
-        >
-          {o.label}
-        </button>
-      ))}
-    </div>
-  );
-}
-
 function FilterBar({
   filters,
   setFilters,
@@ -1251,7 +1224,7 @@ function PickRow({
 }
 
 /** The selected pick, played from its in to its out. Space plays it again. */
-function Viewer({ h, onPick, onSpeaker }: { h: Highlight; onPick: (p: Pick) => void; onSpeaker: (name: string) => void }) {
+function Viewer({ projectId, h, onPick, onSpeaker }: { projectId: string; h: Highlight; onPick: (p: Pick) => void; onSpeaker: (name: string) => void }) {
   const video = useRef<HTMLMediaElement | null>(null);
   const asset = useMemo(() => asAsset({ ...h.clip }), [h.clip]);
   const range = useRef({ start: h.start, end: h.end });
@@ -1316,6 +1289,7 @@ function Viewer({ h, onPick, onSpeaker }: { h: Highlight; onPick: (p: Pick) => v
         <Kbd>↑</Kbd>
         <Kbd>↓</Kbd> move · <Kbd>Space</Kbd> play · <Kbd>U</Kbd> undo
       </p>
+      {isPreview360(h.clip.name) && <Render360 key={h.id} projectId={projectId} h={h} />}
     </div>
   );
 }

@@ -94,7 +94,9 @@ function decodeEntities(s: string): string {
     .replace(/&#39;/g, "'");
 }
 
-const VIDEO_EXT = /\.(mp4|mov|m4v|mkv|webm|avi|mpg|mpeg|mxf|mts|m2ts|flv|3gp)$/i;
+// `lrv` is an Insta360 camera's preview, an MP4 under its own name, which Drive
+// may not call a video: it is what a 360 take is logged and searched from.
+const VIDEO_EXT = /\.(mp4|mov|m4v|mkv|webm|avi|mpg|mpeg|mxf|mts|m2ts|flv|3gp|lrv)$/i;
 
 export function isVideoName(name: string): boolean {
   return VIDEO_EXT.test(name);
