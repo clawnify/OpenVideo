@@ -13,8 +13,11 @@ export type View = { yaw: number; pitch: number; roll: number; fov: number };
 /** A spot on one lens's picture: 0 to 1 across and down. */
 export type Spot = { lens: 0 | 1; x: number; y: number };
 /**
- * How a preview frame holds the lenses: both side by side (front lens left), or
- * only the front one, when the video host kept the first of two video tracks.
+ * How a preview frame holds the lenses: both side by side, or only the front
+ * one, when the video host kept the first of two video tracks. Side by side,
+ * the camera puts the back lens on the left and the front lens on the right:
+ * the original's tracks are the other way round (front first), so a preview
+ * read the original's way aims every render at the opposite side.
  */
 export type Layout = "side_by_side" | "front_only";
 /** Pixels as a canvas holds them: RGBA, row by row. */
@@ -111,7 +114,7 @@ export function layoutOf(width: number, height: number): Layout | null {
 /** Where a spot on a lens is on the whole frame (0 to 1), or null if the frame doesn't show that lens. */
 export function framePoint(layout: Layout, spot: Spot): { x: number; y: number } | null {
   if (layout === "front_only") return spot.lens === 0 ? { x: spot.x, y: spot.y } : null;
-  return { x: (spot.lens + spot.x) / 2, y: spot.y };
+  return { x: (1 - spot.lens + spot.x) / 2, y: spot.y };
 }
 
 function sample(src: Pixels, layout: Layout, d: Vec, out: Uint8ClampedArray, at: number) {
