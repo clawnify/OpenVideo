@@ -331,9 +331,9 @@ body {
   }
 }
 
-/* A highlight's mark, and the frame inside the edge of a clip cut to exactly
-   one: a run from one blue to the other. The frame's mask leaves only its
-   padding showing, so it follows the rounded corners. */
+/* A highlight's mark, the label of a clip cut to exactly one, and that clip's
+   border while it is selected: a run from one blue to the other. The frame's
+   mask leaves only its padding showing, so it follows the rounded corners. */
 @layer components {
   .highlight-fill,
   .highlight-frame {

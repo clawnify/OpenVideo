@@ -7205,7 +7205,9 @@ function TimelinePanel({
                     e.stopPropagation();
                     setSel({ area: "main", i: seg.i });
                   }}
-                  className={`absolute top-1 bottom-1 rounded-xs overflow-hidden bg-black cursor-grab ${selected ? "ring-2 ring-ring" : "shadow-edge"}`}
+                  className={`absolute top-1 bottom-1 rounded-xs overflow-hidden bg-black cursor-grab ${
+                    selected && !onHighlight ? "ring-2 ring-ring" : "shadow-edge"
+                  }`}
                   style={{ left: seg.start * zoom, width: w }}
                   title={onHighlight ? `${a?.name}, cut to a highlight` : a?.name}
                 >
@@ -7233,13 +7235,19 @@ function TimelinePanel({
                     <img src={assetUrl(a)} className="w-full h-full object-cover" />
                   ) : null}
                   <FadeRamps fadeIn={seg.el.fadeIn} fadeOut={seg.el.fadeOut} heard={seg.dur} zoom={zoom} height={MAIN_H - 8} />
+                  {/* Cut to a highlight, its mark gives way to the label below, and
+                      selected, its border is the highlight's blues. */}
                   {onHighlight ? (
-                    <span aria-hidden className="highlight-frame pointer-events-none absolute inset-0 rounded-xs" />
+                    selected && <span aria-hidden className="highlight-frame pointer-events-none absolute inset-0 z-10 rounded-xs" />
                   ) : (
                     <HighlightMarks ranges={marks} from={from} to={from + seg.dur} />
                   )}
                   {/* Clear of the cut's mark, which sits half over a clip's start. */}
-                  <div className={`absolute ${seg.i > 0 ? "left-3" : "left-1"} bottom-0.5 text-fine text-on-accent/90 drop-shadow truncate max-w-[90%] tabular-nums`}>
+                  <div
+                    className={`absolute ${seg.i > 0 ? "left-3" : "left-1"} bottom-0.5 text-fine truncate max-w-[90%] tabular-nums ${
+                      onHighlight ? "highlight-fill rounded-xs px-1 text-white" : "text-on-accent/90 drop-shadow"
+                    }`}
+                  >
                     {a?.name} · {seg.dur.toFixed(1)}s
                   </div>
                   <div onPointerDown={trimDrag(seg.i, "l")} className="absolute left-0 top-0 bottom-0 w-2 cursor-ew-resize bg-white/0 hover:bg-white/30" />
