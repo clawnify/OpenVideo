@@ -7317,7 +7317,7 @@ function TimelinePanel({
                   {onHighlight ? (
                     <>
                       {selected && <span aria-hidden className="highlight-frame pointer-events-none absolute inset-0 z-10 rounded-xs" />}
-                      <span aria-hidden className="highlight-fill pointer-events-none absolute right-2.5 bottom-1 grid place-items-center w-4 h-4 rounded-full">
+                      <span aria-hidden className="highlight-fill pointer-events-none absolute right-1 bottom-1 grid place-items-center w-4 h-4 rounded-full">
                         <Sparkles className="w-2.5 h-2.5 text-white" />
                       </span>
                     </>
