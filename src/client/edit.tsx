@@ -118,6 +118,8 @@ import {
   Library,
   FolderOpen,
   Share,
+  MoveVertical,
+  MoveHorizontal,
 } from "lucide-react";
 import {
   ConfirmDialog,
@@ -631,20 +633,25 @@ function useSourceDurations(edl: Edl, assets: Asset[]) {
   return { srcDur, resolveAsset: resolve };
 }
 
-/** Width of one filmstrip frame. Fixed at every clip length and during a trim: a trim shows more or fewer frames, never wider ones. */
-const STRIP_TILE = 64;
+/**
+ * Width of one filmstrip frame on a strip `height` px high: about a landscape
+ * frame's shape, in steps of 32 px so moving the track-height slider changes
+ * the frames shown only now and then. The same at every clip length and
+ * during a trim: a trim shows more or fewer frames, never wider ones.
+ */
+const stripTile = (height: number) => Math.max(64, Math.round((height * 16) / 9 / 32) * 32);
 /** Frames one strip draws at most; past that the rest of a very long clip stays dark. Raise it, or draw only the frames in view, if long masters at high zoom need them. */
 const STRIP_MAX = 400;
 
 /**
  * The frames a clip's filmstrip shows. They sit on a grid in the source's own
- * time, one frame per STRIP_TILE px at this zoom, so trimming either edge
+ * time, one frame per `tile` px at this zoom, so trimming either edge
  * uncovers or hides frames without moving or resampling the ones that stay.
  * `left` is from the clip's left edge; `t` is the source second to show,
  * never past `end` (the source's length, when known).
  */
-function stripTiles(from: number, to: number, zoom: number, end = Infinity) {
-  const step = STRIP_TILE / zoom;
+function stripTiles(from: number, to: number, zoom: number, tile: number, end = Infinity) {
+  const step = tile / zoom;
   const first = Math.floor(from / step + 1e-9);
   const last = Math.min(first + STRIP_MAX - 1, Math.max(first, Math.ceil(to / step - 1e-9) - 1));
   const out: { k: number; left: number; t: number }[] = [];
@@ -663,7 +670,8 @@ function FilmStrip({ url, from, to, zoom, end, width, height }: {
   const ref = useRef<HTMLCanvasElement>(null);
   // Bumped as frames decode, to draw them.
   const [decoded, setDecoded] = useState(0);
-  const tiles = useMemo(() => stripTiles(from, to, zoom, end), [from, to, zoom, end]);
+  const cell = stripTile(height);
+  const tiles = useMemo(() => stripTiles(from, to, zoom, cell, end), [from, to, zoom, cell, end]);
 
   useEffect(() => {
     const ctx = ref.current?.getContext("2d");
@@ -673,12 +681,12 @@ function FilmStrip({ url, from, to, zoom, end, width, height }: {
       const frame = stripFrames.get(stripKey(url, tile.t));
       if (!frame) continue;
       // Fill the cell without distorting the frame: scale to cover, then take the middle of what does not fit.
-      const scale = Math.max(STRIP_TILE / frame.width, height / frame.height);
-      const sw = Math.min(frame.width, STRIP_TILE / scale);
+      const scale = Math.max(cell / frame.width, height / frame.height);
+      const sw = Math.min(frame.width, cell / scale);
       const sh = Math.min(frame.height, height / scale);
-      ctx.drawImage(frame, (frame.width - sw) / 2, (frame.height - sh) / 2, sw, sh, tile.left, 0, STRIP_TILE, height);
+      ctx.drawImage(frame, (frame.width - sw) / 2, (frame.height - sh) / 2, sw, sh, tile.left, 0, cell, height);
     }
-  }, [url, tiles, width, height, decoded]);
+  }, [url, tiles, cell, width, height, decoded]);
 
   // Decode only what is missing, and only once the clip stops changing, so a
   // trim in progress does not restart the decoder on every pointer move.
@@ -720,17 +728,18 @@ function FilmStrip({ url, from, to, zoom, end, width, height }: {
  * Decoding a master in the browser to draw ten thumbnails competed with
  * playback for the same bytes, which is part of what made it stutter.
  */
-function FrameStrip({ asset, from, to, zoom, end }: { asset: Asset; from: number; to: number; zoom: number; end?: number }) {
+function FrameStrip({ asset, from, to, zoom, height, end }: { asset: Asset; from: number; to: number; zoom: number; height: number; end?: number }) {
+  const cell = stripTile(height);
   return (
     <div className="relative w-full h-full">
-      {stripTiles(from, to, zoom, end).map((tile) => (
+      {stripTiles(from, to, zoom, cell, end).map((tile) => (
         <img
           key={tile.k}
           src={frameUrl(asset, tile.t)}
           alt=""
           loading="lazy"
           className="absolute top-0 h-full object-cover"
-          style={{ left: tile.left, width: STRIP_TILE }}
+          style={{ left: tile.left, width: cell }}
         />
       ))}
     </div>
@@ -1994,7 +2003,7 @@ function LeftPanel({
   );
   const hasFootage = footage.list.counts.total > 0;
   const [view, setView] = useState<"project" | "library">(hasFootage ? "project" : "library");
-  const [railW, setRailW] = useRailWidth();
+  const [railW, setRailW] = useStoredSize(RAIL_W);
   const library = useMemo(() => assets.filter((a) => !footageIds.has(a.id)), [assets, footageIds]);
   const { ready: mediaReady, ingesting: mediaIngesting, failed: mediaFailed } = useMediaReady(library);
   const [deleting, setDeleting] = useState<Asset | null>(null);
@@ -2700,23 +2709,24 @@ function highlightsText(a: Asset): string {
 /** The media rail's width on a wide screen: dragged by its edge, kept for the next visit. */
 const RAIL_W = { min: 240, max: 720, initial: 240, key: "openvideo.railWidth" };
 
-function useRailWidth() {
-  const [w, setW] = useState(() => {
+/** A size the editor keeps on this device for the next visit, within its bounds. */
+function useStoredSize(spec: { min: number; max: number; initial: number; key: string }) {
+  const [n, setN] = useState(() => {
     try {
-      const n = Number(localStorage.getItem(RAIL_W.key));
-      return n >= RAIL_W.min ? Math.min(n, RAIL_W.max) : RAIL_W.initial;
+      const v = Number(localStorage.getItem(spec.key));
+      return v >= spec.min ? Math.min(v, spec.max) : spec.initial;
     } catch {
-      return RAIL_W.initial;
+      return spec.initial;
     }
   });
   useEffect(() => {
     try {
-      localStorage.setItem(RAIL_W.key, String(w));
+      localStorage.setItem(spec.key, String(n));
     } catch {
-      // Storage refused (a private window): the width lasts the visit.
+      // Storage refused (a private window): the size lasts the visit.
     }
-  }, [w]);
-  return [w, setW] as const;
+  }, [spec.key, n]);
+  return [n, setN] as const;
 }
 
 /** The rail's right edge: drag it, or use the arrow keys; a double click puts it back. */
@@ -6919,12 +6929,14 @@ function ExportControls({ projectId, format, disabled }: { projectId: string; fo
 // ── timeline ────────────────────────────────────────────────────────────────
 
 const RULER_H = 22;
-const MAIN_H = 40;
+/** The video track's height, set with the slider beside zoom and kept; the other tracks follow it. */
+const TRACK_H = { min: 32, max: 128, initial: 56, key: "openvideo.trackHeight" };
+/** An overlay or audio track's height for a video track `main` pixels high. */
+const rowHeight = (main: number) => Math.round(main * 0.75);
 /** Space between neighbouring clips on the main track, in pixels. */
 const CLIP_GAP = 4;
 /** The least reach of a highlight edge's snap, and how far past it a trim edge is carried before it lets go, in pixels. */
 const SNAP_PX = 8;
-const ROW_H = 30;
 const HEAD_W = 96;
 /** After a trim, the playhead waits this many seconds before the cut, so play runs straight into it. */
 const LISTEN_BEFORE_CUT = 5;
@@ -6973,6 +6985,8 @@ function TimelinePanel({
 }) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const [zoom, setZoom] = useState(40); // px per second
+  const [mainH, setMainH] = useStoredSize(TRACK_H);
+  const rowH = rowHeight(mainH);
   // The visible width of the track area. The ruler and every row reach at
   // least this far, so a short or empty project does not stop mid-screen.
   const [viewW, setViewW] = useState(0);
@@ -7160,6 +7174,19 @@ function TimelinePanel({
           <Trash2 className="w-4 h-4" />
         </button>
         <div className="flex-1" />
+        <MoveVertical className="w-3.5 h-3.5 text-muted shrink-0" aria-hidden />
+        <input
+          type="range"
+          min={TRACK_H.min}
+          max={TRACK_H.max}
+          value={mainH}
+          onChange={(e) => setMainH(Number(e.target.value))}
+          onDoubleClick={() => setMainH(TRACK_H.initial)}
+          className="w-20 accent-foreground"
+          aria-label="Track height"
+          title="Track height"
+        />
+        <MoveHorizontal className="w-3.5 h-3.5 text-muted shrink-0 ml-2" aria-hidden />
         <input
           type="range"
           min={10}
@@ -7211,7 +7238,7 @@ function TimelinePanel({
           </div>
 
           {/* main track */}
-          <TrackRow label="Video" height={MAIN_H} group>
+          <TrackRow label="Video" height={mainH} group>
             {segments.map((seg) => {
               const a = resolveAsset(seg.el.src);
               const selected = sel?.area === "main" && sel.i === seg.i;
@@ -7267,6 +7294,7 @@ function TimelinePanel({
                         from={(seg.el as MainVideo).trimStart ?? 0}
                         to={((seg.el as MainVideo).trimStart ?? 0) + seg.dur}
                         zoom={zoom}
+                        height={mainH - 8}
                         end={srcDur(seg.el.src)}
                       />
                     ) : (
@@ -7277,13 +7305,13 @@ function TimelinePanel({
                         zoom={zoom}
                         end={srcDur(seg.el.src)}
                         width={Math.round(w)}
-                        height={MAIN_H - 8}
+                        height={mainH - 8}
                       />
                     )
                   ) : a ? (
                     <img src={assetUrl(a)} className="w-full h-full object-cover" />
                   ) : null}
-                  <FadeRamps fadeIn={seg.el.fadeIn} fadeOut={seg.el.fadeOut} heard={seg.dur} zoom={zoom} height={MAIN_H - 8} />
+                  <FadeRamps fadeIn={seg.el.fadeIn} fadeOut={seg.el.fadeOut} heard={seg.dur} zoom={zoom} height={mainH - 8} />
                   {/* Cut to a highlight, its mark gives way to a spark at its foot,
                       and selected, its border is the highlight's blues. */}
                   {onHighlight ? (
@@ -7365,7 +7393,7 @@ function TimelinePanel({
             <TrackRow
               key={track.id}
               label={`Overlay ${ti + 1}`}
-              height={ROW_H}
+              height={rowH}
               action={
                 <button
                   onClick={() => update((d) => (d.overlays![ti].hidden = !d.overlays![ti].hidden))}
@@ -7387,7 +7415,7 @@ function TimelinePanel({
                     } ${el.type === "text" ? "bg-track-text-tint text-track-text" : "bg-track-image-tint text-track-image"} ${track.hidden ? "opacity-40" : ""}`}
                     style={{ left: el.startTime * zoom, width: Math.max(14, el.duration * zoom) }}
                   >
-                    <FadeRamps fadeIn={el.fadeIn} fadeOut={el.fadeOut} heard={heardFor(el.startTime, el.duration, total)} zoom={zoom} height={ROW_H - 8} />
+                    <FadeRamps fadeIn={el.fadeIn} fadeOut={el.fadeOut} heard={heardFor(el.startTime, el.duration, total)} zoom={zoom} height={rowH - 8} />
                     {/* relative: above the ramps, which are positioned */}
                     {el.type === "text" ? <TypeIcon className="relative w-3 h-3 shrink-0" /> : <ImageIcon className="relative w-3 h-3 shrink-0" />}
                     <span className="relative truncate">{el.type === "text" ? (el as OverlayText).text : resolveAsset((el as OverlayMedia).src)?.name}</span>
@@ -7403,7 +7431,7 @@ function TimelinePanel({
             <TrackRow
               key={track.id}
               label={`Audio ${ti + 1}`}
-              height={ROW_H}
+              height={rowH}
               action={
                 <button
                   onClick={() => update((d) => (d.audio![ti].muted = !d.audio![ti].muted))}
@@ -7429,8 +7457,8 @@ function TimelinePanel({
                     style={{ left: el.startTime * zoom, width: w }}
                     title={a?.name}
                   >
-                    {a && <Waveform url={assetUrl(a)} width={Math.round(w)} height={ROW_H - 8} />}
-                    <FadeRamps fadeIn={el.fadeIn} fadeOut={el.fadeOut} heard={heardFor(el.startTime, dur, total)} zoom={zoom} height={ROW_H - 8} />
+                    {a && <Waveform url={assetUrl(a)} width={Math.round(w)} height={rowH - 8} />}
+                    <FadeRamps fadeIn={el.fadeIn} fadeOut={el.fadeOut} heard={heardFor(el.startTime, dur, total)} zoom={zoom} height={rowH - 8} />
                     <div onPointerDown={floatDrag("aud", ti, i, "resize")} className="absolute right-0 top-0 bottom-0 w-2 cursor-ew-resize" />
                   </div>
                 );
