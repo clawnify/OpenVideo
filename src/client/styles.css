@@ -57,6 +57,12 @@
   --track-text-tint: #f2eef9;
   --track-audio: #c0632a;
   --track-audio-tint: #f9ede8;
+  /* A video's highlights, marked along the foot of its thumbnail and of its
+     clips on the timeline, and around a clip cut to exactly one: each in a
+     run of blues from --highlight to --highlight-end. Drawn over the video,
+     so one value in both themes. */
+  --highlight: #38c6ff;
+  --highlight-end: #3d5afe;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -289,6 +295,12 @@ body {
    the recipe is a DEFAULT and any utility on the element overrides it, which
    is the precedence a component author expects. */
 @layer base {
+  /* Every scroll area's bar is thin, in the border colour, on no track.
+     On every element: scrollbar-width does not inherit. */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--border) transparent;
+  }
   .field {
     width: 100%;
     height: 2rem;
@@ -316,6 +328,22 @@ body {
   }
   .field:disabled {
     color: var(--faint);
+  }
+}
+
+/* A highlight's mark, and the frame inside the edge of a clip cut to exactly
+   one: a run from one blue to the other. The frame's mask leaves only its
+   padding showing, so it follows the rounded corners. */
+@layer components {
+  .highlight-fill,
+  .highlight-frame {
+    background: linear-gradient(90deg, var(--highlight), var(--highlight-end));
+  }
+  .highlight-frame {
+    padding: 2px;
+    mask:
+      linear-gradient(#000 0 0) content-box exclude,
+      linear-gradient(#000 0 0);
   }
 }
 

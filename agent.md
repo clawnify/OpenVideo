@@ -12,8 +12,10 @@ Base URL: this app's own origin. All endpoints are under `/api`.
 ## Media library
 
 Everything a project uses lives in the media library. `GET /api/assets` lists
-it as `[{ id, key, name, content_type, size, duration }]`; a project references
-a file as `asset:<id>`. Users upload from the editor's Media panel; you can
+it as `[{ id, key, name, content_type, size, duration, highlights }]`, where
+`highlights` is the video's highlights as `[in, out]` seconds, earliest first
+(the editor marks them on the clip); a project references a file as
+`asset:<id>`. Users upload from the editor's Media panel; you can
 upload with a multipart `POST /api/assets` (field `file`), which returns the
 new asset row.
 
@@ -131,7 +133,7 @@ otherwise), `next_offset`, and `items`:
   "id": "…", "name": "B_0012.MP4", "folder": "Day 1/Cam B",
   "status": "ready",                       // waiting | importing | ready | failed
   "received": null,                        // while it comes in a piece at a time: { "bytes", "size" }
-  "asset": { "id": "…", "duration": 41.2 }, // the EDL uses "asset:<id>"
+  "asset": { "id": "…", "duration": 41.2, "highlights": [[12.0, 18.4]] }, // the EDL uses "asset:<id>"
   "log_status": "done",                    // preparing | running | done | failed
   "log": {
     "summary": "…", "kind": "interview", "quality": "good", "issues": "",

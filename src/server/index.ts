@@ -115,11 +115,24 @@ interface Asset {
   deleting: number;
 }
 
+/**
+ * A video's highlights as `[in, out]` seconds, read with it: the editor marks
+ * them on the clip's thumbnail and on the timeline. Every highlight found in a
+ * project is published to `library_highlights`, so this one table covers both.
+ */
+const HIGHLIGHT_RANGES = `(SELECT json_group_array(json_array(h.src_in, h.src_out)) FROM library_highlights h
+     WHERE h.asset_id = a.id AND h.deleted_at IS NULL) AS highlights`;
+
+function highlightRanges(json: string | null): [number, number][] {
+  const ranges = (json ? JSON.parse(json) : []) as [number, number][];
+  return ranges.sort((x, y) => x[0] - y[0]);
+}
+
 app.get("/api/assets", async (c) => {
   // Footage a project took from a Drive folder is that project's own: it is
   // listed only with ?project=<its id>, never in the library at large.
-  const rows = await query<Asset>(
-    `SELECT * FROM assets a
+  const rows = await query<Asset & { highlights: string | null }>(
+    `SELECT a.*, ${HIGHLIGHT_RANGES} FROM assets a
       WHERE NOT EXISTS (SELECT 1 FROM project_footage f WHERE f.asset_id = a.id AND f.source_kind = 'drive' AND f.project_id IS NOT ?)
          OR EXISTS (SELECT 1 FROM library_highlights h WHERE h.asset_id = a.id AND h.deleted_at IS NULL)
          OR EXISTS (SELECT 1 FROM edit_projects p, json_tree(p.edl) j WHERE p.id = ? AND j.key = 'src' AND j.value = 'asset:' || a.id)
@@ -127,7 +140,7 @@ app.get("/api/assets", async (c) => {
     [c.req.query("project") ?? null, c.req.query("project") ?? null],
   );
   c.executionCtx.waitUntil(sweepUploads(c.env).catch((err) => console.error("upload sweep:", String(err))));
-  return c.json(rows);
+  return c.json(rows.map((r) => ({ ...r, highlights: highlightRanges(r.highlights) })));
 });
 
 app.post("/api/assets", async (c) => {
@@ -1699,6 +1712,8 @@ interface FootageItemRow {
   media_uid: string | null;
   upload_size: number | null;
   upload_done: number | null;
+  /** Only where the query reads HIGHLIGHT_RANGES. */
+  highlights?: string | null;
 }
 
 function footageOut(r: FootageItemRow) {
@@ -1726,6 +1741,7 @@ function footageOut(r: FootageItemRow) {
           size: r.size,
           duration: r.duration,
           media_uid: r.media_uid,
+          ...(r.highlights !== undefined && { highlights: highlightRanges(r.highlights) }),
         }
       : null,
     log_status: r.log_status,
@@ -1774,7 +1790,7 @@ app.get("/api/projects/:id/footage", async (c) => {
     params.push(status);
   }
   const rows = await query<FootageItemRow>(
-    `SELECT ${FOOTAGE_COLUMNS},
+    `SELECT ${FOOTAGE_COLUMNS}, ${HIGHLIGHT_RANGES},
             CASE WHEN f.log IS NULL THEN NULL
                  WHEN ? THEN f.log
                  ELSE json_object('summary', json_extract(f.log, '$.summary'),

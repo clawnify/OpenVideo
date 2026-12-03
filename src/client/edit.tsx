@@ -32,6 +32,7 @@ import {
 import { parseVtt, type Cue } from "../shared/transcript";
 import { fadeGain, heardFor } from "../shared/fade";
 import { sharedPrefix } from "../shared/names";
+import { isHighlight, marksIn, type Range } from "../shared/highlight-marks";
 import { repeatPasses } from "../shared/passes";
 import { playbackVerdict } from "../shared/playback";
 import {
@@ -114,6 +115,9 @@ import {
   VolumeX,
   ArrowUpDown,
   Rows2,
+  Library,
+  FolderOpen,
+  Share,
 } from "lucide-react";
 import {
   ConfirmDialog,
@@ -153,6 +157,8 @@ export interface Asset {
   duration?: number | null;
   /** Set when the footage lives on the media service rather than in storage. */
   media_uid?: string | null;
+  /** Its highlights' in and out, in seconds, earliest first. */
+  highlights?: Range[];
 }
 
 /** A clip from one of the project's Drive folders. The log here is its short form. */
@@ -1988,6 +1994,7 @@ function LeftPanel({
   );
   const hasFootage = footage.list.counts.total > 0;
   const [view, setView] = useState<"project" | "library">(hasFootage ? "project" : "library");
+  const [railW, setRailW] = useRailWidth();
   const library = useMemo(() => assets.filter((a) => !footageIds.has(a.id)), [assets, footageIds]);
   const { ready: mediaReady, ingesting: mediaIngesting, failed: mediaFailed } = useMediaReady(library);
   const [deleting, setDeleting] = useState<Asset | null>(null);
@@ -2018,11 +2025,14 @@ function LeftPanel({
   return (
     /* The rail is surface-sunken; the canvas beside it stays white. The step
        between them is small, and the border carries the separation. */
-    <div className={`${pane === "library" ? "flex" : "hidden"} lg:flex w-full lg:w-60 shrink-0 border-r border-border bg-surface-sunken min-h-0`}>
-      {/* On a short screen the last tabs were below the fold with no way to
-          reach them: there the tabs are icons only, and the column scrolls if
-          even those do not fit. */}
-      <div className="w-14 shrink-0 border-r border-border flex flex-col items-center py-3 gap-1 overflow-y-auto [scrollbar-width:none]">
+    <div
+      className={`${pane === "library" ? "flex" : "hidden"} lg:flex relative w-full lg:w-[var(--rail-w)] shrink-0 border-r border-border bg-surface-sunken min-h-0`}
+      style={{ "--rail-w": `${railW}px` } as React.CSSProperties}
+    >
+      <RailResizer width={railW} onWidth={setRailW} />
+      {/* Icons only, each named in its tooltip and to screen readers. The
+          column scrolls if even these do not fit a short screen. */}
+      <div className="w-12 shrink-0 border-r border-border flex flex-col items-center py-3 gap-1 overflow-y-auto [scrollbar-width:none]">
         {(
           [
             ["media", Film, "Media"],
@@ -2038,14 +2048,14 @@ function LeftPanel({
             onClick={() => setTab(key)}
             aria-pressed={tab === key}
             title={label}
-            className={`relative w-11 py-2 shrink-0 rounded-sm flex flex-col items-center gap-1 text-fine ${
+            className={`relative w-9 h-9 shrink-0 rounded-sm grid place-items-center ${
               tab === key ? "bg-surface text-foreground shadow-raised" : "text-muted hover:text-foreground"
             }`}
           >
             <Icon className="w-4 h-4" />
-            <span className="[@media(max-height:820px)]:sr-only">{label}</span>
+            <span className="sr-only">{label}</span>
             {key === "comments" && comments.open > 0 && (
-              <span className="absolute top-1 right-1 min-w-4 h-4 px-1 rounded-full bg-primary text-on-primary text-[10px] leading-4 tabular-nums">
+              <span className="absolute -top-1 -right-1 min-w-4 h-4 px-1 rounded-full bg-primary text-on-primary text-[10px] leading-4 tabular-nums">
                 <span className="sr-only">, </span>
                 {comments.open}
                 <span className="sr-only"> open</span>
@@ -2059,7 +2069,13 @@ function LeftPanel({
           <CommentsPanel comments={comments} onShow={onShowComment} />
         ) : tab === "highlights" ? <SharedHighlights onAdd={h => {
           const asset = highlightAsset(h);
-          setAssets(prev => prev.some(a => a.id === asset.id) ? prev : [...prev, asset]);
+          // Its range is marked at once, even if the editor read the clip before it was found.
+          const range: Range = [h.src_in, h.src_out];
+          const withRange = (have: Range[] = []) =>
+            have.some(([i, o]) => i === h.src_in && o === h.src_out) ? have : [...have, range].sort((x, y) => x[0] - y[0]);
+          setAssets(prev => prev.some(a => a.id === asset.id)
+            ? prev.map(a => a.id === asset.id ? { ...a, highlights: withRange(a.highlights) } : a)
+            : [...prev, { ...asset, highlights: [range] }]);
           update(d => d.main.elements.push({ id: rid(), type: "video", src: `asset:${asset.id}`, trimStart: h.src_in, duration: h.src_out - h.src_in }));
         }} /> : tab === "captions" ? (
           <CaptionsPanel
@@ -2088,22 +2104,24 @@ function LeftPanel({
               </button>
             )}
             {tab === "media" && hasFootage && (
-              <div className="grid grid-cols-2 gap-0.5 p-0.5 mb-3 rounded-sm bg-surface shadow-edge">
+              <div className="inline-grid grid-cols-2 gap-0.5 p-0.5 mb-3 rounded-sm bg-surface shadow-edge">
                 {(
                   [
-                    ["project", "This project"],
-                    ["library", "Library"],
+                    ["project", FolderOpen, "This project"],
+                    ["library", Library, "Library"],
                   ] as const
-                ).map(([key, label]) => (
+                ).map(([key, Icon, label]) => (
                   <button
                     key={key}
                     onClick={() => setView(key)}
                     aria-pressed={view === key}
-                    className={`h-7 rounded-xs text-fine ${
+                    aria-label={label}
+                    title={label}
+                    className={`grid place-items-center w-9 h-7 rounded-xs ${
                       view === key ? "bg-surface-sunken text-foreground" : "text-muted hover:text-foreground"
                     }`}
                   >
-                    {label}
+                    <Icon className="w-4 h-4" />
                   </button>
                 ))}
               </div>
@@ -2208,21 +2226,24 @@ function LeftPanel({
               }}
             />
             {uploads.length > 0 && <UploadTray uploads={uploads} />}
-            <div className="space-y-2">
+            {list.length > 0 ? (
+            <div className={TILE_GRID}>
               {list.map((a) => {
                 const preparing = !!a.media_uid && !mediaReady.has(a.id);
+                const about = highlightsText(a);
                 return (
-                <div key={a.id} className="relative group/tile">
+                <div key={a.id} className="relative group/tile min-w-0">
                 <button
                   onClick={() => !preparing && onAdd(a)}
                   disabled={preparing}
-                  title={mediaFailed.has(a.id) ? "This clip could not be prepared. Delete it and upload it again." : preparing ? "Still being prepared" : "Add to timeline"}
+                  title={mediaFailed.has(a.id) ? "This clip could not be prepared. Delete it and upload it again." : preparing ? "Still being prepared" : `${a.name}\nAdd to timeline`}
                   aria-label={`Add ${a.name} to the timeline`}
-                  className="block w-full text-left rounded-sm bg-surface shadow-edge overflow-hidden hover:bg-surface-sunken group disabled:hover:bg-surface"
+                  aria-describedby={about ? `about-${a.id}` : undefined}
+                  className="block w-full text-left"
                 >
                   {isVideoAsset(a) ? (
                     preparing ? (
-                      <div className="w-full h-20 grid place-items-center bg-surface-sunken text-fine text-muted gap-1">
+                      <TileFace blank>
                         {mediaIngesting.has(a.id) && (
                           <>
                             <Loader2 className="w-4 h-4 animate-spin" />
@@ -2230,54 +2251,64 @@ function LeftPanel({
                           </>
                         )}
                         {mediaFailed.has(a.id) && <span className="text-danger">Could not be prepared</span>}
-                      </div>
-                    ) : a.media_uid ? (
-                      <img src={frameUrl(a, 1)} alt="" className="w-full h-20 object-cover bg-black" />
+                      </TileFace>
                     ) : (
-                      <video src={assetUrl(a)} muted preload="metadata" className="w-full h-20 object-cover bg-black" />
+                      <TileFace asset={a}>
+                        {a.media_uid ? (
+                          <img src={frameUrl(a, 1)} alt="" loading="lazy" className={FACE_MEDIA} />
+                        ) : (
+                          <video src={assetUrl(a)} muted preload="metadata" className={FACE_MEDIA} />
+                        )}
+                      </TileFace>
                     )
                   ) : isImageAsset(a) ? (
-                    <img src={assetUrl(a)} alt="" className="w-full h-20 object-cover bg-black" />
+                    <TileFace asset={a}>
+                      <img src={assetUrl(a)} alt="" loading="lazy" className={FACE_MEDIA} />
+                    </TileFace>
                   ) : (
-                    <div className="w-full h-12 grid place-items-center bg-track-audio-tint">
+                    <TileFace asset={a} audio>
                       <Music className="w-5 h-5 text-track-audio" />
-                    </div>
+                    </TileFace>
                   )}
-                  <div className={`pl-2 ${a.media_uid && !preparing ? "pr-14" : "pr-8"} py-1.5 text-fine truncate text-muted group-hover:text-foreground`}>{a.name}</div>
+                  <span className="mt-1 block text-fine text-muted truncate group-hover/tile:text-foreground">{a.name}</span>
                 </button>
-                {a.media_uid && isVideoAsset(a) && !preparing && (
+                {about && <span id={`about-${a.id}`} className="sr-only">{about}</span>}
+                {/* On the picture, so they take no width from the name. Shown on
+                    hover or keyboard focus; screens without hover and agents
+                    (data-hover-only) always see them. */}
+                <span className="absolute left-1 top-1 flex gap-0.5">
+                  {a.media_uid && isVideoAsset(a) && !preparing && (
+                    <button
+                      onClick={() => void downloadTranscript(a).then(setTranscriptNote)}
+                      data-hover-only
+                      className={tileAction}
+                      aria-label={`Download the transcript of ${a.name}`}
+                      title="Download transcript"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                   <button
-                    onClick={() => void downloadTranscript(a).then(setTranscriptNote)}
+                    onClick={() => setDeleting(a)}
                     data-hover-only
-                    className="absolute right-7 bottom-0.5 grid place-items-center w-6 h-6 rounded-xs text-faint hover:text-foreground hover:bg-surface-sunken opacity-0 transition-opacity group-hover/tile:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100"
-                    aria-label={`Download the transcript of ${a.name}`}
-                    title="Download transcript"
+                    className={`${tileAction} hover:text-danger hover:bg-danger-tint`}
+                    aria-label={`Delete ${a.name} from the library`}
+                    title="Delete from the library"
                   >
-                    <Download className="w-3.5 h-3.5" />
+                    <Trash2 className="w-3.5 h-3.5" />
                   </button>
-                )}
-                {/* Shown on hover or keyboard focus. Screens without hover and
-                    agents (data-hover-only) always see it. */}
-                <button
-                  onClick={() => setDeleting(a)}
-                  data-hover-only
-                  className="absolute right-1 bottom-0.5 grid place-items-center w-6 h-6 rounded-xs text-faint hover:text-danger hover:bg-danger-tint opacity-0 transition-opacity group-hover/tile:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100"
-                  aria-label={`Delete ${a.name} from the library`}
-                  title="Delete from the library"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
+                </span>
                 </div>
                 );
               })}
-              {list.length === 0 && (
-                <p className="text-fine text-muted py-4 text-center">
-                  {tab === "audio"
-                    ? "No music or voiceover yet. Upload an audio file to mix it under the cut."
-                    : "No footage yet. Upload a clip or a still, then click it to put it on the timeline."}
-                </p>
-              )}
             </div>
+            ) : (
+              <p className="text-fine text-muted py-4 text-center">
+                {tab === "audio"
+                  ? "No music or voiceover yet. Upload an audio file to mix it under the cut."
+                  : "No footage yet. Upload a clip or a still, then click it to put it on the timeline."}
+              </p>
+            )}
           </>
             )}
           </>
@@ -2316,7 +2347,16 @@ function useFootage(
         setAssets((prev) => {
           const have = new Set(prev.map((a) => a.id));
           const add = ready.filter((a) => !have.has(a.id));
-          return add.length ? [...prev, ...add] : prev;
+          // Highlights found since are marked on the clips already read.
+          const fresh = new Map(ready.map((a) => [a.id, a.highlights]));
+          let marked = false;
+          const next = prev.map((a) => {
+            const h = fresh.get(a.id);
+            if (!h || JSON.stringify(h) === JSON.stringify(a.highlights ?? [])) return a;
+            marked = true;
+            return { ...a, highlights: h };
+          });
+          return add.length || marked ? [...next, ...add] : prev;
         });
         const c = l.counts;
         const inFlight = c.importing + c.logging;
@@ -2465,9 +2505,9 @@ function FootagePanel({
             <span className="truncate">{folder}</span>
             <span className="ml-auto tabular-nums text-faint">{items.length}</span>
           </summary>
-          <div className="mt-1 space-y-0.5">
+          <div className={`mt-1 ${TILE_GRID}`}>
             {items.map((i) => (
-              <FootageRow key={i.id} item={i} label={i.name.slice(prefix.length)} onAdd={onAdd} onDelete={onDelete} />
+              <FootageTile key={i.id} item={i} label={i.name.slice(prefix.length)} onAdd={onAdd} onDelete={onDelete} />
             ))}
           </div>
         </details>
@@ -2476,7 +2516,7 @@ function FootagePanel({
   );
 }
 
-function FootageRow({
+function FootageTile({
   item,
   label,
   onAdd,
@@ -2490,46 +2530,57 @@ function FootageRow({
 }) {
   const asset = item.status === "ready" ? item.asset : null;
   const line = footageLine(item);
-  const failed = item.status === "failed" || item.log_status === "failed";
+  const about = useId();
+  // The log is not shown: the picture and the name tell the clips apart. It
+  // stays in the page, read by screen readers and by agents.
+  const description = [
+    item.log && `${KIND_LABEL[item.log.kind]}${item.log.quality === "unusable" ? ", unusable" : ""}`,
+    line,
+    asset && highlightsText(asset),
+  ]
+    .filter(Boolean)
+    .join(". ");
   return (
-    <div className="relative group/tile">
+    <div className="relative group/tile min-w-0">
       <button
         onClick={() => asset && onAdd(asset)}
         disabled={!asset}
-        title={`${item.name}\n${line}${asset ? "\n\nAdd to timeline" : ""}`}
+        title={asset ? `${item.name}\nAdd to timeline` : `${item.name}\n${line}`}
         aria-label={asset ? `Add ${item.name} to the timeline` : `${item.name}: ${line}`}
-        className="w-full p-1 rounded-sm text-left hover:bg-surface disabled:hover:bg-transparent"
+        aria-describedby={about}
+        className="block w-full text-left"
       >
-        <div className="flex gap-2 items-start">
-          <div className="w-14 h-8 shrink-0 rounded-xs overflow-hidden bg-surface-sunken grid place-items-center text-faint">
-            {asset ? (
-              <img src={frameUrl(asset, 1)} alt="" loading="lazy" className="w-full h-full object-cover bg-black" />
-            ) : item.status === "importing" ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+        {asset ? (
+          <TileFace asset={asset}>
+            <img src={frameUrl(asset, 1)} alt="" loading="lazy" className={FACE_MEDIA} />
+          </TileFace>
+        ) : (
+          <TileFace blank>
+            {item.status === "importing" ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
             ) : item.status === "failed" ? (
-              <X className="w-3.5 h-3.5 text-danger" />
+              <X className="w-4 h-4 text-danger" />
             ) : (
-              <Film className="w-3.5 h-3.5" />
+              <Film className="w-4 h-4" />
             )}
-          </div>
-          <div className="min-w-0 flex-1 text-fine text-foreground break-words line-clamp-2">{label}</div>
-        </div>
-        <div className={`mt-0.5 text-fine line-clamp-2 ${failed ? "text-danger" : "text-muted"}`}>
-          {item.log && (
-            <span className="text-faint">
-              {KIND_LABEL[item.log.kind]}
-              {item.log.quality === "unusable" && ", unusable"} ·{" "}
-            </span>
-          )}
-          {line}
-        </div>
+            <span className={`px-2 text-center line-clamp-2 ${item.status === "failed" ? "text-danger" : ""}`}>{line}</span>
+          </TileFace>
+        )}
+        <span className="mt-1 block text-fine text-muted truncate group-hover/tile:text-foreground">{label}</span>
+        {asset && item.log_status === "failed" && (
+          <span className="block text-fine text-danger truncate" title={line}>
+            Not logged
+          </span>
+        )}
       </button>
+      <span id={about} className="sr-only">
+        {description}
+      </span>
       {asset && item.source_kind !== "library" && (
-        // On the thumbnail, so it takes no width from the name beside it.
         <button
           onClick={() => onDelete(asset)}
           data-hover-only
-          className="absolute left-1 top-1 grid place-items-center w-6 h-6 rounded-xs bg-surface/90 text-muted hover:text-danger hover:bg-danger-tint opacity-0 transition-opacity group-hover/tile:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100"
+          className={`absolute left-1 top-1 ${tileAction} hover:text-danger hover:bg-danger-tint`}
           aria-label={`Delete ${item.name} from this project`}
           title="Delete from this project"
         >
@@ -2537,6 +2588,127 @@ function FootageRow({
         </button>
       )}
     </div>
+  );
+}
+
+/** Tiles fill the rail: one column at its narrowest, two or more as it is dragged wider. */
+const TILE_GRID = "grid grid-cols-[repeat(auto-fill,minmax(7rem,1fr))] gap-x-2 gap-y-3";
+/** A tile's picture, the whole frame on black: a tall clip sits between bars, never cropped. */
+const FACE_MEDIA = "absolute inset-0 w-full h-full object-contain";
+/** A small button on a tile's picture, shown on hover or keyboard focus. */
+const tileAction =
+  "grid place-items-center w-6 h-6 rounded-xs bg-surface/90 text-muted hover:text-foreground opacity-0 transition-opacity group-hover/tile:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100";
+
+/**
+ * A tile's picture in the media rail: the clip's length at its top right and
+ * its highlights along its foot. `blank` is the face of one with no picture
+ * yet, holding its status.
+ */
+function TileFace({ asset, blank, audio, children }: { asset?: Asset; blank?: boolean; audio?: boolean; children: React.ReactNode }) {
+  const dur = asset?.duration ?? 0;
+  return (
+    <span
+      className={`relative block aspect-video rounded-sm overflow-hidden shadow-edge transition-shadow group-hover/tile:shadow-raised ${
+        blank ? "bg-surface text-fine text-muted" : audio ? "bg-track-audio-tint" : "bg-black"
+      }`}
+    >
+      {blank || audio ? <span className="absolute inset-0 flex flex-col items-center justify-center gap-1">{children}</span> : children}
+      {dur > 0 && (
+        // Backed, so it reads on a bright frame as well as a dark one.
+        <span className={`absolute top-1 right-1 px-1 rounded-xs text-fine tabular-nums ${audio ? "text-track-audio" : "bg-black/50 text-white"}`}>
+          {fmtClock(dur)}
+        </span>
+      )}
+      {dur > 0 && asset?.highlights && <HighlightMarks ranges={asset.highlights} from={0} to={dur} />}
+    </span>
+  );
+}
+
+/** A video's highlights along the foot of a strip showing `from` to `to` of it. */
+function HighlightMarks({ ranges, from, to }: { ranges: Range[]; from: number; to: number }) {
+  const marks = marksIn(ranges, from, to);
+  if (!marks.length) return null;
+  return (
+    <span aria-hidden className="pointer-events-none absolute inset-x-0 bottom-0 h-1">
+      {marks.map((m, k) => (
+        <span
+          key={k}
+          className="highlight-fill absolute inset-y-0 min-w-1 rounded-full"
+          style={{ left: `${m.left * 100}%`, width: `${m.width * 100}%` }}
+        />
+      ))}
+    </span>
+  );
+}
+
+/** A video's highlights in words, for its tile's description. */
+function highlightsText(a: Asset): string {
+  const h = a.highlights ?? [];
+  if (!h.length) return "";
+  const shown = h.slice(0, 8).map(([i, o]) => `${fmtClock(i)} to ${fmtClock(o)}`);
+  return `${h.length} ${h.length === 1 ? "highlight" : "highlights"}: ${shown.join(", ")}${h.length > 8 ? ", and more" : ""}`;
+}
+
+/** The media rail's width on a wide screen: dragged by its edge, kept for the next visit. */
+const RAIL_W = { min: 240, max: 720, initial: 240, key: "openvideo.railWidth" };
+
+function useRailWidth() {
+  const [w, setW] = useState(() => {
+    try {
+      const n = Number(localStorage.getItem(RAIL_W.key));
+      return n >= RAIL_W.min ? Math.min(n, RAIL_W.max) : RAIL_W.initial;
+    } catch {
+      return RAIL_W.initial;
+    }
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem(RAIL_W.key, String(w));
+    } catch {
+      // Storage refused (a private window): the width lasts the visit.
+    }
+  }, [w]);
+  return [w, setW] as const;
+}
+
+/** The rail's right edge: drag it, or use the arrow keys; a double click puts it back. */
+function RailResizer({ width, onWidth }: { width: number; onWidth: (w: number) => void }) {
+  // Never more than half the window: the player beside it keeps the rest.
+  const clamp = (w: number) => Math.round(Math.max(RAIL_W.min, Math.min(RAIL_W.max, window.innerWidth / 2, w)));
+  return (
+    <div
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="Resize the media panel"
+      aria-valuemin={RAIL_W.min}
+      aria-valuemax={RAIL_W.max}
+      aria-valuenow={width}
+      tabIndex={0}
+      title="Drag to resize"
+      onPointerDown={(e) => {
+        e.preventDefault();
+        const el = e.currentTarget;
+        const x0 = e.clientX;
+        el.setPointerCapture(e.pointerId);
+        const move = (ev: PointerEvent) => onWidth(clamp(width + ev.clientX - x0));
+        const end = () => {
+          el.removeEventListener("pointermove", move);
+          el.removeEventListener("pointerup", end);
+          el.removeEventListener("pointercancel", end);
+        };
+        el.addEventListener("pointermove", move);
+        el.addEventListener("pointerup", end);
+        el.addEventListener("pointercancel", end);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+          e.preventDefault();
+          onWidth(clamp(width + (e.key === "ArrowRight" ? 32 : -32)));
+        }
+      }}
+      onDoubleClick={() => onWidth(RAIL_W.initial)}
+      className="hidden lg:block absolute top-0 bottom-0 -right-1 w-2 z-20 cursor-col-resize touch-none outline-none hover:bg-ring/30 focus-visible:bg-ring/30 active:bg-ring/40"
+    />
   );
 }
 
@@ -6462,7 +6634,7 @@ function ShareControl({ projectId }: { projectId: string }) {
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
         <button className={btnSecondary} title="Share a link to this video">
-          <Link2 className="w-4 h-4" /> <span className="hidden sm:inline">Share</span>
+          <Share className="w-4 h-4" /> <span className="hidden sm:inline">Share</span>
         </button>
       </PopoverTrigger>
       <PopoverContent align="end" width="w-80">
@@ -6985,6 +7157,11 @@ function TimelinePanel({
               // stays exact. Without it the two halves of a split fused into
               // one strip; each piece should read as its own video.
               const w = Math.max(8, seg.dur * zoom - CLIP_GAP);
+              // The part of its video the clip plays, and whether that is
+              // exactly one of the video's highlights (to a frame).
+              const from = seg.el.type === "video" ? ((seg.el as MainVideo).trimStart ?? 0) : 0;
+              const marks = seg.el.type === "video" ? (a?.highlights ?? []) : [];
+              const onHighlight = isHighlight(marks, from, from + seg.dur, 1 / edl.output.fps);
               return (
                 <ContextMenu key={seg.el.id}>
                 <ContextMenuTrigger asChild>
@@ -7017,7 +7194,7 @@ function TimelinePanel({
                   }}
                   className={`absolute top-1 bottom-1 rounded-xs overflow-hidden bg-black cursor-grab ${selected ? "ring-2 ring-ring" : "shadow-edge"}`}
                   style={{ left: seg.start * zoom, width: w }}
-                  title={a?.name}
+                  title={onHighlight ? `${a?.name}, cut to a highlight` : a?.name}
                 >
                   {seg.el.type === "video" && a && seg.dur > 0 ? (
                     a.media_uid ? (
@@ -7043,6 +7220,11 @@ function TimelinePanel({
                     <img src={assetUrl(a)} className="w-full h-full object-cover" />
                   ) : null}
                   <FadeRamps fadeIn={seg.el.fadeIn} fadeOut={seg.el.fadeOut} heard={seg.dur} zoom={zoom} height={MAIN_H - 8} />
+                  {onHighlight ? (
+                    <span aria-hidden className="highlight-frame pointer-events-none absolute inset-0 rounded-xs" />
+                  ) : (
+                    <HighlightMarks ranges={marks} from={from} to={from + seg.dur} />
+                  )}
                   {/* Clear of the cut's mark, which sits half over a clip's start. */}
                   <div className={`absolute ${seg.i > 0 ? "left-3" : "left-1"} bottom-0.5 text-fine text-on-accent/90 drop-shadow truncate max-w-[90%] tabular-nums`}>
                     {a?.name} · {seg.dur.toFixed(1)}s
