@@ -2386,9 +2386,45 @@ console.log("ALL OK");
   world.v360Refusal = null;
   assert.deepEqual([x.status, x.data.status, x.data.error], [201, "failed", "Couldn't start the render: This workspace has used its 360 minutes this month."]);
 
+  // From the editor: a timeline clip of the preview asks for its render by
+  // its asset. The cut names the render; its export plays the render in the
+  // clip's place, at the same moment, or says which clip isn't ready.
+  const aim = { start: 11, end: 19, size: "720x1280", view: good.view };
+  x = await ask("POST", "/api/projects/p360/renders360", { ...aim, asset_id: "nope" });
+  assert.deepEqual([x.status, x.data.error], [404, "not_found"]);
+  x = await ask("POST", "/api/projects/p360/renders360", { ...aim, asset_id: "alrv" });
+  assert.equal(x.status, 201, JSON.stringify(x.data));
+  assert.deepEqual([...world.v360.values()].at(-1).body.source, { drive: { file_id: fid("insv") } }, "the clip's footage, found by its asset");
+  const r360 = x.data.id;
+  x = await ask("GET", `/api/projects/p360/renders360?ids=${r360},${rid},nope`);
+  assert.deepEqual(x.data.items.map((r) => r.id).sort(), [r360, rid].sort(), "the renders named, and no others");
+  assert.deepEqual((await ask("GET", "/api/projects/p360/renders360?ids=")).data.items, []);
+  p.db.prepare("INSERT INTO edit_projects (id, name, edl, parent_id) VALUES ('v360', 'Kite edit', '{}', 'p360')").run();
+  const cut360 = (clip) => ({ version: 1, output: { width: 720, height: 1280, fps: 30, background: "#000000" }, main: { elements: [
+    { id: "m", type: "video", src: `asset:${p.db.prepare("SELECT asset_id FROM renders_360 WHERE id = ?").get(rid).asset_id}`, duration: 2 },
+    { id: "a", type: "video", src: "asset:alrv", render360: { id: r360 }, ...clip },
+  ] }, overlays: [], audio: [] });
+  x = await ask("PUT", "/api/projects/v360", { edl: cut360({ trimStart: 12, duration: 6 }) });
+  assert.equal(x.status, 200, JSON.stringify(x.data));
+  const edits = world.renders ?? 0;
+  x = await ask("POST", "/api/projects/v360/export", { quality: "draft" });
+  assert.deepEqual([x.status, x.data.error, x.data.detail], [422, "render_360_not_ready", "Clip 2 is still rendering from its 360 original. Export once it's done."]);
+  for (let i = 0; i < 3; i++) await ask("GET", `/api/projects/p360/renders360?ids=${r360}`);
+  const made = p.db.prepare("SELECT asset_id FROM renders_360 WHERE id = ?").get(r360).asset_id;
+  assert.ok(made, "the render is done");
+  x = await ask("POST", "/api/projects/v360/export", { quality: "draft" });
+  assert.equal(x.status, 201, JSON.stringify(x.data));
+  assert.equal(world.renders, edits + 1, "one render asked for, once the clip's was done");
+  const sentClip = world.lastEdit.edl.main.elements[1];
+  assert.deepEqual([sentClip.trimStart, sentClip.duration, "render360" in sentClip], [1, 6, false], "the render, from the clip's own moment in it");
+  assert.notEqual(sentClip.src, world.lastEdit.edl.main.elements[0].src, "the new render's video, not the earlier one");
+  x = await ask("PUT", "/api/projects/v360", { edl: cut360({ trimStart: 9, duration: 6 }) });
+  x = await ask("POST", "/api/projects/v360/export", { quality: "draft" });
+  assert.deepEqual([x.status, x.data.detail], [422, "Clip 2 was trimmed past its 360 render. Render it again, then export."]);
+
   // The frame to aim on comes from this app's origin, larger than a thumbnail.
   x = await ask("GET", "/api/assets/alrv/still?t=16");
   assert.deepEqual([x.status, x.type], [200, "image/jpeg"]);
   assert.equal(world.stills.at(-1), `https://stream.test/${uid}/thumbnails/thumbnail.jpg?time=16s&height=720`);
-  console.log("20 ok: a 360 preview's moment renders from its camera original and joins the library and the project once; it goes in the original's Drive folder once, a refusal says why without the link, and the folder isn't read back; refusals say why; the aiming frame is served same-origin");
+  console.log("20 ok: a 360 preview's moment renders from its camera original and joins the library and the project once; it goes in the original's Drive folder once, a refusal says why without the link, and the folder isn't read back; refusals say why; the aiming frame is served same-origin; a timeline clip renders by its asset, and exports from its render in its place, or is named until it can");
 }
