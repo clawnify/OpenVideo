@@ -396,6 +396,19 @@ the same moment; until then, or if it failed or the clip is trimmed past it,
 the export refuses with `render_360_not_ready`, naming the clip. Aiming again is
 a new render and a new `id`; the old one stays, so the change can be undone.
 
+A preview clip on the main track can also keep its own aim, with or without a
+render: `"view360": { "yaw", "pitch", "roll", "fov" }`, the same degrees as a
+render's `view`. The editor always shows a preview clip flat, through its aim
+(the front lens, `{ 0, 0, 0, 100 }`, when it has none), in the render's shape:
+`1280x720` for a landscape or square video, `720x1280` for a taller one. The aim
+holds still for the whole clip, however long. It is the editor's alone: the
+export never sends it, and it needs a render like any other preview clip, so a
+clip longer than 2 minutes is cut first (each piece keeps the aim) and each
+piece rendered with that `view`. When the aim and the render's `view` differ,
+the export refuses, saying the clip was aimed again since its render. A preview
+clip with no render at all is refused the same way, so a cut never exports the
+camera's two lenses.
+
 ## API
 
 | Method | Path | Purpose |
