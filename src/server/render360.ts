@@ -1,15 +1,22 @@
 import { Hono } from "hono";
+import type { ConnectionsEnv } from "@clawnify/connections";
+import { enqueueJob, verifyDelivery, type QueueEnv } from "@clawnify/queue";
 import { ClawnifyServicesError, getVideo360Reframe, startVideo360Reframe } from "@clawnify/services";
 import { get, query, run } from "./db";
+import { driveParent, driveUploadFromLink } from "./drive";
+import { bookStep } from "./footage";
 import { importMedia } from "./media";
 
 // A moment found in an Insta360 camera's preview (the small .lrv it records
 // beside each .insv), rendered as a flat video from the camera original in the
 // same Drive folder. The aim is chosen on the preview (src/shared/camera360.ts);
 // the 360 service renders it on a server of its own, which takes minutes. The
-// result joins the library as a video of its own.
+// result joins the library as a video of its own and the project as a clip in
+// the original's folder, then is put in that folder in Drive too. The clip
+// carries the Drive file's id, so looking in the folder again knows the file
+// and never brings it in a second time.
 
-export type Render360Env = { CLAWNIFY_TOKEN?: string; SERVICES_URL?: string };
+export type Render360Env = ConnectionsEnv & QueueEnv & { CLAWNIFY_TOKEN?: string; SERVICES_URL?: string };
 type Env = Render360Env;
 
 /** The sizes the service renders: landscape or portrait, 720p, or 1080p at twice the cost. */
@@ -19,11 +26,15 @@ const MAX_SECONDS = 120;
 // A request that never confirmed its job, or a result whose import stopped
 // half way, is picked up again after this.
 const STALE_MS = 120_000;
+// A copy to Drive takes seconds (136 MB in 10 s); one asked for or claimed
+// this long ago stopped, and says so.
+const DRIVE_STALE_MS = 10 * 60_000;
 
 type Row = {
   id: string; project_id: string; footage_id: string; highlight_id: string | null; camera_file_id: string;
   src_in: number; src_out: number; view: string; width: number; height: number; status: string; attempt: string;
   job_id: string | null; stage: string | null; error: string | null; asset_id: string | null; created_at: string; updated_at: number;
+  drive_status: "waiting" | "uploading" | "done" | "failed" | null; drive_file_id: string | null; drive_error: string | null; drive_at: number | null;
   asset_name?: string | null;
 };
 
@@ -32,6 +43,8 @@ const out = (r: Row) => ({
   id: r.id, footage_id: r.footage_id, highlight_id: r.highlight_id, start: r.src_in, end: r.src_out,
   view: JSON.parse(r.view), size: `${r.width}x${r.height}`, status: r.status, stage: r.stage, error: r.error,
   asset_id: r.asset_id, asset_name: r.asset_name ?? null, created_at: r.created_at,
+  drive_status: r.drive_status, drive_error: r.drive_error,
+  drive_url: r.drive_file_id ? `https://drive.google.com/file/d/${encodeURIComponent(r.drive_file_id)}/view` : null,
 });
 const mmss = (t: number) => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, "0")}`;
 
@@ -86,7 +99,8 @@ renders360.get("/api/projects/:id/footage/:fid/camera-original", async (c) => {
 renders360.get("/api/projects/:id/renders360", async (c) => {
   const id = c.req.param("id");
   const rows = await query<Row>("SELECT * FROM renders_360 WHERE project_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 100", [id]);
-  for (const r of rows) await settle(c.env, r);
+  const origin = new URL(c.req.url).origin;
+  for (const r of rows) await settle(c.env, origin, r);
   const now = await query<Row>(
     `SELECT r.*, a.name AS asset_name FROM renders_360 r LEFT JOIN assets a ON a.id = r.asset_id
       WHERE r.project_id = ? ORDER BY r.created_at DESC, r.rowid DESC LIMIT 100`,
@@ -134,8 +148,138 @@ renders360.post("/api/projects/:id/renders360", async (c) => {
   return c.json(out(row!), 201);
 });
 
-/** Bring one render up to date with its job; a finished one joins the library, once. */
-async function settle(env: Env, r: Row) {
+// Put a finished render in Drive again, or for the first time when it was
+// rendered before renders went to Drive.
+renders360.post("/api/projects/:id/renders360/:rid/drive", async (c) => {
+  const r = await get<Row>("SELECT * FROM renders_360 WHERE id = ? AND project_id = ?", [c.req.param("rid"), c.req.param("id")]);
+  if (!r) return c.json({ error: "not_found", detail: "This render is no longer in the project." }, 404);
+  if (r.status !== "done" || !r.asset_id) return c.json({ error: "not_ready", detail: "The render isn't finished yet." }, 409);
+  if (r.drive_status === "done" || ((r.drive_status === "waiting" || r.drive_status === "uploading") && !driveStale(r))) {
+    return c.json(out(r));
+  }
+  await askDrive(c.env, new URL(c.req.url).origin, r.id);
+  return c.json(out((await get<Row>("SELECT * FROM renders_360 WHERE id = ?", [r.id]))!));
+});
+
+// The queue's delivery: copy one render to Drive. Always a 2xx: a render that
+// is gone, already copied, or held by another delivery has nothing for this
+// one to do, and a failure is kept on the render for a person to retry.
+renders360.post("/api/renders360/drive", async (c) => {
+  const body = await c.req.text();
+  const signed = await verifyDelivery(body, {
+    signature: c.req.header("X-Queue-Signature") ?? null,
+    timestamp: c.req.header("X-Queue-Timestamp") ?? null,
+    keyId: c.req.header("X-Queue-Key-Id") ?? null,
+  }).catch(() => false);
+  if (!signed) return c.json({ error: "unauthorized" }, 401);
+  let rid = "";
+  try {
+    rid = String((JSON.parse(body) as { render_id?: unknown }).render_id ?? "");
+  } catch {
+    /* answered below */
+  }
+  const now = Date.now();
+  const claim = await run("UPDATE renders_360 SET drive_status = 'uploading', drive_at = ? WHERE id = ? AND status = 'done' AND drive_status = 'waiting'", [now, rid]);
+  if (!claim.changes) return c.json({ ok: true, status: "nothing to do" });
+  const r = (await get<Row>("SELECT * FROM renders_360 WHERE id = ?", [rid]))!;
+  const copied = await copyToDrive(c.env, r);
+  if ("error" in copied) {
+    await run("UPDATE renders_360 SET drive_status = 'failed', drive_error = ? WHERE id = ? AND drive_status = 'uploading' AND drive_at = ?", [copied.error, rid, now]);
+    return c.json({ ok: true, status: "failed" });
+  }
+  await joinProject(r, r.asset_id!, copied.fileId);
+  await run("UPDATE renders_360 SET drive_status = 'done', drive_file_id = ?, drive_error = NULL WHERE id = ? AND drive_status = 'uploading' AND drive_at = ?", [copied.fileId, rid, now]);
+  return c.json({ ok: true, status: "done" });
+});
+
+const driveStale = (r: Row) => Date.now() - (r.drive_at ?? 0) > DRIVE_STALE_MS;
+
+/** Ask the queue to copy a finished render to Drive. A queue that can't take it is said on the render. */
+async function askDrive(env: Env, origin: string, rid: string) {
+  const now = Date.now();
+  await run("UPDATE renders_360 SET drive_status = 'waiting', drive_error = NULL, drive_at = ? WHERE id = ?", [now, rid]);
+  try {
+    await enqueueJob(env, {
+      targetUrl: `${origin}/api/renders360/drive`,
+      payload: { render_id: rid },
+      runAt: new Date(now),
+      // Per render and per asking: Try again is an asking of its own.
+      idempotencyKey: `render360-drive-${new URL(origin).host}-${rid}-${now}`,
+      maxAttempts: 3,
+    });
+  } catch {
+    await run("UPDATE renders_360 SET drive_status = 'failed', drive_error = ? WHERE id = ? AND drive_at = ?", ["Couldn't start the copy to Drive.", rid, now]);
+  }
+}
+
+/** Drive's reason, without the render's link: it reads the file for days. */
+const reason = (e: unknown) => (e instanceof Error ? e.message : String(e)).replace(/https?:\/\/\S+/g, "the render's link").slice(0, 300);
+
+/** Put the render's file in the folder of its camera original in Drive, as a new file. */
+async function copyToDrive(env: Env, r: Row): Promise<{ fileId: string } | { error: string }> {
+  if (!r.job_id || !env.CLAWNIFY_TOKEN) return { error: "Rendering from 360 originals is not configured." };
+  let url: string | undefined;
+  try {
+    // The job hands out a fresh link to its file each time it is read.
+    const job = await getVideo360Reframe(sdk(env), r.job_id);
+    if (job.status === "done") url = job.files[0]?.url;
+  } catch (e) {
+    if (e instanceof ClawnifyServicesError && (e.status === 404 || e.status === 410)) {
+      return { error: "The render service no longer keeps this render's file. Render it again to put it in Drive." };
+    }
+    return { error: "The render service didn't answer. Try again." };
+  }
+  if (!url) return { error: "The render service no longer keeps this render's file. Render it again to put it in Drive." };
+  let folderId: string | null;
+  try {
+    folderId = await driveParent(env, r.camera_file_id);
+  } catch (e) {
+    return { error: `Couldn't find the camera original's folder: ${reason(e)}` };
+  }
+  if (!folderId) return { error: "The camera original is in no folder the Drive connection can see." };
+  const asset = await get<{ name: string }>("SELECT name FROM assets WHERE id = ?", [r.asset_id]);
+  try {
+    const file = await driveUploadFromLink(env, { url, name: asset?.name ?? "360 render.mp4", mimeType: "video/mp4", folderId });
+    return { fileId: file.id };
+  } catch (e) {
+    return { error: reason(e) };
+  }
+}
+
+/**
+ * The render as a clip of its project, in its original's folder: a reference
+ * to the library video, so deleting the project never deletes it. With the
+ * Drive file's id as its key, looking in the folder again skips the file.
+ */
+async function joinProject(r: Row, assetId: string, driveFileId?: string) {
+  const clip = await get<{ name: string; folder: string; language: string }>(
+    `SELECT a.name, f.folder, f.language FROM assets a, project_footage f WHERE a.id = ? AND f.id = ? AND f.project_id = ?`,
+    [assetId, r.footage_id, r.project_id],
+  );
+  if (!clip) return;
+  await run(
+    `INSERT INTO project_footage (project_id, drive_file_id, source_kind, name, folder, language, status, asset_id)
+     SELECT ?, ?, 'library', ?, ?, ?, 'ready', ?
+      WHERE EXISTS (SELECT 1 FROM edit_projects WHERE id = ?)
+        AND NOT EXISTS (SELECT 1 FROM project_footage WHERE project_id = ? AND source_kind = 'library' AND asset_id = ?)`,
+    [r.project_id, `asset:${assetId}`, clip.name, clip.folder, clip.language, assetId, r.project_id, r.project_id, assetId],
+  );
+  if (!driveFileId) return;
+  // A look in the folder since the copy may have listed the file to bring in.
+  await run(
+    `DELETE FROM project_footage WHERE project_id = ? AND drive_file_id = ? AND source_kind = 'drive' AND asset_id IS NULL AND status IN ('waiting', 'failed')`,
+    [r.project_id, driveFileId],
+  );
+  await run(
+    "UPDATE project_footage SET drive_file_id = ? WHERE project_id = ? AND source_kind = 'library' AND asset_id = ?",
+    [driveFileId, r.project_id, assetId],
+  ).catch(() => {
+    // Already being brought in from the folder: that copy stands for it.
+  });
+}
+
+/** Bring one render up to date with its job; a finished one joins the library and the project, once, then goes to Drive. */
+async function settle(env: Env, origin: string, r: Row) {
   const now = Date.now();
   if ((r.status === "starting" || r.status === "importing") && now - r.updated_at > STALE_MS) {
     // A start that never confirmed its job has no job to follow; an import that stopped is tried again.
@@ -145,6 +289,10 @@ async function settle(env: Env, r: Row) {
     }
     await run("UPDATE renders_360 SET status = 'running', updated_at = ? WHERE id = ? AND status = 'importing' AND updated_at = ?", [now, r.id, r.updated_at]);
     r.status = "running";
+  }
+  if (r.status === "done" && (r.drive_status === "waiting" || r.drive_status === "uploading") && driveStale(r)) {
+    await run("UPDATE renders_360 SET drive_status = 'failed', drive_error = 'The copy to Drive stopped part way. Try again.' WHERE id = ? AND drive_at = ?", [r.id, r.drive_at]);
+    return;
   }
   if (r.status !== "running" || !r.job_id || !env.CLAWNIFY_TOKEN) return;
   let job;
@@ -181,5 +329,11 @@ async function settle(env: Env, r: Row) {
   const uid = imported.media.id;
   await run("INSERT OR IGNORE INTO assets (key, name, content_type, size, media_uid) VALUES (?, ?, 'video/mp4', ?, ?)", [`media/${uid}`, name, file.size, uid]);
   const asset = await get<{ id: string }>("SELECT id FROM assets WHERE key = ?", [`media/${uid}`]);
-  await run("UPDATE renders_360 SET status = 'done', stage = NULL, asset_id = ?, updated_at = ? WHERE id = ? AND status = 'importing'", [asset!.id, Date.now(), r.id]);
+  const done = await run("UPDATE renders_360 SET status = 'done', stage = NULL, asset_id = ?, updated_at = ? WHERE id = ? AND status = 'importing'", [asset!.id, Date.now(), r.id]);
+  if (!done.changes) return;
+  await joinProject(r, asset!.id);
+  // The new clip is read like any other.
+  const step = await get<{ footage_step_at: string | null }>("SELECT footage_step_at FROM edit_projects WHERE id = ?", [r.project_id]);
+  await bookStep(env, origin, r.project_id, { after: "read", bookedAt: step?.footage_step_at ?? null });
+  await askDrive(env, origin, r.id);
 }
