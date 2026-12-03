@@ -2446,7 +2446,8 @@ function FootagePanel({
     const single = list.sources.length === 1 ? `${list.sources[0].name}/` : null;
     const by = new Map<string, FootageItem[]>();
     for (const i of list.items) {
-      const k = i.source_kind === "library" ? "From your library" : (single && i.folder.startsWith(single) ? i.folder.slice(single.length) : i.folder) || list.sources[0]?.name || "Drive folder";
+      // A library video with a folder is a render of a clip in it (a 360 render).
+      const k = i.source_kind === "library" && !i.folder ? "From your library" : (single && i.folder.startsWith(single) ? i.folder.slice(single.length) : i.folder) || list.sources[0]?.name || "Drive folder";
       by.set(k, [...(by.get(k) ?? []), i]);
     }
     return [...by].map(([folder, items]) => ({ folder, items, prefix: sharedPrefix(items.map((i) => i.name)) }));

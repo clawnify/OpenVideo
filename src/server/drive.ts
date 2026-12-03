@@ -428,6 +428,40 @@ export async function driveActionLink(
   return { url: file.s3url, name: file.name || fileId, mimeType: file.mimetype || "application/octet-stream" };
 }
 
+/** The folder a file is in, as the connected account sees it: its first parent. */
+export async function driveParent(env: ConnectionsEnv, fileId: string): Promise<string | null> {
+  const service = await requireDriveService(env);
+  const data = (await driveCall(env, service, "GET", `/files/${encodeURIComponent(fileId)}`, {
+    fields: "parents",
+    supportsAllDrives: "true",
+  })) as { parents?: string[] } | null;
+  return data?.parents?.[0] ?? null;
+}
+
+/**
+ * Put a file in a folder of the connected Drive as a new file, Drive fetching
+ * it from an https link itself, so no byte of it passes through this app.
+ * Made as an action, like {@link driveActionLink}: a proxied request carries
+ * at most 10 MB, and Google Drive's base address (`/drive/v3`) does not reach
+ * Drive's upload address. 136 MB went in 10 s (2026-12-03).
+ * Switch to a resumable upload through the proxy if Drive leaves the actions.
+ */
+export async function driveUploadFromLink(
+  env: ConnectionsEnv,
+  file: { url: string; name: string; mimeType: string; folderId: string },
+): Promise<{ id: string }> {
+  const service = await requireDriveService(env);
+  const data = (await connect(service, env).run(`${service.toUpperCase()}_UPLOAD_FROM_URL`, {
+    source_url: file.url,
+    name: file.name,
+    mime_type: file.mimeType,
+    parent_folder_id: file.folderId,
+    supports_all_drives: true,
+  })) as { id?: string } | null;
+  if (!data?.id) throw new Error("Google Drive returned no file");
+  return { id: data.id };
+}
+
 /** Delete a file the app made in the connected account (a copy an earlier version made for an import). */
 export async function driveRemove(env: ConnectionsEnv, fileId: string): Promise<void> {
   const service = await requireDriveService(env);

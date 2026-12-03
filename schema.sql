@@ -553,3 +553,10 @@ CREATE TABLE IF NOT EXISTS renders_360 (
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_renders_360_project ON renders_360(project_id, created_at);
+-- A finished render is also put in Drive, in the folder of its camera original.
+-- drive_status: NULL (not asked) | waiting | uploading | done | failed.
+-- drive_at: when the copy was last asked for or claimed, in ms.
+ALTER TABLE renders_360 ADD COLUMN drive_status TEXT;
+ALTER TABLE renders_360 ADD COLUMN drive_file_id TEXT;
+ALTER TABLE renders_360 ADD COLUMN drive_error TEXT;
+ALTER TABLE renders_360 ADD COLUMN drive_at INTEGER;

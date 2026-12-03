@@ -2,8 +2,8 @@
 // quality from the camera original (.insv) beside it in Drive. The aim is set
 // here, on a frame of the preview: a tap on the panorama turns the view to that
 // spot, a drag on the flat picture looks around, and zoom and tilt frame it.
-// The render runs on the server (src/server/render360.ts) and the result joins
-// the library.
+// The render runs on the server (src/server/render360.ts); the result joins
+// the library and the project, then goes in the original's folder in Drive.
 
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Loader2, Orbit, RotateCcw } from "lucide-react";
@@ -28,9 +28,13 @@ interface Render {
   stage: string | null;
   error: string | null;
   asset_name: string | null;
+  drive_status: "waiting" | "uploading" | "done" | "failed" | null;
+  drive_error: string | null;
+  drive_url: string | null;
 }
 
 const BUSY = ["starting", "running", "importing"];
+const toDrive = (r: Render) => r.status === "done" && (r.drive_status === "waiting" || r.drive_status === "uploading");
 // The service renders at most this much of one moment.
 const MAX_SECONDS = 120;
 const DEFAULT_VIEW: View = { yaw: 0, pitch: 0, roll: 0, fov: 100 };
@@ -66,8 +70,18 @@ export function Render360({ projectId, h }: { projectId: string; h: Pick360 }) {
     };
   }, [projectId, h.clip.id, load]);
 
-  // A render takes minutes: look again while one is under way.
-  const busy = renders.some((r) => BUSY.includes(r.status));
+  // A render takes minutes: look again while one is under way, or on its way to Drive.
+  const busy = renders.some((r) => BUSY.includes(r.status) || toDrive(r));
+  const [asking, setAsking] = useState<string | null>(null);
+  const putInDrive = async (r: Render) => {
+    setAsking(r.id);
+    try {
+      await fetch(`/api/projects/${encodeURIComponent(projectId)}/renders360/${encodeURIComponent(r.id)}/drive`, { method: "POST" });
+      await load();
+    } finally {
+      setAsking(null);
+    }
+  };
   useEffect(() => {
     if (!busy) return;
     const t = setTimeout(() => void load(), 10_000);
@@ -92,7 +106,29 @@ export function Render360({ projectId, h }: { projectId: string; h: Pick360 }) {
           {renders.map((r) => (
             <li key={r.id} className="text-fine tabular-nums" role="status">
               {r.status === "done" ? (
-                <span className="text-foreground">In the library as {r.asset_name ?? "a new video"}</span>
+                <>
+                  <span className="block text-foreground">In the project and the library as {r.asset_name ?? "a new video"}</span>
+                  {r.drive_status === "done" && r.drive_url ? (
+                    <a className="underline text-muted" href={r.drive_url} target="_blank" rel="noopener noreferrer">
+                      In Drive, next to the original
+                    </a>
+                  ) : toDrive(r) ? (
+                    <span className="inline-flex items-center gap-1 text-muted">
+                      <Loader2 className="w-3 h-3 animate-spin" /> Adding it to Drive, next to the original
+                    </span>
+                  ) : r.drive_status === "failed" ? (
+                    <span className="text-danger">
+                      Not added to Drive: {r.drive_error}{" "}
+                      <button className="underline" disabled={asking === r.id} onClick={() => void putInDrive(r)}>
+                        Try again
+                      </button>
+                    </span>
+                  ) : (
+                    <button className="underline text-muted" disabled={asking === r.id} onClick={() => void putInDrive(r)}>
+                      Add it to Drive, next to the original
+                    </button>
+                  )}
+                </>
               ) : r.status === "failed" ? (
                 <span className="text-danger">
                   {clock(r.start)} to {clock(r.end)}: {r.error}{" "}
@@ -271,7 +307,7 @@ function AimDialog({
       icon={<Orbit className="w-5 h-5" />}
       size="lg"
       onClose={onClose}
-      description={`Aim on the preview, then ${clock(h.start)} to ${clock(end)} is rendered at full quality from ${original}. It takes a few minutes and joins the library when it's done.`}
+      description={`Aim on the preview, then ${clock(h.start)} to ${clock(end)} is rendered at full quality from ${original}. It takes a few minutes, then joins the project and the library, and goes in Drive next to the original.`}
       footer={
         <>
           <button className={btnSecondary} onClick={onClose}>

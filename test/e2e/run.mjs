@@ -2250,7 +2250,21 @@ console.log("ALL OK");
 {
   const p = storage();
   const app3 = await fresh();
-  const env3 = { ...env, STORAGE: p.binding };
+  // The connected Drive: its folders come from world.connTree, and its one
+  // action here puts a file Drive fetches from a link in a folder.
+  const uploads = [];
+  const env3 = {
+    ...env,
+    STORAGE: p.binding,
+    CREDENTIALS: {
+      ...env.CREDENTIALS,
+      async executeTool(service, action, args) {
+        uploads.push({ service, action, args });
+        if (world.driveUploadRefusal) return { data: null, error: world.driveUploadRefusal, successful: false };
+        return { data: { id: fid("render"), name: args.name, parents: [args.parent_folder_id] }, error: null, successful: true };
+      },
+    },
+  };
   const ask = async (method, path, body) => {
     const res = await app3.request(`https://open-video.apps.clawnify.com${path}`, {
       method, headers: body ? { "content-type": "application/json" } : {}, body: body ? JSON.stringify(body) : undefined,
@@ -2309,6 +2323,60 @@ console.log("ALL OK");
   await list();
   assert.equal(world.importUrls.length, imports + 1, "a later read imports nothing more");
 
+  // The render is a clip of the project, in its original's folder, owned by
+  // the library; then it is copied to that folder in Drive by a queued
+  // delivery, and looking in the folder again doesn't bring it in.
+  const rid = items[0].id;
+  const clipOf = () => p.db.prepare("SELECT drive_file_id, source_kind, folder, status FROM project_footage WHERE project_id = 'p360' AND asset_id = ?").all(items[0].asset_id).map((r) => ({ ...r }));
+  assert.deepEqual(clipOf(), [{ drive_file_id: `asset:${items[0].asset_id}`, source_kind: "library", folder: "Day 1/Kite", status: "ready" }]);
+  assert.equal(items[0].drive_status, "waiting");
+  assert.equal(world.lastEnqueue.target_url ?? world.lastEnqueue.targetUrl, "https://open-video.apps.clawnify.com/api/renders360/drive");
+  assert.equal(world.lastEnqueue.payload.render_id, rid);
+  const deliver = async (body, headers) => {
+    const res = await app3.request("https://open-video.apps.clawnify.com/api/renders360/drive", { method: "POST", headers: { "content-type": "application/json", ...headers }, body }, env3, ctx);
+    return { status: res.status, data: await res.json() };
+  };
+  const delivery = JSON.stringify({ render_id: rid });
+  assert.equal((await deliver(delivery, {})).status, 401, "only the queue delivers");
+  world.connTree = { ...world.connTree, [fid("kite")]: { name: "Kite", parent: "root_folder_id", children: [] }, [fid("insv")]: { name: "VID_20261202_170726_00_009.insv", parent: fid("kite") } };
+
+  // Drive refuses: the reason is kept, without the render's link, and Try again asks again.
+  world.driveUploadRefusal = `Failed to download file from source URL https://r2.test/360/x.mp4?X-Amz-Signature=abc (ConnectTimeout)`;
+  x = await deliver(delivery, await signed(delivery));
+  world.driveUploadRefusal = null;
+  assert.deepEqual([x.status, x.data.status], [200, "failed"]);
+  items = await list();
+  assert.equal(items[0].drive_status, "failed");
+  assert.equal(items[0].drive_error, "Failed to download file from source URL the render's link (ConnectTimeout)");
+  x = await deliver(delivery, await signed(delivery));
+  assert.equal(x.data.status, "nothing to do", "a failed copy waits for a person");
+  x = await ask("POST", `/api/projects/p360/renders360/${rid}/drive`);
+  assert.deepEqual([x.status, x.data.drive_status], [200, "waiting"]);
+
+  x = await deliver(delivery, await signed(delivery));
+  assert.deepEqual([x.status, x.data.status], [200, "done"]);
+  const sentUp = uploads.at(-1);
+  assert.equal(sentUp.action, "GOOGLEDRIVE_UPLOAD_FROM_URL");
+  assert.deepEqual(sentUp.args, {
+    source_url: `https://r2.test/360/${[...world.v360.keys()].at(-1)}.mp4`,
+    name: "VID_20261202_170726_00_009 0:12-0:20.mp4",
+    mime_type: "video/mp4",
+    parent_folder_id: fid("kite"),
+    supports_all_drives: true,
+  }, "Drive fetches the render's file into the original's folder");
+  assert.equal((await deliver(delivery, await signed(delivery))).data.status, "nothing to do", "copied once");
+  items = await list();
+  assert.deepEqual([items[0].drive_status, items[0].drive_url], ["done", `https://drive.google.com/file/d/${fid("render")}/view`]);
+  assert.deepEqual(clipOf(), [{ drive_file_id: fid("render"), source_kind: "library", folder: "Day 1/Kite", status: "ready" }], "the clip is the Drive file now");
+  assert.equal((await ask("POST", `/api/projects/p360/renders360/${rid}/drive`)).data.drive_status, "done", "a copied render isn't copied again");
+
+  world.connTree[fid("kite")].children.push({ id: fid("render"), name: "VID_20261202_170726_00_009 0:12-0:20.mp4", mimeType: "video/mp4" });
+  p.db.prepare("INSERT INTO footage_sources (project_id, folder_id, name, language, via) VALUES ('p360', ?, 'Kite', 'en', 'drive')").run(fid("kite"));
+  x = await ask("POST", "/api/projects/p360/footage/sync");
+  assert.equal(x.status, 200, JSON.stringify(x.data));
+  assert.equal(x.data.added, 0, "the folder's new file is the render already in the project");
+  assert.equal(p.db.prepare("SELECT COUNT(*) AS n FROM project_footage WHERE project_id = 'p360' AND drive_file_id = ?").get(fid("render")).n, 1);
+
   // A render the service can't do says why; a start it refuses says why at once.
   await ask("POST", "/api/projects/p360/renders360", { ...good, start: 99, end: 105 });
   for (let i = 0; i < 3; i++) items = await list();
@@ -2322,5 +2390,5 @@ console.log("ALL OK");
   x = await ask("GET", "/api/assets/alrv/still?t=16");
   assert.deepEqual([x.status, x.type], [200, "image/jpeg"]);
   assert.equal(world.stills.at(-1), `https://stream.test/${uid}/thumbnails/thumbnail.jpg?time=16s&height=720`);
-  console.log("20 ok: a 360 preview's moment renders from its camera original and joins the library once; refusals say why; the aiming frame is served same-origin");
+  console.log("20 ok: a 360 preview's moment renders from its camera original and joins the library and the project once; it goes in the original's Drive folder once, a refusal says why without the link, and the folder isn't read back; refusals say why; the aiming frame is served same-origin");
 }
