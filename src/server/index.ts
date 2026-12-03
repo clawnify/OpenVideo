@@ -30,6 +30,7 @@ import {
 } from "./media";
 import {
   DRIVE_FILE_ID,
+  DRIVE_NOT_CONNECTED,
   SHARED_WITH_ME,
   driveActionLink,
   driveFileLink,
@@ -40,11 +41,12 @@ import {
   driveStatus,
   driveImportSource,
   listDriveFiles,
+  walkDriveFolder,
   withinFolder,
 } from "./drive";
 import { createImport, listImports, readImport, importView, cancelImport, retryImport, stepImport, ImportError } from "./drive-imports";
 import { parseDriveLink, type FolderVideo } from "./drive-link";
-import { addFolderVideos, bookStep, readFolder, removeCopy, stepFootage, type DriveSource, type StepOutcome } from "./footage";
+import { addFolderVideos, bookStep, readFolder, removeCopy, stepFootage, type DriveSource, type FolderVia, type StepOutcome } from "./footage";
 import { HIGHLIGHTS_NO_KEY, MAX_WANTED, highlightsPending, rankingDue, stepHighlights, type HighlightKind } from "./highlights";
 import { fallbackTitle, fillTitles, latestSearch, moveToSearches, searchIn, searchesOf, writeTitle, type Search } from "./searches";
 import { highlightsCsv, highlightsXml, rateOf } from "./nle";
@@ -882,16 +884,22 @@ app.post("/api/projects/:id/videos", async (c) => {
 });
 
 app.post("/api/projects", async (c) => {
-  const b = await c.req.json<{ name?: string; edl?: unknown; brief?: string; folder?: string; language?: string }>();
-  // A project can start from a Drive folder shared with the link: every video
-  // in it, and in the folders inside it, becomes this project's footage.
-  let folder: { id: string; name: string; videos: FolderVideo[]; truncated: boolean } | null = null;
-  if (b.folder !== undefined) {
+  const b = await c.req.json<{ name?: string; edl?: unknown; brief?: string; folder?: string; driveFolder?: string; language?: string }>();
+  // A project can start from a Drive folder, picked in the org's connected
+  // Drive (`driveFolder`, its id) or shared with the link (`folder`, the
+  // link): every video in it, and in the folders inside it, becomes this
+  // project's footage.
+  let folder: PickedFolder | null = null;
+  if (b.driveFolder !== undefined) {
+    const read = await readPickedFolder(c.env, String(b.driveFolder));
+    if ("failure" in read) return c.json({ error: "folder_unreadable", detail: read.failure }, read.status);
+    folder = { id: String(b.driveFolder), ...read, via: "drive" };
+  } else if (b.folder !== undefined) {
     const link = parseDriveLink(String(b.folder));
     if (link?.kind !== "folder") return c.json({ error: "invalid_request", detail: "that isn't a Google Drive folder link" }, 400);
     const walk = await readFolder(link.id);
     if ("failure" in walk) return c.json({ error: "folder_unreadable", detail: walk.failure }, 422);
-    folder = { id: link.id, ...walk };
+    folder = { id: link.id, ...walk, via: "link" };
   }
   const name = b.name?.trim() || folder?.name;
   if (!name) return c.json({ error: "name is required" }, 400);
@@ -1539,16 +1547,49 @@ interface FolderAdded {
   truncated: boolean;
 }
 
+/** A folder's videos, read, and how its files are to be read from now on. */
+interface PickedFolder {
+  id: string;
+  name: string;
+  videos: FolderVideo[];
+  truncated: boolean;
+  via: FolderVia;
+}
+
 async function addFolder(
   c: Context<{ Bindings: Bindings }>,
   projectId: string,
-  folder: { id: string; name: string; videos: FolderVideo[]; truncated: boolean },
+  folder: PickedFolder,
   language?: string,
 ): Promise<FolderAdded> {
   const lang = language && LANGUAGE.test(language) ? language : "en";
-  const added = await addFolderVideos(projectId, folder, folder.videos, lang);
+  const added = await addFolderVideos(projectId, folder, folder.videos, lang, folder.via);
   if (added > 0) await keepFootageMoving(c, projectId, "read");
   return { folder: { id: folder.id, name: folder.name }, found: folder.videos.length, added, truncated: folder.truncated };
+}
+
+/**
+ * A folder picked in the org's connected Drive, read through the connection.
+ * The org's folder limit is a rule about what this app may read, so it holds
+ * here as it does in the picker.
+ */
+async function readPickedFolder(
+  env: Bindings,
+  folderId: string,
+): Promise<{ name: string; videos: FolderVideo[]; truncated: boolean } | { failure: string; status: 403 | 422 }> {
+  try {
+    const limit = await driveFolder();
+    if (limit && folderId !== limit.id && DRIVE_FILE_ID.test(folderId) && !(await withinFolder(env, folderId, limit.id))) {
+      return { failure: `that folder is outside ${limit.name}, the folder this app is limited to`, status: 403 };
+    }
+    const walk = await walkDriveFolder(env, folderId);
+    return "failure" in walk ? { failure: walk.failure, status: 422 } : walk;
+  } catch (e) {
+    return {
+      failure: /not connected/i.test(String(e)) ? DRIVE_NOT_CONNECTED : "couldn't read that folder in Google Drive. Try again in a minute",
+      status: 422,
+    };
+  }
 }
 
 /** The org's Google Drive connection as a footage source, when it has one. */
@@ -1844,34 +1885,41 @@ app.delete("/api/projects/:id/footage/assets/:asset", async (c) => {
   return c.json({ ok: true });
 });
 
-// Add a folder shared with the link: its videos and those in every folder
-// inside it. Adding one again adds only what is new.
+// Add a folder, picked in the connected Drive (`folderId`) or shared with
+// the link (`url`): its videos and those in every folder inside it. Adding
+// one again adds only what is new.
 app.post("/api/projects/:id/footage/folders", async (c) => {
   const id = c.req.param("id");
   if (!(await get("SELECT 1 AS found FROM edit_projects WHERE id = ?", [id]))) return c.json({ error: "Not found" }, 404);
-  const b = await c.req.json<{ url?: string; language?: string }>().catch(() => ({}) as { url?: string; language?: string });
+  type Body = { url?: string; folderId?: string; language?: string };
+  const b = await c.req.json<Body>().catch(() => ({}) as Body);
+  if (b.folderId !== undefined) {
+    const read = await readPickedFolder(c.env, String(b.folderId));
+    if ("failure" in read) return c.json({ error: "folder_unreadable", detail: read.failure }, read.status);
+    return c.json(await addFolder(c, id, { id: String(b.folderId), ...read, via: "drive" }, b.language), 201);
+  }
   const link = parseDriveLink(b.url ?? "");
   if (link?.kind !== "folder") return c.json({ error: "invalid_request", detail: "that isn't a Google Drive folder link" }, 400);
   const walk = await readFolder(link.id);
   if ("failure" in walk) return c.json({ error: "folder_unreadable", detail: walk.failure }, 422);
-  return c.json(await addFolder(c, id, { id: link.id, ...walk }, b.language), 201);
+  return c.json(await addFolder(c, id, { id: link.id, ...walk, via: "link" }, b.language), 201);
 });
 
 // Look in the project's folders again and take in what has been added since.
 app.post("/api/projects/:id/footage/sync", async (c) => {
   const id = c.req.param("id");
-  const sources = await query<{ folder_id: string; language: string }>(
-    "SELECT folder_id, language FROM footage_sources WHERE project_id = ?",
+  const sources = await query<{ folder_id: string; language: string; via: FolderVia }>(
+    "SELECT folder_id, language, via FROM footage_sources WHERE project_id = ?",
     [id],
   );
   if (sources.length === 0) return c.json({ error: "not_found", detail: "this project has no Drive folder" }, 404);
   const folders: (FolderAdded | { folder: { id: string }; error: string })[] = [];
   for (const s of sources) {
-    const walk = await readFolder(s.folder_id);
+    const walk = s.via === "drive" ? await readPickedFolder(c.env, s.folder_id) : await readFolder(s.folder_id);
     folders.push(
       "failure" in walk
         ? { folder: { id: s.folder_id }, error: walk.failure }
-        : await addFolder(c, id, { id: s.folder_id, ...walk }, s.language),
+        : await addFolder(c, id, { id: s.folder_id, ...walk, via: s.via }, s.language),
     );
   }
   return c.json({ added: folders.reduce((n, f) => n + ("added" in f ? f.added : 0), 0), folders });
@@ -1886,6 +1934,8 @@ app.post("/api/projects/:id/footage/retry", async (c) => {
       WHERE project_id = ? AND source_kind = 'drive' AND (status = 'failed' OR (status = 'waiting' AND retry_at IS NOT NULL))`,
     [id],
   );
+  // Asking Drive again means its shared links too, held or not.
+  await run("UPDATE edit_projects SET link_held_until = NULL WHERE id = ?", [id]);
   const logs = await run(
     `UPDATE project_footage SET log_status = NULL, log_error = NULL, log_job = NULL, updated_at = datetime('now')
       WHERE project_id = ? AND log_status = 'failed'`,

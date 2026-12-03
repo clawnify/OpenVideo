@@ -231,6 +231,15 @@ ALTER TABLE project_footage ADD COLUMN upload_expires TEXT;
 ALTER TABLE project_footage ADD COLUMN upload_size INTEGER;
 ALTER TABLE project_footage ADD COLUMN upload_done INTEGER;
 
+-- A folder picked in the org's connected Google Drive, rather than pasted as
+-- a link: `via` 'drive' on the source, and `drive_only` 1 on its clips, which
+-- are then read only through the connection, never by their shared links.
+-- `link_held_until`: Drive refused one of the project's files a piece by its
+-- shared link, so its other clips keep off the links until then.
+ALTER TABLE footage_sources ADD COLUMN via TEXT NOT NULL DEFAULT 'link';
+ALTER TABLE project_footage ADD COLUMN drive_only INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE edit_projects ADD COLUMN link_held_until TEXT;
+
 -- How many highlights the project wants; NULL: every pick worth a look. Once
 -- every clip is read, one more model call puts the picks in order for the
 -- brief, the best set of that many first (src/server/highlights.ts). The
