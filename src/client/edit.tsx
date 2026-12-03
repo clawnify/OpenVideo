@@ -2651,9 +2651,9 @@ function TileFace({
 /**
  * A video tile's picture that follows a mouse across it: left to right is the
  * clip from start to end, in at most SCRUB_STEPS steps (one a second on a
- * short clip), so each frame is fetched once and then comes from the browser's
- * cache. A line marks the place, and the length gives way to its time. Touch
- * has no hover, so there a tap only adds the clip.
+ * short clip), so a frame already shown on this page is not fetched again.
+ * The length gives way to the time shown. Touch has no hover, so there a tap
+ * only adds the clip.
  */
 function ScrubFace({ asset }: { asset: Asset }) {
   const [at, setAt] = useState<number | null>(null);
@@ -2672,9 +2672,6 @@ function ScrubFace({ asset }: { asset: Asset }) {
       onPointerLeave={() => setAt(null)}
     >
       <img src={frameUrl(asset, at ?? 1)} alt="" loading="lazy" className={FACE_MEDIA} />
-      {at !== null && (
-        <span aria-hidden className="pointer-events-none absolute inset-y-0 w-px bg-white/80" style={{ left: `${(at / dur) * 100}%` }} />
-      )}
     </TileFace>
   );
 }
