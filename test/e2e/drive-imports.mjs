@@ -33,6 +33,7 @@ globalThis.fetch = async (input, init = {}) => {
   }
   throw new Error('Unexpected fetch: ' + url.hostname + url.pathname);
 };
+let driveName = 'Private talk.mp4';
 const env = {
   CLAWNIFY_ORG_ID:'org', CLAWNIFY_TOKEN:'test', CLAWNIFY_QUEUE_URL:'https://queue.test/queue', SERVICES_URL:'https://svc.test', UPLOADS:{},
   STORAGE:{ async query(sql, params=[]) {
@@ -51,7 +52,7 @@ const env = {
         const [,a,b] = /^bytes=(\d+)-(\d+)$/.exec(p('Range'));
         return { successful:true, data:null, status:206, headers:{ 'content-range':`bytes ${a}-${b}/${total}` }, file:{ url:`https://piece.test/${a}-${b}`, contentType:'video/mp4', size:Number(b)-Number(a)+1, expiresAt:null } };
       }
-      return { successful:true, status:200, data:{ name:'Private talk.mp4', mimeType:'video/mp4', size:String(total), version:'16', capabilities:{canDownload:true}, videoMediaMetadata:{durationMillis:'1506000'}, parents:['outside_folder'] } };
+      return { successful:true, status:200, data:{ name:driveName, mimeType:'video/mp4', size:String(total), version:'16', capabilities:{canDownload:true}, videoMediaMetadata:{durationMillis:'1506000'}, parents:['outside_folder'] } };
     },
   },
 };
@@ -86,6 +87,10 @@ const library=(await request('/api/assets')).body; assert.equal(library.length,1
 assert.deepEqual(patches,[200*1024*1024,1024*1024]); assert.equal(actions,0);
 assert.ok(!JSON.stringify((await request('/api/drive/imports')).body).includes('upload.test'));
 assert.equal(db.prepare('SELECT count(*) n FROM media_uploads').get().n,0);
+// An Insta360 camera file is refused before any import starts, saying what to do.
+driveName = 'VID_0001_00_001.insv';
+const cam = await request('/api/drive/import','POST',{fileId}); assert.equal(cam.status,422); assert.equal(cam.body.error,'camera_original'); assert.match(cam.body.detail,/^an Insta360 camera file/);
+driveName = 'Private talk.mp4';
 db.prepare('INSERT INTO app_settings(key,value) VALUES (?,?)').run('drive_folder',JSON.stringify({id:'limited_folder_123',name:'Only this folder'}));
 assert.equal((await request('/api/drive/import','POST',{fileId})).status,403);
 console.log('Drive import integration passed: signed callbacks, private ranges, two real streamed pieces, duplicate delivery, folder guard, sweep exclusion, one complete library asset.');

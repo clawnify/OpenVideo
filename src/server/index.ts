@@ -45,7 +45,7 @@ import {
   withinFolder,
 } from "./drive";
 import { createImport, listImports, readImport, importView, cancelImport, retryImport, stepImport, ImportError } from "./drive-imports";
-import { parseDriveLink, type FolderVideo } from "./drive-link";
+import { CAMERA_ORIGINAL, isCameraOriginal, parseDriveLink, type FolderVideo } from "./drive-link";
 import { addFolderVideos, bookStep, readFolder, removeCopy, stepFootage, type DriveSource, type FolderVia, type StepOutcome } from "./footage";
 import { HIGHLIGHTS_NO_KEY, MAX_WANTED, highlightsPending, rankingDue, stepHighlights, type HighlightKind } from "./highlights";
 import { fallbackTitle, fillTitles, latestSearch, moveToSearches, searchIn, searchesOf, writeTitle, type Search } from "./searches";
@@ -410,6 +410,7 @@ app.post("/api/drive/import", async (c) => {
 
   try {
     const source = await driveImportSource(c.env, b.fileId);
+    if (isCameraOriginal(source.name)) return c.json({ error: "camera_original", detail: CAMERA_ORIGINAL }, 422);
     if (source.mimeType.startsWith("video/")) {
       return c.json({ import: await createImport(c.env, new URL(c.req.url).origin, source) }, 202);
     }
@@ -1693,8 +1694,12 @@ function footageOut(r: FootageItemRow) {
     error: r.error,
     // Set while the clip waits on Google Drive: when it is tried again.
     retry_at: r.retry_at,
-    // Set while a file Drive won't hand over whole comes in a piece at a time.
-    received: r.upload_size ? { bytes: r.upload_done ?? 0, size: r.upload_size } : null,
+    // Set while a file Drive won't hand over whole comes in a piece at a time;
+    // all of it once in, while the video host processes it.
+    received:
+      r.upload_size && (r.status === "importing" || r.status === "waiting")
+        ? { bytes: r.upload_done ?? 0, size: r.upload_size }
+        : null,
     asset: r.asset_id
       ? {
           id: r.asset_id,

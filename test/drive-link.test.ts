@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   directDownloadUrl,
+  isCameraOriginal,
   isVideoEntry,
   judgeLinkResponse,
   listFolderVideos,
@@ -144,5 +145,14 @@ describe("judgeLinkResponse", () => {
     expect(out.ok).toBe(false);
     expect(out.reason).toMatch(/downloaded too many times|isn't shared publicly/);
     expect(judgeLinkResponse(403, "text/html", null, null).reason).toMatch(/Anyone with the link/);
+  });
+});
+
+describe("isCameraOriginal", () => {
+  it("is an Insta360 camera file in any case, and not its preview or an MP4", () => {
+    expect(isCameraOriginal("VID_20261202_170726_00_009.insv")).toBe(true);
+    expect(isCameraOriginal("clip.INSV")).toBe(true);
+    expect(isCameraOriginal("LRV_20261202_170726_01_009.lrv")).toBe(false);
+    expect(isCameraOriginal("insv.mp4")).toBe(false);
   });
 });

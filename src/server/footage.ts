@@ -20,7 +20,7 @@ import { enqueueJob, type QueueEnv } from "@clawnify/queue";
 import { query, get, run } from "./db";
 import { deleteMedia, importMedia, mediaState, openMediaUpload, prepareMedia, startTranscode, transcodeState, type MediaConfig } from "./media";
 import { refusalDetail } from "./refusal";
-import { directDownloadUrl, folderListingUrl, judgeLinkResponse, listFolderVideos, type FolderVideo } from "./drive-link";
+import { CAMERA_ORIGINAL, directDownloadUrl, folderListingUrl, isCameraOriginal, judgeLinkResponse, listFolderVideos, type FolderVideo } from "./drive-link";
 import {
   MAX_RELAY_BYTES,
   RELAY_AT_ONCE,
@@ -578,10 +578,17 @@ export async function stepFootage(cfg: MediaConfig, projectId: string, opts: Ste
   const claimed: WorkRow[] = [];
   const now = new Date().toISOString();
   for (const r of rows) {
-    if (claimed.length >= room) break;
     if (r.source_kind !== "drive" || r.status !== "waiting" || (r.retry_at && r.retry_at > now)) continue;
+    // Never tried, and takes no room: it fails at once, saying what to do.
+    if (isCameraOriginal(r.name)) {
+      if (await setRow(r.id, { status: "failed", error: CAMERA_ORIGINAL }, " AND status = 'waiting'")) r.status = "failed";
+      continue;
+    }
+    if (claimed.length >= room) continue;
     if (r.drive_only && !opts.drive) continue;
-    if (await setRow(r.id, { status: "importing", error: null, retry_at: null }, " AND status = 'waiting'")) claimed.push(r);
+    // The size of an earlier upload goes, unless that upload carries on.
+    const fresh = r.upload_uid ? {} : { upload_size: null, upload_done: null };
+    if (await setRow(r.id, { status: "importing", error: null, retry_at: null, ...fresh }, " AND status = 'waiting'")) claimed.push(r);
   }
   await Promise.all(
     claimed.map(async (r) => {
@@ -911,7 +918,9 @@ async function finishRelay(r: WorkRow, uid: string, contentType: string): Promis
     uid,
   ]);
   const asset = await get<{ id: string }>("SELECT id FROM assets WHERE key = ?", [key]);
-  await setRow(r.id, { asset_id: asset!.id, ...NO_UPLOAD });
+  // The size stays, all of it received: the list then says the video host is
+  // processing it, rather than "Importing" with no progress.
+  await setRow(r.id, { asset_id: asset!.id, ...NO_UPLOAD, upload_size: r.upload_size, upload_done: r.upload_size });
 }
 
 /**

@@ -2357,6 +2357,8 @@ function footageLine(i: FootageItem): string {
   }
   if (i.status === "waiting") return "Waiting to import";
   if (i.status === "importing" && i.received) {
+    // All of it is in: the video host is making it playable.
+    if (i.received.bytes >= i.received.size) return "Processing video";
     return `Importing: ${Math.floor((i.received.bytes / i.received.size) * 100)}% of ${fmtBytes(i.received.size)}`;
   }
   if (i.status === "importing") return "Importing";

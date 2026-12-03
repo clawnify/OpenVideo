@@ -625,12 +625,13 @@ world.quotaLifted = true;
   await deliver4();
   assert.deepEqual(world.uploads.get(a1).patches, [0, P, 2 * P], "every piece once, in order");
   it = await items4();
-  assert.equal(it["INTERVIEW_A.MP4"].received, null);
+  assert.deepEqual(it["INTERVIEW_A.MP4"].received, { bytes: A, size: A }, "all of it in, while the video host processes it");
   assert.deepEqual([it["INTERVIEW_A.MP4"].asset?.media_uid, it["INTERVIEW_A.MP4"].asset?.size], [a1, A]);
 
   // From there it is imported like any other: ready, then logged.
   for (let i = 0; i < 10 && !["INTERVIEW_A.MP4", "INTERVIEW_B.MP4"].every((n) => it[n].log_status === "done"); i++) it = await items4();
   assert.equal(it["INTERVIEW_A.MP4"].status, "ready");
+  assert.equal(it["INTERVIEW_A.MP4"].received, null, "a ready clip reports nothing still coming in");
   assert.equal(it["INTERVIEW_A.MP4"].log_status, "done");
   assert.equal(it["INTERVIEW_B.MP4"].log_status, "done");
   r = await call("DELETE", `/api/projects/${p4}`);
@@ -1438,6 +1439,10 @@ const stepOf = (project) => async () => {
   await deliverP();
   assert.deepEqual(world.proxiedRanges, [0, P, 2 * P], "every piece through the connection");
   assert.ok(rowP("S_0002.MP4").asset_id, "and it is in");
+  r = await call("GET", `/api/projects/${pp}/footage?logs=0&step=0`);
+  const bigOut = r.data.items.find((x) => x.name === "S_0002.MP4");
+  assert.equal(bigOut.status, "importing");
+  assert.deepEqual(bigOut.received, { bytes: size, size }, "all of it received, while the video host processes it");
   assert.deepEqual(linkCalls(), [], "no shared link was asked for");
   console.log("12e ok: a folder picked in the connected Drive is read through it, subfolders too; its clips come in only through it; the org's folder limit holds");
 
@@ -1541,6 +1546,40 @@ const stepOf = (project) => async () => {
   r = await call("DELETE", `/api/projects/${ps}`);
   assert.equal(r.status, 200, JSON.stringify(r.data));
   console.log("12i ok: without a connection, the clips not yet tried wait the hold out, uncounted, their links unasked");
+}
+
+// 12j. An Insta360 camera file in a folder is listed but never imported: it
+// fails at once, saying to export an MP4, takes no import's room, and a retry
+// fails it the same way. Nothing is asked of Drive or the video host for it.
+{
+  world.connTree[fid("cam")] = {
+    name: "Camera",
+    parent: "root_folder_id",
+    children: [
+      { id: fid("cam_insv"), name: "VID_0001_00_001.insv", mimeType: "video/mp4" },
+      { id: fid("cam_mp4"), name: "C_0001.MP4", mimeType: "video/mp4" },
+    ],
+  };
+  CONN_SIZES[fid("cam_insv")] = 1000;
+  CONN_SIZES[fid("cam_mp4")] = 1000;
+  r = await call("POST", "/api/projects", { driveFolder: fid("cam") });
+  assert.equal(r.status, 201, JSON.stringify(r.data));
+  assert.deepEqual([r.data.footage.found, r.data.footage.added], [2, 2]);
+  const pc = r.data.id;
+  const asked = () => (world.proxied ?? []).filter((c) => c.includes(fid("cam_insv"))).length + (world.importUrls ?? []).filter((u) => u.includes(fid("cam_insv"))).length;
+  const rowC = (name) => db.prepare("SELECT status, error FROM project_footage WHERE project_id = ? AND name = ?").get(pc, name);
+  await stepOf(pc)();
+  assert.equal(rowC("VID_0001_00_001.insv").status, "failed");
+  assert.match(rowC("VID_0001_00_001.insv").error, /^an Insta360 camera file\. Export it as an MP4/);
+  assert.equal(rowC("C_0001.MP4").status, "importing", JSON.stringify(rowC("C_0001.MP4")));
+  r = await call("POST", `/api/projects/${pc}/footage/retry`);
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  await stepOf(pc)();
+  assert.equal(rowC("VID_0001_00_001.insv").status, "failed", "a retry fails it the same way");
+  assert.equal(asked(), 0, "nothing asked of Drive or the video host for it");
+  r = await call("DELETE", `/api/projects/${pc}`);
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  console.log("12j ok: an Insta360 camera file is listed but never imported; it fails at once, saying to export an MP4, and again on retry");
 }
 
 // 13. A source over the video host's bitrate cap goes back in line marked for

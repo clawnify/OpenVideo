@@ -100,6 +100,19 @@ export function isVideoName(name: string): boolean {
   return VIDEO_EXT.test(name);
 }
 
+/**
+ * An Insta360 camera file (`.insv`): each lens as its own picture, plus the
+ * camera's calibration, which no video host plays as it is. Drive calls it a
+ * video, so folders list it, but it is never imported.
+ */
+export function isCameraOriginal(name: string): boolean {
+  return /\.insv$/i.test(name);
+}
+
+/** Why one isn't imported, and what to do instead. Follows "Not imported: " or the file's name. */
+export const CAMERA_ORIGINAL =
+  "an Insta360 camera file. Export it as an MP4 in Insta360 Studio or the Insta360 app, and import that instead";
+
 /** A video by the type Drive shows for it, or by its name. */
 export function isVideoEntry(e: DriveFolderEntry): boolean {
   return !e.folder && (e.mimeType?.startsWith("video/") || isVideoName(e.name));
