@@ -307,7 +307,7 @@ function AimDialog({
       icon={<Orbit className="w-5 h-5" />}
       size="lg"
       onClose={onClose}
-      description={`Aim on the preview, then ${clock(h.start)} to ${clock(end)} is rendered at full quality from ${original}. It takes a few minutes and joins the library when it's done.`}
+      description={`Aim on the preview, then ${clock(h.start)} to ${clock(end)} is rendered at full quality from ${original}. It takes a few minutes, then joins the project and the library, and goes in Drive next to the original.`}
       footer={
         <>
           <button className={btnSecondary} onClick={onClose}>
