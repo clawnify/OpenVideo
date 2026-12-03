@@ -29,3 +29,22 @@ export function marksIn(ranges: Range[], from: number, to: number): { left: numb
 export function isHighlight(ranges: Range[], from: number, to: number, tolerance: number): boolean {
   return ranges.some(([a, b]) => Math.abs(a - from) <= tolerance && Math.abs(b - to) <= tolerance);
 }
+
+/**
+ * Where a trim edge dragged to `at` seconds of its video lands: on the nearest
+ * highlight edge (an in or an out) within `reach` seconds, or where it is.
+ */
+export function snapToHighlight(ranges: Range[], at: number, reach: number): number {
+  let best = at;
+  let gap = reach;
+  for (const [a, b] of ranges) {
+    for (const edge of [a, b]) {
+      const d = Math.abs(edge - at);
+      if (d <= gap) {
+        best = edge;
+        gap = d;
+      }
+    }
+  }
+  return best;
+}

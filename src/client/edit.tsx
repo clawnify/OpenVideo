@@ -32,7 +32,7 @@ import {
 import { parseVtt, type Cue } from "../shared/transcript";
 import { fadeGain, heardFor } from "../shared/fade";
 import { sharedPrefix } from "../shared/names";
-import { isHighlight, marksIn, type Range } from "../shared/highlight-marks";
+import { isHighlight, marksIn, snapToHighlight, type Range } from "../shared/highlight-marks";
 import { repeatPasses } from "../shared/passes";
 import { playbackVerdict } from "../shared/playback";
 import {
@@ -6874,6 +6874,8 @@ const RULER_H = 22;
 const MAIN_H = 40;
 /** Space between neighbouring clips on the main track, in pixels. */
 const CLIP_GAP = 4;
+/** How close, in pixels, a dragged trim edge comes to a highlight's edge before it lands on it. */
+const SNAP_PX = 8;
 const ROW_H = 30;
 const HEAD_W = 96;
 /** After a trim, the playhead waits this many seconds before the cut, so play runs straight into it. */
@@ -6975,12 +6977,23 @@ function TimelinePanel({
     const el = edl.main.elements[i];
     const orig = structuredClone(el);
     const src = el.type === "video" ? srcDur(el.src) : undefined;
+    // The dragged edge, in seconds of the video: brought within a few pixels
+    // of one of its highlights' ins or outs, it lands exactly on it.
+    const ranges = el.type === "video" ? (resolveAsset(el.src)?.highlights ?? []) : [];
+    const ov = orig as MainVideo;
+    const edge0 =
+      side === "l"
+        ? (ov.trimStart ?? 0)
+        : ov.duration !== undefined
+          ? (ov.trimStart ?? 0) + ov.duration
+          : (src ?? 0) - (ov.trimEnd ?? 0);
     // Where the trimmed edge now sits on the timeline: the clip's end for the
     // right handle, its start for the left (where the new in-point now plays).
     let cut: number | null = null;
     // Seconds dragged: the pointer's travel plus however far the timeline scrolled under it.
     const apply = (clientX: number) => {
-      const ds = (clientX - startX + scroller.scrollLeft - scroll0) / zoom;
+      let ds = (clientX - startX + scroller.scrollLeft - scroll0) / zoom;
+      if (ranges.length) ds = snapToHighlight(ranges, edge0 + ds, SNAP_PX / zoom) - edge0;
       update((d) => {
         const t = d.main.elements[i];
         if (t.type === "image") {

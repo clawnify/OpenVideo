@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isHighlight, marksIn } from "../src/shared/highlight-marks";
+import { isHighlight, marksIn, snapToHighlight } from "../src/shared/highlight-marks";
 
 describe("marksIn", () => {
   it("places highlights along the whole video", () => {
@@ -36,5 +36,24 @@ describe("isHighlight", () => {
     expect(isHighlight([[12.4, 18.9]], 12.4, 19.5, 1 / 30)).toBe(false);
     expect(isHighlight([[12.4, 18.9]], 13, 18, 1 / 30)).toBe(false);
     expect(isHighlight([], 0, 1, 1 / 30)).toBe(false);
+  });
+});
+
+describe("snapToHighlight", () => {
+  const ranges: [number, number][] = [[12.4, 18.9], [30, 41.5]];
+
+  it("lands on a highlight's in or out when dragged close to it", () => {
+    expect(snapToHighlight(ranges, 12.5, 0.2)).toBe(12.4);
+    expect(snapToHighlight(ranges, 18.75, 0.2)).toBe(18.9);
+    expect(snapToHighlight(ranges, 41.6, 0.2)).toBe(41.5);
+  });
+
+  it("takes the nearer edge when two are in reach", () => {
+    expect(snapToHighlight([[10, 10.3]], 10.2, 0.5)).toBe(10.3);
+  });
+
+  it("stays where it is out of reach, or with no highlights", () => {
+    expect(snapToHighlight(ranges, 13, 0.2)).toBe(13);
+    expect(snapToHighlight([], 13, 0.2)).toBe(13);
   });
 });
