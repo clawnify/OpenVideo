@@ -199,13 +199,23 @@ describe("highlightsPrompt", () => {
     });
     expect(p).toContain("[0:03.3-0:06.1] kept: Shipping fast; [0:08.0-0:09.0] dropped: Um, so");
     expect(p).toMatch(/Learn their taste from it/);
-    expect(p).toMatch(/the brief wins/);
+    expect(p).toMatch(/the search wins/);
     expect(p).toContain('Kept:\n- soundbite, woman in green: "Shipping fast is the whole point." (scored 3 when proposed)\n- b-roll: "Logo wall" (added by them)');
     expect(p).toContain('Dropped:\n- b-roll: "Crowd walking past" (scored 4 when proposed)');
     // The taste comes before the clips, and nothing is said when there is none.
     expect(p.indexOf("Kept:")).toBeLessThan(p.indexOf("CLIP 1:"));
     expect(highlightsPrompt("A sizzle", [interview])).not.toMatch(/Learn their taste/);
     expect(highlightsPrompt("A sizzle", [interview], { kept: [], dropped: [] })).not.toMatch(/Learn their taste/);
+  });
+
+  it("reads the search as what to look for: only that kind of moment, and a clip with none is skipped", () => {
+    const p = highlightsPrompt("Talking to the camera", [interview, broll]);
+    expect(p).toContain("making selects for this search: Talking to the camera");
+    expect(p).toMatch(/When it names a kind of moment[^.]*pick only moments of that kind: leave out everything else however good it is, and skip a clip that has none/);
+    expect(p).toMatch(/When it describes a whole video[^.]*pick what that video needs/);
+    expect(p).toMatch(/when nothing in it fits the search \(say what it shows instead\)/);
+    expect(p).toMatch(/Score each pick 1 to 5 against the search above/);
+    expect(p).toMatch(/The logger's picks were made without this search: include the strong ones that fit it/);
   });
 
   it("asks for every field it reads", () => {
@@ -312,7 +322,8 @@ describe("rankingPrompt", () => {
 
   it("gives the brief, the number, every pick, and lets the brief outrank spreading the picks", () => {
     const p = rankingPrompt("A 60 s sizzle of the booth", pool, 10, 2);
-    expect(p).toMatch(/narrowing the selects for: A 60 s sizzle of the booth/);
+    expect(p).toMatch(/narrowing the selects for this search: A 60 s sizzle of the booth/);
+    expect(p).toMatch(/when it names a kind of moment, only picks of that kind, ahead of any that scored higher/);
     expect(p).toMatch(/Choose the 2 that make the best set/);
     expect(p).toMatch(/\(the 3 best scored of 10\)/);
     expect(p).toMatch(/most of the set can come from that one clip/);

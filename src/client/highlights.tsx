@@ -896,7 +896,8 @@ function Searches({
     setBusy(true);
     setErr("");
     try {
-      const body = form === "new" ? { brief: text, ...(wanted ? { wanted } : {}) } : { search: form.edit.id, brief: text };
+      // The same prompt again is a reread: every clip read once more against it.
+      const body = form === "new" ? { brief: text, ...(wanted ? { wanted } : {}) } : { search: form.edit.id, brief: text, ...(changed ? {} : { again: true }) };
       const r = await api.send<{ search: { id: string } }>("POST", `/api/projects/${projectId}/highlights`, body);
       open(null);
       onSearch(r.search.id);
@@ -998,7 +999,7 @@ function Searches({
           {!editing && <WantedField id="hl-search-wanted" value={count} onChange={setCount} />}
           {err && <p className="mb-2 text-fine text-danger">{err}</p>}
           <div className="flex flex-wrap items-center gap-2">
-            <button onClick={submit} disabled={busy || !text.trim() || !changed || Number.isNaN(wanted)} className={btnPrimary}>
+            <button onClick={submit} disabled={busy || !text.trim() || Number.isNaN(wanted)} className={btnPrimary}>
               {busy ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
               ) : editing ? (
