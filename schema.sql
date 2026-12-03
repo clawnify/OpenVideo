@@ -526,3 +526,30 @@ CREATE INDEX IF NOT EXISTS idx_search_clips_footage ON search_clips(footage_id);
 -- The search a pick was found for (or a person added it to).
 ALTER TABLE footage_highlights ADD COLUMN search_id TEXT;
 CREATE INDEX IF NOT EXISTS idx_footage_highlights_search ON footage_highlights(search_id, score);
+
+-- Moments of an Insta360 preview (.lrv) rendered as flat video from the camera
+-- original (.insv) in the same Drive folder (src/server/render360.ts), by the
+-- 360 service. `view` is the aim as JSON {yaw, pitch, roll, fov} in degrees.
+-- status: starting | running | importing | done | failed. The result is a
+-- library video (`asset_id`) and stays when the project is deleted.
+CREATE TABLE IF NOT EXISTS renders_360 (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  footage_id TEXT NOT NULL,
+  highlight_id TEXT,
+  camera_file_id TEXT NOT NULL,
+  src_in REAL NOT NULL,
+  src_out REAL NOT NULL,
+  view TEXT NOT NULL,
+  width INTEGER NOT NULL,
+  height INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  attempt TEXT NOT NULL,
+  job_id TEXT,
+  stage TEXT,
+  error TEXT,
+  asset_id TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_renders_360_project ON renders_360(project_id, created_at);

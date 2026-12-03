@@ -355,6 +355,33 @@ files added since; a clip deleted from the project stays out.
 in line, and asks Drive again now for the clips waiting on it. `DELETE /api/projects/{id}` deletes the footage a batch at a time: a
 `202 { remaining }` means call it again.
 
+## 360 camera footage
+
+An Insta360 camera records two files per take: the 360 original
+(`VID_<date>_<time>_00_<n>.insv`), which no video host plays and is never
+imported, and a small preview (`LRV_<date>_<time>_01_<n>.lrv`), which comes in
+from a Drive folder as footage and is logged and searched like any clip. A pick in
+a preview can be rendered as a flat video from its original, when both are in the
+same Drive folder of the project:
+
+```
+GET  /api/projects/{id}/footage/{footageId}/camera-original  → { name }, 404 no_camera_original, 422 not_a_preview
+POST /api/projects/{id}/renders360 { footage_id, highlight_id?, start, end, size, view: { yaw, pitch, roll, fov } }
+GET  /api/projects/{id}/renders360 → { items: [{ id, highlight_id, start, end, view, size, status, stage, error, asset_id, asset_name }] }
+```
+
+- `start` and `end` are seconds on the preview, which keeps the original's clock: 0.5 to 120 seconds of it.
+- `size` is `1280x720`, `720x1280`, `1920x1080` or `1080x1920`.
+- `view` is in degrees, in the camera's own frame: yaw 0 looks out of the front
+  lens and grows to the right, pitch grows upward, roll turns the picture
+  anticlockwise, and fov is the angle across the frame (30 to 150). The view
+  holds still on the camera for the whole moment.
+- A render takes minutes. Read the list to follow it: `starting`, `running` with
+  a `stage`, `importing`, then `done` with `asset_id`, a library video like any
+  other; or `failed` with the reason in `error`.
+- The original is read through the workspace's Google Drive connection, which
+  must be able to see it. Without one the render fails, saying so.
+
 ## API
 
 | Method | Path | Purpose |

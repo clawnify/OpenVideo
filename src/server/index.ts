@@ -1,4 +1,5 @@
 import { reframing, readFraming, requestFraming } from "./reframe";
+import { renders360 } from "./render360";
 import type { ClipDeps } from "./clips";
 import { parseVtt, toVtt, transcriptText } from "../shared/transcript";
 import { backfillHighlights, libraryHighlights } from "./library-highlights";
@@ -90,6 +91,7 @@ app.use("/api/*", init);
 app.use("/s/*", init);
 app.route("/api/highlights", libraryHighlights);
 app.route("/api/reframe", reframing);
+app.route("/", renders360);
 
 app.onError((err, c) => {
   if (err.message.includes("source_unavailable")) return c.json({ error: "source_unavailable", detail: "A video in this edit was removed or is being deleted. Refresh the library before saving." }, 409);
@@ -650,6 +652,20 @@ app.get("/api/assets/:id/frame", async (c) => {
   if ("failure" in play) return c.json(play.failure, 502);
   const at = Number(c.req.query("t") ?? 0);
   return c.redirect(frameUrl(play.playback, Number.isFinite(at) ? at : 0), 302);
+});
+
+/** The same frame, larger and from this app's own origin, so a canvas can read its pixels (aiming a 360 render). */
+app.get("/api/assets/:id/still", async (c) => {
+  const asset = await get<Asset>("SELECT * FROM assets WHERE id = ?", [c.req.param("id")]);
+  if (!asset?.media_uid) return c.json({ error: "Not found" }, 404);
+  const play = await mediaPlayback(mediaCfg(c.env), asset.media_uid);
+  if ("failure" in play) return c.json(play.failure, 502);
+  const at = Number(c.req.query("t") ?? 0);
+  const url = new URL(frameUrl(play.playback, Number.isFinite(at) ? at : 0));
+  if (url.searchParams.has("height")) url.searchParams.set("height", "720");
+  const res = await fetch(url);
+  if (!res.ok || !res.body) return c.json({ error: "frame_unavailable", detail: "The video host didn't return this frame." }, 502);
+  return new Response(res.body, { headers: { "Content-Type": res.headers.get("Content-Type") ?? "image/jpeg", "Cache-Control": "private, max-age=3600" } });
 });
 
 // Backfill a probed duration onto a legacy asset (self-healing library).
@@ -1507,6 +1523,7 @@ app.delete("/api/projects/:id", async (c) => {
   await run("DELETE FROM footage_highlights WHERE project_id = ?", [id]);
   await run("DELETE FROM search_clips WHERE project_id = ?", [id]);
   await run("DELETE FROM highlight_searches WHERE project_id = ?", [id]);
+  await run("DELETE FROM renders_360 WHERE project_id = ?", [id]);
   await deleteVideoRows(id);
   return c.json({ ok: true });
 });

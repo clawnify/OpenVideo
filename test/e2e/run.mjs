@@ -102,7 +102,7 @@ const quotaPage = () =>
     headers: { "content-type": "text/html; charset=utf-8" },
   });
 globalThis.fetch = async (input, init = {}) => {
-  const url = typeof input === "string" ? input : input.url;
+  const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
   const method = init.method ?? "GET";
   world.calls.push(`${method} ${url}`);
   const u = new URL(url);
@@ -259,6 +259,31 @@ globalThis.fetch = async (input, init = {}) => {
       v.prepares = (v.prepares ?? 0) + 1;
       return json(200, { id: m[1], state: "ready", ready: true, duration: 60, download: { status: "ready", percent: 100 }, analysis: v.prepares >= 2 ? "ready" : "preparing" });
     }
+    // The 360 service: a job is queued, runs, then is done with one MP4 (or
+    // fails, when the start asked for it with a moment starting at 99 s).
+    if (u.pathname === "/video/360/reframe" && method === "POST") {
+      if (world.v360Refusal) return json(world.v360Refusal.status, world.v360Refusal.body);
+      const body = JSON.parse(init.body);
+      // As the service checks it (apps/services/src/video360.ts).
+      if (!/^[A-Za-z0-9_-]{10,200}$/.test(body.source?.drive?.file_id ?? "")) return json(400, { error: "invalid_request", detail: "source.drive.file_id must be a Google Drive file id" });
+      const id = `00000000-0000-4000-8000-${String((world.v360 ??= new Map()).size + 1).padStart(12, "0")}`;
+      world.v360.set(id, { body, polls: 0 });
+      return json(202, { job_id: id, status: "queued" });
+    }
+    m = /^\/video\/360\/reframe\/([0-9a-f-]{36})$/.exec(u.pathname);
+    if (m) {
+      const j = world.v360?.get(m[1]);
+      if (!j) return json(404, { error: "not_found", detail: "no such job" });
+      j.polls++;
+      if (j.polls === 1) return json(200, { status: "queued" });
+      if (j.polls === 2) return json(200, { status: "running", stage: "Rendering clip 1 of 1" });
+      if (j.body.clips[0].start === 99) return json(200, { status: "failed", error: "unsupported_file", detail: "This isn't an Insta360 camera file this service can read." });
+      return json(200, { status: "done", files: [{ url: `https://r2.test/360/${m[1]}.mp4`, expires_at: "2026-12-10T00:00:00Z", size: 4321, start: j.body.clips[0].start, end: j.body.clips[0].end }] });
+    }
+    m = /^\/media\/([0-9a-f]{32})\/playback$/.exec(u.pathname);
+    if (m && method === "POST") {
+      return json(200, { hls: `https://stream.test/${m[1]}/manifest/video.m3u8`, thumbnail: `https://stream.test/${m[1]}/thumbnails/thumbnail.jpg?time={time}s&height=360` });
+    }
     if (u.pathname === "/video/edit" && method === "POST") {
       world.lastEdit = JSON.parse(init.body);
       if (world.editRefusal) return json(422, world.editRefusal);
@@ -296,6 +321,10 @@ globalThis.fetch = async (input, init = {}) => {
         },
       });
     }
+  }
+  if (u.hostname === "stream.test" && u.pathname.endsWith("/thumbnail.jpg")) {
+    (world.stills ??= []).push(url);
+    return new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]), { headers: { "content-type": "image/jpeg" } });
   }
   if (u.hostname === "services.clawnify.com" && u.pathname === "/.well-known/jwks.json") {
     return json(200, { keys: [{ ...world.jwk, kid: "test" }] });
@@ -2212,4 +2241,86 @@ console.log("ALL OK");
   await app2.request("https://open-video.apps.clawnify.com/api/projects/oldp/highlights", {}, env2, ctx);
   assert.equal(old.db.prepare("SELECT COUNT(*) AS n FROM highlight_searches").get().n, 1);
   console.log("19 ok: highlights from before searches move into one search, with their calls, creating the tables when a build didn't; the project's brief stays");
+}
+
+// 20. A moment of a 360 camera's preview (.lrv), rendered from the camera
+// original (.insv) beside it in the same folder: the original is found by its
+// take, the render's progress is read off the service, and the result joins
+// the library once, however many reads see it done.
+{
+  const p = storage();
+  const app3 = await fresh();
+  const env3 = { ...env, STORAGE: p.binding };
+  const ask = async (method, path, body) => {
+    const res = await app3.request(`https://open-video.apps.clawnify.com${path}`, {
+      method, headers: body ? { "content-type": "application/json" } : {}, body: body ? JSON.stringify(body) : undefined,
+    }, env3, ctx);
+    const text = await res.text();
+    let data; try { data = JSON.parse(text); } catch { data = text; }
+    return { status: res.status, data, type: res.headers.get("content-type") };
+  };
+  const uid = "c".repeat(32);
+  p.db.prepare("INSERT INTO edit_projects (id, name, edl) VALUES ('p360', 'Kite', '{}')").run();
+  p.db.prepare("INSERT INTO assets (id, key, name, content_type, media_uid) VALUES ('alrv', ?, 'LRV_20261202_170726_01_009.lrv', 'video/mp4', ?)").run(`media/${uid}`, uid);
+  const row = p.db.prepare("INSERT INTO project_footage (id, project_id, drive_file_id, name, folder, status, error, asset_id) VALUES (?, 'p360', ?, ?, ?, ?, ?, ?)");
+  row.run("lrv", fid("lrv"), "LRV_20261202_170726_01_009.lrv", "Day 1/Kite", "ready", null, "alrv");
+  row.run("insv", fid("insv"), "VID_20261202_170726_00_009.insv", "Day 1/Kite", "failed", "an Insta360 camera file", null);
+  row.run("lone", fid("lone"), "LRV_20261202_180000_01_010.lrv", "Day 1/Kite", "ready", null, null);
+  row.run("elsewhere", fid("else"), "VID_20261202_180000_00_010.insv", "Day 2", "failed", "an Insta360 camera file", null);
+  row.run("mp4", fid("mp4"), "B_0001.MP4", "Day 1/Kite", "ready", null, null);
+  p.db.prepare("INSERT INTO footage_highlights (id, project_id, footage_id, kind, src_in, src_out, text) VALUES ('h1', 'p360', 'lrv', 'broll', 12, 20, 'A big jump')").run();
+
+  let x = await ask("GET", "/api/projects/p360/footage/lrv/camera-original");
+  assert.equal(x.status, 200, JSON.stringify(x.data));
+  assert.equal(x.data.name, "VID_20261202_170726_00_009.insv", "the original of the same take, beside the preview");
+  x = await ask("GET", "/api/projects/p360/footage/lone/camera-original");
+  assert.deepEqual([x.status, x.data.error], [404, "no_camera_original"], "an original in another folder is not this preview's");
+  x = await ask("GET", "/api/projects/p360/footage/mp4/camera-original");
+  assert.deepEqual([x.status, x.data.error], [422, "not_a_preview"]);
+
+  const good = { footage_id: "lrv", highlight_id: "h1", start: 12, end: 20, size: "720x1280", view: { yaw: -30, pitch: 10, roll: 5, fov: 80 } };
+  for (const bad of [{ ...good, size: "640x480" }, { ...good, view: { ...good.view, fov: 10 } }, { ...good, end: 12.2 }, { ...good, end: 200 }]) {
+    x = await ask("POST", "/api/projects/p360/renders360", bad);
+    assert.equal(x.status, 400, JSON.stringify(bad));
+  }
+  x = await ask("POST", "/api/projects/p360/renders360", { ...good, footage_id: "mp4" });
+  assert.equal(x.status, 422);
+
+  x = await ask("POST", "/api/projects/p360/renders360", good);
+  assert.equal(x.status, 201, JSON.stringify(x.data));
+  assert.deepEqual([x.data.status, x.data.stage], ["running", "Waiting for a render server"]);
+  const sent = [...world.v360.values()].at(-1).body;
+  assert.deepEqual(sent.source, { drive: { file_id: fid("insv") } }, "rendered from the camera original in Drive");
+  assert.deepEqual([sent.size, sent.clips], ["720x1280", [{ start: 12, end: 20, view: { yaw: -30, pitch: 10, roll: 5, fov: 80 } }]]);
+
+  const list = async () => (await ask("GET", "/api/projects/p360/renders360")).data.items;
+  let items = await list();
+  assert.equal(items[0].stage, "Waiting for a render server");
+  items = await list();
+  assert.equal(items[0].stage, "Rendering clip 1 of 1", "the service's own stage is shown");
+  const imports = (world.importUrls ?? []).length;
+  items = await list();
+  assert.equal(items[0].status, "done", JSON.stringify(items[0]));
+  assert.ok(items[0].asset_id, "the render is a library video");
+  assert.equal(items[0].asset_name, "VID_20261202_170726_00_009 0:12-0:20.mp4");
+  assert.equal(world.importUrls.at(-1), `https://r2.test/360/${[...world.v360.keys()].at(-1)}.mp4`, "imported from the link the service gave");
+  const asset = p.db.prepare("SELECT name, size, media_uid FROM assets WHERE id = ?").get(items[0].asset_id);
+  assert.equal(asset.size, 4321);
+  await list();
+  assert.equal(world.importUrls.length, imports + 1, "a later read imports nothing more");
+
+  // A render the service can't do says why; a start it refuses says why at once.
+  await ask("POST", "/api/projects/p360/renders360", { ...good, start: 99, end: 105 });
+  for (let i = 0; i < 3; i++) items = await list();
+  assert.deepEqual([items[0].status, items[0].error], ["failed", "This isn't an Insta360 camera file this service can read."]);
+  world.v360Refusal = { status: 402, body: { error: "quota_exceeded", detail: "This workspace has used its 360 minutes this month." } };
+  x = await ask("POST", "/api/projects/p360/renders360", good);
+  world.v360Refusal = null;
+  assert.deepEqual([x.status, x.data.status, x.data.error], [201, "failed", "Couldn't start the render: This workspace has used its 360 minutes this month."]);
+
+  // The frame to aim on comes from this app's origin, larger than a thumbnail.
+  x = await ask("GET", "/api/assets/alrv/still?t=16");
+  assert.deepEqual([x.status, x.type], [200, "image/jpeg"]);
+  assert.equal(world.stills.at(-1), `https://stream.test/${uid}/thumbnails/thumbnail.jpg?time=16s&height=720`);
+  console.log("20 ok: a 360 preview's moment renders from its camera original and joins the library once; refusals say why; the aiming frame is served same-origin");
 }
