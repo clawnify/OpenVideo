@@ -258,7 +258,7 @@ function tasteBlock(taste: Taste | undefined): string {
   const line = (e: TasteExample) =>
     `- ${e.kind === "soundbite" ? "soundbite" : "b-roll"}${e.speaker ? `, ${e.speaker.slice(0, 60)}` : ""}: "${e.text.slice(0, 160)}" (${e.own ? "added by them" : `scored ${e.score} when proposed`})`;
   const parts = [
-    "The person reviewing these picks has already kept and dropped some in this project, latest first. Learn their taste from it: score picks like the kept ones higher, and leave out or mark down picks like the ones they drop. Where this and the brief above disagree, the brief wins.",
+    "The person reviewing these picks has already kept and dropped some in this project, latest first. Learn their taste from it: score picks like the kept ones higher, and leave out or mark down picks like the ones they drop. Where this and the search above disagree, the search wins.",
   ];
   if (taste.kept.length) parts.push(`Kept:\n${taste.kept.map(line).join("\n")}`);
   if (taste.dropped.length) parts.push(`Dropped:\n${taste.dropped.map(line).join("\n")}`);
@@ -267,23 +267,25 @@ function tasteBlock(taste: Taste | undefined): string {
 
 export function highlightsPrompt(brief: string, clips: HighlightClip[], taste?: Taste): string {
   const goal = brief.trim() ? brief.trim().slice(0, 2000) : "a short highlight video of this shoot";
-  return `You are the assistant editor making selects for: ${goal}
+  return `You are the assistant editor making selects for this search: ${goal}
 
-Below are clips from the shoot. Each was logged by someone who watched and listened to it, and most have a transcript. For every clip, decide whether it is worth an editor's time, and pick the parts to cut from. An editor will review your list, drop what they don't want and cut from the rest: be generous with good material and strict with bad.
+The search says what to look for. When it names a kind of moment (someone talking to the camera, crashes, the product in use, one person), pick only moments of that kind: leave out everything else however good it is, and skip a clip that has none. When it describes a whole video (a sizzle, a reel, an edit of the trip), pick what that video needs.
 
-Skip a clip (use false, and say why in a few words) when nothing in it is worth an editor's time: a camera pointed at the floor or ceiling, shaking or hunting for focus the whole way, a test shot, an accidental recording, a few seconds where nothing happens. Flat or log colour is how cameras record for grading, and room sound under b-roll is normal: neither is a reason to skip or to mark down.
+Below are clips from the shoot. Each was logged by someone who watched and listened to it, and most have a transcript. For every clip, decide whether it holds something this search is looking for that is worth an editor's time, and pick the parts to cut from. An editor will review your list, drop what they don't want and cut from the rest: be generous with good material that fits the search and strict with the rest.
+
+Skip a clip (use false, and say why in a few words) when nothing in it fits the search (say what it shows instead), or nothing in it is worth an editor's time: a camera pointed at the floor or ceiling, shaking or hunting for focus the whole way, a test shot, an accidental recording, a few seconds where nothing happens. Flat or log colour is how cameras record for grading, and room sound under b-roll is normal: neither is a reason to skip or to mark down.
 
 Two kinds of pick:
 - soundbite: speech that works on its own. A complete thought from its first word to its last: start on the point, never on "so", "um", "yeah", a greeting or the question, and end on a finished sentence. Use the transcript lines' times so no word is cut. Usually 3 to 25 seconds. An interviewer's question is not a soundbite. An interview usually holds several: pick every strong one.
 - broll: a stretch worth cutting to without its sound: something happening, people, the place, the brand on show, a detail. Steady and in focus. Usually 2 to 10 seconds. Leave out camera moves to nowhere, bumps and focus hunts.
 
-Score each pick 1 to 5 against the goal above: 5 could open the video, 4 strong, 3 solid and usable, 2 filler, 1 only if nothing else. Use the whole range; most picks are 3. The reason says in one short sentence what an editor gains: what is said or shown, and why it works (clear sound, energy, emotion, the brand in shot).
+Score each pick 1 to 5 against the search above: 5 could open the video, 4 strong, 3 solid and usable, 2 filler, 1 only if nothing else. Use the whole range; most picks are 3. The reason says in one short sentence what an editor gains: what is said or shown, and why it works (clear sound, energy, emotion, the brand in shot).
 
 A soundbite's speaker is who says it as the log describes them ("man in a red shirt"). Name a person only when the log, the transcript or the screen names them; never guess a name from what someone talks about or who they seem to be.
 
 Picks in a clip never overlap, and the same moment is never picked twice. When two clips show the same moment (two cameras, or a retake), pick from the better one and say so in the other's reason or skip reason.
 
-How many: as many as are worth an editor's look. A 5-second shot has none or one. A long interview or talk: read it all, start to finish, and pick every strong soundbite, roughly one for every two or three minutes of talk and more where it is strong; a 45-minute interview usually gives fifteen or more. The logger's picks are a hint: include the strong ones, and find the others they missed.${tasteBlock(taste)}
+How many: as many as fit the search and are worth an editor's look. A 5-second shot has none or one. A long interview or talk: read it all, start to finish, and pick every strong soundbite, roughly one for every two or three minutes of talk and more where it is strong; a 45-minute interview usually gives fifteen or more. The logger's picks were made without this search: include the strong ones that fit it, and find the others they missed.${tasteBlock(taste)}
 
 ${clips.map((c, i) => clipBlock(i + 1, c)).join("\n\n")}`;
 }
@@ -519,12 +521,12 @@ export function rankingPrompt(brief: string, pool: RankCandidate[], total: numbe
     : kept < wanted
       ? `\n\nThe ${kept} picks marked KEPT were kept by the person reviewing: they are in \`best\`. Choose the other ${wanted - kept} to go with them.`
       : `\n\nThe person reviewing kept ${kept} picks (marked KEPT), ${kept === wanted ? "as many as" : "more than"} the ${wanted} wanted: \`best\` is the best ${wanted} of the kept picks.`;
-  return `You are the assistant editor narrowing the selects for: ${goal}
+  return `You are the assistant editor narrowing the selects for this search: ${goal}
 
 Every clip of the shoot has been read, and these picks were found in it${pool.length < total ? ` (the ${pool.length} best scored of ${total})` : ""}, each with the score it got on its own (1 to 5) and why. Choose the ${wanted} that make the best set for this video, as \`best\`, best first.
 
 A good set:
-- does what the goal above asks, first: the mix of soundbites and b-roll it wants, or, when it doesn't say, enough of each to cut a video from. When it centres on one person, talk or clip, most of the set can come from that one clip: nothing has to come from every clip or camera;
+- does what the search above asks, first: when it names a kind of moment, only picks of that kind, ahead of any that scored higher; the mix of soundbites and b-roll it wants, or, when it doesn't say, enough of each to cut a video from. When it centres on one person, talk or clip, most of the set can come from that one clip: nothing has to come from every clip or camera;
 - never has the same moment twice: one line said twice (a retake, or two cameras on one answer) or one moment filmed by two cameras. Keep the better one;
 - otherwise varies, as far as the goal allows: different moments, people, places, angles and shot sizes, not several shots of the same thing;
 - puts what works together ahead of what scored well alone.${keptRule}

@@ -1136,6 +1136,19 @@ console.log("11g ok: a clip under a second is logged as too short, without an an
   assert.deepEqual(shared.map((h) => h.search_title), ["Wipeouts"], "the shared page names the search that found it");
   assert.ok((await call("GET", "/api/highlights?search=wipeouts")).data.items.length >= 1, "and finds it by that name");
 
+  // Find again with the prompt unchanged (what the pen's button sends): the
+  // same search, title and prompt, with every clip read once more.
+  const titleCalls = world.titlePrompts.length;
+  const readsBefore = world.prompts.length;
+  r = await call("POST", `/api/projects/${pid}/highlights`, { search: sid2, brief: "Wipeouts and crashes", again: true });
+  assert.equal(r.status, 202, JSON.stringify(r.data));
+  assert.deepEqual([r.data.search.id, r.data.search.title, r.data.search.brief], [sid2, "Wipeouts", "Wipeouts and crashes"]);
+  assert.equal(world.titlePrompts.length, titleCalls, "an unchanged prompt keeps its title");
+  assert.equal(r.data.pending, (await call("GET", `/api/projects/${pid}/highlights?search=${sid2}`)).data.clips.logged, "every clip waits again");
+  await deliver();
+  assert.ok(world.prompts.slice(readsBefore).some((p) => p.includes("Wipeouts and crashes")), "read again against the same prompt");
+  assert.equal((await call("GET", `/api/projects/${pid}/highlights?search=${sid2}`)).data.searches[1].reading, false);
+
   // A new prompt for one search: a new title, every clip read again for it.
   r = await call("POST", `/api/projects/${pid}/highlights`, { search: sid2, brief: "Falls into the water" });
   assert.equal(r.data.search.id, sid2);
@@ -1155,7 +1168,7 @@ console.log("11g ok: a clip under a second is logged as too short, without an an
   assert.deepEqual([r.data.search.id, r.data.searches.length], [sid, 1], "the latest is the first again");
   assert.equal((await call("DELETE", `/api/projects/${pid}/highlights/searches/${sid2}`)).status, 404);
   assert.equal(db.prepare("SELECT brief FROM edit_projects WHERE id = ?").get(pid).brief, projectBrief, "no search wrote the project's brief");
-  console.log("11i ok: Find more is a second search beside the first, titled knowing it; All lists and exports both; same prompt, same search; a new prompt rereads one search; delete leaves the other");
+  console.log("11i ok: Find more is a second search beside the first, titled knowing it; All lists and exports both; same prompt, same search; Find again rereads it as it is; a new prompt rereads one search; delete leaves the other");
 }
 
 // 10. Project deletion preserves shared Highlights; unshared media still
