@@ -1498,7 +1498,8 @@ export function EditEditor({
   }, [playing, total]);
 
   // ── mutations the panels share ────────────────────────────────────────────
-  const addAssetToTimeline = (a: Asset) => {
+  /** Adds a library item; a video given one of its highlights is cut to exactly it. */
+  const addAssetToTimeline = (a: Asset, range?: Range) => {
     if (isAudioAsset(a)) {
       update((d) => {
         d.audio = d.audio ?? [];
@@ -1507,7 +1508,13 @@ export function EditEditor({
       });
       setTab("audio");
     } else if (isVideoAsset(a)) {
-      update((d) => d.main.elements.push({ id: rid(), type: "video", src: `asset:${a.id}` }));
+      update((d) =>
+        d.main.elements.push(
+          range
+            ? { id: rid(), type: "video", src: `asset:${a.id}`, trimStart: range[0], duration: range[1] - range[0] }
+            : { id: rid(), type: "video", src: `asset:${a.id}` },
+        ),
+      );
     } else {
       update((d) => d.main.elements.push({ id: rid(), type: "image", src: `asset:${a.id}`, duration: 3 }));
     }
@@ -1986,7 +1993,7 @@ function LeftPanel({
   seek: (t: number) => void;
   assets: Asset[];
   setAssets: React.Dispatch<React.SetStateAction<Asset[]>>;
-  onAdd: (a: Asset) => void;
+  onAdd: (a: Asset, range?: Range) => void;
   onAddText: () => void;
   comments: CommentsState;
   onShowComment: (c: ReviewComment) => void;
@@ -2262,9 +2269,9 @@ function LeftPanel({
                         {mediaFailed.has(a.id) && <span className="text-danger">Could not be prepared</span>}
                       </TileFace>
                     ) : a.media_uid ? (
-                      <ScrubFace asset={a} />
+                      <ScrubFace asset={a} onPickHighlight={(r) => onAdd(a, r)} />
                     ) : (
-                      <TileFace asset={a}>
+                      <TileFace asset={a} onPickHighlight={(r) => onAdd(a, r)}>
                         <video src={assetUrl(a)} muted preload="metadata" className={FACE_MEDIA} />
                       </TileFace>
                     )
@@ -2424,7 +2431,7 @@ function FootagePanel({
 }: {
   projectId: string;
   footage: { list: FootageList; refresh: () => void };
-  onAdd: (a: Asset) => void;
+  onAdd: (a: Asset, range?: Range) => void;
   onDelete: (a: Asset) => void;
   onAddFolder: (from: FolderFrom) => void;
 }) {
@@ -2532,7 +2539,7 @@ function FootageTile({
   item: FootageItem;
   /** The name less what the folder's names share. */
   label: string;
-  onAdd: (a: Asset) => void;
+  onAdd: (a: Asset, range?: Range) => void;
   onDelete: (a: Asset) => void;
 }) {
   const asset = item.status === "ready" ? item.asset : null;
@@ -2558,7 +2565,7 @@ function FootageTile({
         className="block w-full text-left"
       >
         {asset ? (
-          <ScrubFace asset={asset} />
+          <ScrubFace asset={asset} onPickHighlight={(r) => onAdd(asset, r)} />
         ) : (
           <TileFace blank>
             {item.status === "importing" ? (
@@ -2616,6 +2623,7 @@ function TileFace({
   at = null,
   onPointerMove,
   onPointerLeave,
+  onPickHighlight,
   children,
 }: {
   asset?: Asset;
@@ -2625,6 +2633,8 @@ function TileFace({
   at?: number | null;
   onPointerMove?: (e: React.PointerEvent<HTMLSpanElement>) => void;
   onPointerLeave?: () => void;
+  /** Clicking a highlight's mark: adds only that part of the video. */
+  onPickHighlight?: (range: Range) => void;
   children: React.ReactNode;
 }) {
   const dur = asset?.duration ?? 0;
@@ -2643,7 +2653,7 @@ function TileFace({
           {fmtClock(at ?? dur)}
         </span>
       )}
-      {dur > 0 && asset?.highlights && <HighlightMarks ranges={asset.highlights} from={0} to={dur} />}
+      {dur > 0 && asset?.highlights && <HighlightMarks ranges={asset.highlights} from={0} to={dur} onPick={onPickHighlight} />}
     </span>
   );
 }
@@ -2655,7 +2665,7 @@ function TileFace({
  * The length gives way to the time shown. Touch has no hover, so there a tap
  * only adds the clip.
  */
-function ScrubFace({ asset }: { asset: Asset }) {
+function ScrubFace({ asset, onPickHighlight }: { asset: Asset; onPickHighlight?: (range: Range) => void }) {
   const [at, setAt] = useState<number | null>(null);
   const dur = asset.duration ?? 0;
   const steps = Math.max(1, Math.min(SCRUB_STEPS, Math.round(dur)));
@@ -2670,6 +2680,7 @@ function ScrubFace({ asset }: { asset: Asset }) {
         setAt(((k + 0.5) * dur) / steps);
       }}
       onPointerLeave={() => setAt(null)}
+      onPickHighlight={onPickHighlight}
     >
       <img src={frameUrl(asset, at ?? 1)} alt="" loading="lazy" className={FACE_MEDIA} />
     </TileFace>
@@ -2679,15 +2690,31 @@ function ScrubFace({ asset }: { asset: Asset }) {
 const SCRUB_STEPS = 30;
 
 /** A video's highlights along the foot of a strip showing `from` to `to` of it. */
-function HighlightMarks({ ranges, from, to }: { ranges: Range[]; from: number; to: number }) {
-  const marks = marksIn(ranges, from, to);
+function HighlightMarks({ ranges, from, to, onPick }: { ranges: Range[]; from: number; to: number; onPick?: (range: Range) => void }) {
+  const marks = ranges.flatMap((range) => marksIn([range], from, to).map((m) => ({ ...m, range })));
   if (!marks.length) return null;
+  // With onPick (a library tile), a mark grows while the tile is hovered and a
+  // click on it adds only that highlight. It is a span inside the tile's own
+  // button, which may hold no other control, so it takes the click before the
+  // tile does; keyboard and screen readers add one from the Highlights tab.
   return (
-    <span aria-hidden className="pointer-events-none absolute inset-x-0 bottom-0 h-1">
+    <span
+      aria-hidden
+      className={`pointer-events-none absolute inset-x-0 bottom-0 h-1 ${onPick ? "transition-[height] duration-150 group-hover/tile:h-2.5" : ""}`}
+    >
       {marks.map((m, k) => (
         <span
           key={k}
-          className="highlight-fill absolute inset-y-0 min-w-1 rounded-full"
+          onClick={
+            onPick &&
+            ((e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onPick(m.range);
+            })
+          }
+          title={onPick && `Add this highlight, ${fmtClock(m.range[0])} to ${fmtClock(m.range[1])}`}
+          className={`highlight-fill absolute inset-y-0 min-w-1 rounded-full ${onPick ? "pointer-events-auto cursor-pointer hover:brightness-125" : ""}`}
           style={{ left: `${m.left * 100}%`, width: `${m.width * 100}%` }}
         />
       ))}
