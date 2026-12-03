@@ -1,5 +1,18 @@
 import { describe, expect, it } from "vitest";
-import { angles, direction, drawPanorama, drawView, framePoint, layoutOf, onLens, panoramaAngles, viewMatrix, type Pixels } from "../src/shared/camera360";
+import {
+  angles,
+  direction,
+  drawPanorama,
+  drawView,
+  frameOutline,
+  framePoint,
+  layoutOf,
+  onLens,
+  panoramaAngles,
+  viewAngles,
+  viewMatrix,
+  type Pixels,
+} from "../src/shared/camera360";
 
 // [yaw, pitch, lens, x, y]: where reframe360 0.2.0 (b49f181) projects each
 // direction, with the calibration camera360.ts carries (read from an X-series
@@ -136,6 +149,31 @@ describe("the panorama", () => {
     expect(at(pano, 0, 9)).toEqual([0, 0, 255]); // straight behind
     expect(panoramaAngles(0.5, 0.5)).toEqual({ yaw: 0, pitch: 0 });
     expect(panoramaAngles(0.75, 0)).toEqual({ yaw: 90, pitch: 90 });
+  });
+});
+
+describe("aiming on the flat view", () => {
+  it("turns to the spot clicked, and a tilted view turns the way the picture shows", () => {
+    const level = { yaw: 20, pitch: 0, roll: 0, fov: 90 };
+    expect(viewAngles(level, 16 / 9, 0.5, 0.5).yaw).toBeCloseTo(20);
+    // The right edge of a 90 degree view is 45 degrees round; its top edge is up.
+    expect(viewAngles(level, 16 / 9, 1, 0.5).yaw).toBeCloseTo(65);
+    const top = viewAngles(level, 1, 0.5, 0);
+    expect(top.yaw).toBeCloseTo(20);
+    expect(top.pitch).toBeCloseTo(45);
+    // Rolled 90 degrees anticlockwise, what shows at the top of the picture is round to the right.
+    expect(viewAngles({ ...level, roll: 90 }, 1, 0.5, 0).yaw).toBeCloseTo(65);
+  });
+
+  it("outlines the view on the panorama, breaking where it wraps behind the camera", () => {
+    const ahead = frameOutline({ yaw: 0, pitch: 0, roll: 0, fov: 90 }, 1);
+    expect(ahead).toHaveLength(1);
+    const xs = ahead[0].map((p) => p.x);
+    expect(Math.min(...xs)).toBeCloseTo(0.375);
+    expect(Math.max(...xs)).toBeCloseTo(0.625);
+    const behind = frameOutline({ yaw: 180, pitch: 0, roll: 0, fov: 90 }, 1);
+    expect(behind.length).toBeGreaterThan(1);
+    for (const line of behind) for (const p of line) expect(p.x < 0.15 || p.x > 0.85).toBe(true);
   });
 });
 
