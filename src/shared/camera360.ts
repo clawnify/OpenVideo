@@ -49,6 +49,9 @@ const RAD = Math.PI / 180;
 const MAX_THETA = 101;
 const MAX_RADIUS = 0.486;
 
+/** The lens model above, for drawing the same rays on the graphics card (src/client/view360.ts). */
+export const LENS_MODEL = { lenses: LENSES, maxTheta: MAX_THETA, maxRadius: MAX_RADIUS } as const;
+
 /** The view's rotation, rows first: scipy's Rotation.from_euler("YXZ", [yaw, pitch, roll]). */
 export function viewMatrix(yaw: number, pitch: number, roll: number): number[] {
   const cy = Math.cos(yaw * RAD), sy = Math.sin(yaw * RAD);
@@ -166,4 +169,38 @@ export function drawPanorama(src: Pixels, layout: Layout, out: Pixels) {
 /** The yaw and pitch at a spot on the panorama (0 to 1 across and down). */
 export function panoramaAngles(x: number, y: number): { yaw: number; pitch: number } {
   return { yaw: Math.max(0, Math.min(1, x)) * 360 - 180, pitch: 90 - Math.max(0, Math.min(1, y)) * 180 };
+}
+
+/**
+ * The yaw and pitch at a spot on a flat view (0 to 1 across and down), whose
+ * width over height is `aspect`: where the view turns to centre that spot.
+ */
+export function viewAngles(view: View, aspect: number, x: number, y: number): { yaw: number; pitch: number } {
+  const M = viewMatrix(view.yaw, view.pitch, view.roll);
+  const f = 0.5 / Math.tan((view.fov * RAD) / 2);
+  const u = x - 0.5, v = (y - 0.5) / aspect;
+  return angles([M[0] * u + M[1] * v + M[2] * f, M[3] * u + M[4] * v + M[5] * f, M[6] * u + M[7] * v + M[8] * f]);
+}
+
+/**
+ * A flat view's edge drawn on the panorama, as lines of points (0 to 1 across
+ * and down). A line breaks where the edge crosses behind the camera and
+ * comes in on the panorama's other side.
+ */
+export function frameOutline(view: View, aspect: number, perSide = 16): { x: number; y: number }[][] {
+  const border: [number, number][] = [];
+  for (let i = 0; i < perSide; i++) border.push([i / perSide, 0]);
+  for (let i = 0; i < perSide; i++) border.push([1, i / perSide]);
+  for (let i = 0; i < perSide; i++) border.push([1 - i / perSide, 1]);
+  for (let i = 0; i <= perSide; i++) border.push([0, 1 - i / perSide]);
+  const lines: { x: number; y: number }[][] = [[]];
+  for (const [bx, by] of border) {
+    const { yaw, pitch } = viewAngles(view, aspect, bx, by);
+    const p = { x: (yaw + 180) / 360, y: (90 - pitch) / 180 };
+    const line = lines[lines.length - 1];
+    const last = line[line.length - 1];
+    if (last && Math.abs(p.x - last.x) > 0.5) lines.push([p]);
+    else line.push(p);
+  }
+  return lines.filter((l) => l.length > 1);
 }

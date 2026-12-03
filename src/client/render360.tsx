@@ -1,14 +1,16 @@
 // A pick found in an Insta360 camera's preview (.lrv), rendered at full
 // quality from the camera original (.insv) beside it in Drive. The aim is set
-// here, on a frame of the preview: a tap on the panorama turns the view to that
-// spot, a drag on the flat picture looks around, and zoom and tilt frame it.
+// here, on the preview's moment playing in the shape of the render: a drag
+// looks around, a click turns to a spot, scrolling zooms, and the map of
+// everything around the camera shows where the frame is.
 // The render runs on the server (src/server/render360.ts); the result joins
 // the library and the project, then goes in the original's folder in Drive.
 
-import { useCallback, useEffect, useId, useRef, useState } from "react";
-import { Loader2, Orbit, RotateCcw } from "lucide-react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { Loader2, Orbit, Pause, Play, RotateCcw } from "lucide-react";
 import { Dialog, Segmented, btnPrimary, btnSecondary } from "./ui";
-import { drawPanorama, drawView, layoutOf, panoramaAngles, type Layout, type Pixels, type View } from "../shared/camera360";
+import { frameOutline, layoutOf, panoramaAngles, viewAngles, type Layout, type Pixels, type View } from "../shared/camera360";
+import { glPainter, stillPainter, type Painter } from "./view360";
 
 interface Pick360 {
   id: string;
@@ -164,12 +166,29 @@ export function Render360({ projectId, h }: { projectId: string; h: Pick360 }) {
 }
 
 const SIZES = {
-  // The flat preview sits beside the controls, so the dialog fits a laptop screen.
-  landscape: { "720": "1280x720", "1080": "1920x1080", preview: [384, 216] },
-  portrait: { "720": "720x1280", "1080": "1080x1920", preview: [180, 320] },
+  landscape: { "720": "1280x720", "1080": "1920x1080", aspect: 16 / 9 },
+  portrait: { "720": "720x1280", "1080": "1080x1920", aspect: 9 / 16 },
 } as const;
 type Orientation = keyof typeof SIZES;
-const PANORAMA = [720, 360] as const;
+const FOV = [30, 150] as const;
+// A press that moves less than this is a click on a spot, not a drag.
+const CLICK_SLOP = 4;
+
+const reducedMotion = () => typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+const zoomed = (v: View, fov: number): View => ({ ...v, fov: clamp(fov, FOV[0], FOV[1]) });
+
+/**
+ * The view turned `right` and `up` degrees as the picture shows them. With
+ * the picture tilted, the picture's right is no longer the camera's.
+ */
+function turned(v: View, right: number, up: number): View {
+  const r = (v.roll * Math.PI) / 180;
+  const across = right * Math.cos(r) + up * Math.sin(r);
+  const rise = up * Math.cos(r) - right * Math.sin(r);
+  return { ...v, yaw: wrap(v.yaw + across), pitch: clamp(v.pitch + rise, -90, 90) };
+}
+
+type Gesture = { x: number; y: number; view: View; moved: boolean; spread?: number };
 
 function AimDialog({
   projectId,
@@ -192,18 +211,34 @@ function AimDialog({
   const [view, setView] = useState<View>(initial);
   const [orientation, setOrientation] = useState<Orientation>(initialSize === SIZES.portrait["720"] || initialSize === SIZES.portrait["1080"] ? "portrait" : "landscape");
   const [quality, setQuality] = useState<"720" | "1080">(initialSize === SIZES.landscape["1080"] || initialSize === SIZES.portrait["1080"] ? "1080" : "720");
-  const [frame, setFrame] = useState<{ pixels: Pixels; layout: Layout | null } | "loading" | "failed">("loading");
+  const [frame, setFrame] = useState<{ image: HTMLImageElement; pixels: Pixels; layout: Layout | null } | "loading" | "failed">("loading");
+  const [moment, setMoment] = useState<"loading" | "playing" | "paused" | "unavailable">("loading");
+  const [unpainted, setUnpainted] = useState(false);
+  // Whether the graphics card draws the view. Without it the view is drawn
+  // from one still frame, so the moment isn't loaded at all.
+  const [onCard, setOnCard] = useState<boolean | null>(null);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
-  const panorama = useRef<HTMLCanvasElement>(null);
-  const flat = useRef<HTMLCanvasElement>(null);
-  const drag = useRef<{ x: number; y: number; view: View } | null>(null);
+  const main = useRef<HTMLCanvasElement>(null);
+  const map = useRef<HTMLCanvasElement>(null);
+  const clockText = useRef<HTMLSpanElement>(null);
+  const video = useRef<HTMLVideoElement | null>(null);
+  // The drawing loop reads the view from here, so it never waits for a render.
+  const viewRef = useRef(view);
+  viewRef.current = view;
+  const gesture = useRef<Gesture | null>(null);
+  const pointers = useRef(new Map<number, { x: number; y: number }>());
+  const mapPress = useRef<{ x: number; y: number; moved: boolean } | null>(null);
+  const turning = useRef(0);
   const tiltId = useId();
 
   const end = Math.min(h.end, h.start + MAX_SECONDS);
   const middle = (h.start + end) / 2;
+  const portrait = orientation === "portrait";
+  const aspect = SIZES[orientation].aspect;
 
-  // One frame of the preview, from this app's own origin so its pixels can be read.
+  // A frame from the middle, from this app's own origin: shown while the
+  // moment loads, if it can't play, and where the browser has no WebGL.
   useEffect(() => {
     if (!h.clip.asset_id) {
       setFrame("failed");
@@ -218,55 +253,242 @@ function AimDialog({
       if (!g) return setFrame("failed");
       g.drawImage(img, 0, 0);
       const data = g.getImageData(0, 0, c.width, c.height);
-      setFrame({ pixels: { data: data.data, width: c.width, height: c.height }, layout: layoutOf(c.width, c.height) });
+      setFrame({ image: img, pixels: { data: data.data, width: c.width, height: c.height }, layout: layoutOf(c.width, c.height) });
     };
     img.onerror = () => setFrame("failed");
     img.src = `/api/assets/${encodeURIComponent(h.clip.asset_id)}/still?t=${middle.toFixed(2)}`;
   }, [h.clip.asset_id, middle]);
 
-  const ready = typeof frame === "object" && frame.layout ? { pixels: frame.pixels, layout: frame.layout } : null;
+  const ready = useMemo(
+    () => (typeof frame === "object" && frame.layout ? { image: frame.image, pixels: frame.pixels, layout: frame.layout } : null),
+    [frame],
+  );
 
+  // The moment itself, playing on a loop. hls.js wherever the browser has Media
+  // Source (Safari too), so its frames can be drawn; the browser's own player
+  // only where hls.js can't run.
   useEffect(() => {
-    const c = panorama.current;
-    if (typeof frame !== "object" || !frame.layout || !c) return;
-    const out = new ImageData(PANORAMA[0], PANORAMA[1]);
-    drawPanorama(frame.pixels, frame.layout, { data: out.data, width: out.width, height: out.height });
-    c.getContext("2d")?.putImageData(out, 0, 0);
-  }, [frame]);
-
-  // Redrawn once per screen frame however fast a drag or a slider moves.
-  const [pw, ph] = SIZES[orientation].preview;
-  useEffect(() => {
-    const c = flat.current;
-    if (typeof frame !== "object" || !frame.layout || !c) return;
-    const layout = frame.layout;
-    const id = requestAnimationFrame(() => {
-      const out = new ImageData(pw, ph);
-      drawView(frame.pixels, layout, view, { data: out.data, width: pw, height: ph });
-      c.getContext("2d")?.putImageData(out, 0, 0);
+    const id = h.clip.asset_id;
+    if (!ready || !id || !onCard) return;
+    let dead = false;
+    let hls: { destroy: () => void } | null = null;
+    const v = document.createElement("video");
+    v.muted = true;
+    v.playsInline = true;
+    v.crossOrigin = "anonymous";
+    v.preload = "auto";
+    const failed = () => !dead && setMoment("unavailable");
+    v.addEventListener("playing", () => !dead && setMoment("playing"));
+    v.addEventListener("pause", () => !dead && setMoment((m) => (m === "unavailable" ? m : "paused")));
+    v.addEventListener("error", failed);
+    // A moment that runs to the video's very end loops from there.
+    v.addEventListener("ended", () => {
+      v.currentTime = h.start;
+      void v.play().catch(() => {});
     });
-    return () => cancelAnimationFrame(id);
-  }, [frame, view, pw, ph]);
+    video.current = v;
+    void (async () => {
+      const r = await fetch(`/api/assets/${encodeURIComponent(id)}/playback`);
+      const play = r.ok ? ((await r.json()) as { ready?: boolean; hls?: string }) : {};
+      if (dead) return;
+      if (!play.ready || !play.hls) return failed();
+      const { default: Hls } = await import("hls.js");
+      if (dead) return;
+      if (Hls.isSupported()) {
+        const instance = new Hls({ startPosition: h.start, maxBufferLength: 30 });
+        instance.on(Hls.Events.MANIFEST_PARSED, (_e, data) => {
+          // The sharpest rendition: a preview is small, and a narrow view enlarges it.
+          let top = 0;
+          data.levels.forEach((l, i) => (l.height || 0) > (data.levels[top].height || 0) && (top = i));
+          instance.currentLevel = top;
+        });
+        instance.on(Hls.Events.ERROR, (_e, data) => data.fatal && failed());
+        instance.loadSource(play.hls);
+        instance.attachMedia(v);
+        hls = instance;
+      } else if (v.canPlayType("application/vnd.apple.mpegurl")) {
+        v.src = play.hls;
+        v.addEventListener("loadedmetadata", () => (v.currentTime = h.start), { once: true });
+      } else return failed();
+      if (reducedMotion()) setMoment("paused");
+      else v.play().catch(() => !dead && setMoment("paused"));
+    })().catch(failed);
+    return () => {
+      dead = true;
+      hls?.destroy();
+      v.pause();
+      v.removeAttribute("src");
+      v.load();
+      video.current = null;
+    };
+  }, [ready, onCard, h.clip.asset_id, h.start]);
 
-  const aimAt = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const box = e.currentTarget.getBoundingClientRect();
-    const { yaw, pitch } = panoramaAngles((e.clientX - box.left) / box.width, (e.clientY - box.top) / box.height);
-    setView((v) => ({ ...v, yaw, pitch }));
+  // Draws the frame and the map whenever the moment moves on, the view turns or a canvas is resized.
+  useEffect(() => {
+    const mc = main.current, pc = map.current;
+    if (!ready || !mc || !pc) return;
+    const onCard = (c: HTMLCanvasElement) => {
+      try {
+        return glPainter(c);
+      } catch {
+        return null;
+      }
+    };
+    let big: Painter | null = onCard(mc), small: Painter | null = onCard(pc);
+    if (!big || !small) {
+      big?.destroy();
+      small?.destroy();
+      big = stillPainter(mc, ready.pixels);
+      small = stillPainter(pc, ready.pixels);
+      setMoment("unavailable");
+      setOnCard(false);
+    } else setOnCard(true);
+    if (!big || !small) {
+      setUnpainted(true);
+      return;
+    }
+    const [a, b] = [big, small];
+    const fit = (c: HTMLCanvasElement, density: number) => {
+      const w = Math.max(1, Math.round(c.clientWidth * density)), ht = Math.max(1, Math.round(c.clientHeight * density));
+      if (c.width === w && c.height === ht) return false;
+      c.width = w;
+      c.height = ht;
+      return true;
+    };
+    let videoOk = true;
+    let last: { source: unknown; t: number; view: View | null } = { source: null, t: NaN, view: null };
+    let raf = 0;
+    const tick = () => {
+      raf = requestAnimationFrame(tick);
+      const v = video.current;
+      const live = videoOk && !!v && v.readyState >= 2;
+      // Past the moment's end, or before its start, back to its start.
+      if (v && live && !v.seeking && (v.currentTime >= end || v.currentTime < h.start - 0.5)) v.currentTime = h.start;
+      const source = v && live ? v : ready.image;
+      const t = v && live ? v.currentTime : -1;
+      const resizedMain = fit(mc, a.density);
+      const resizedMap = fit(pc, b.density);
+      if (!resizedMain && !resizedMap && source === last.source && t === last.t && viewRef.current === last.view) return;
+      if (!a.draw(source, ready.layout, viewRef.current)) {
+        // The moment's host doesn't let this page read its frames: aim on the still.
+        if (source !== ready.image) {
+          videoOk = false;
+          setMoment("unavailable");
+        }
+        return;
+      }
+      b.draw(source, ready.layout, null);
+      last = { source, t, view: viewRef.current };
+      if (v && live && clockText.current) clockText.current.textContent = clock(v.currentTime);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => {
+      cancelAnimationFrame(raf);
+      a.destroy();
+      b.destroy();
+    };
+  }, [ready, end, h.start]);
+
+  const stopTurning = () => cancelAnimationFrame(turning.current);
+  useEffect(() => () => cancelAnimationFrame(turning.current), []);
+
+  /** Turn to look at a spot, quickly rather than at once, so it's clear which way the view went. */
+  const turnTo = (to: { yaw: number; pitch: number }) => {
+    stopTurning();
+    const from = viewRef.current;
+    const yaw = wrap(to.yaw - from.yaw), pitch = clamp(to.pitch, -90, 90) - from.pitch;
+    if (reducedMotion()) return setView((v) => ({ ...v, yaw: wrap(from.yaw + yaw), pitch: from.pitch + pitch }));
+    const t0 = performance.now();
+    const step = (now: number) => {
+      const k = Math.min(1, (now - t0) / 300), eased = 1 - (1 - k) ** 3;
+      setView((v) => ({ ...v, yaw: wrap(from.yaw + yaw * eased), pitch: from.pitch + pitch * eased }));
+      if (k < 1) turning.current = requestAnimationFrame(step);
+    };
+    turning.current = requestAnimationFrame(step);
   };
 
-  // Dragging moves the picture under the pointer, so the view turns the other way.
-  // The drag is turned by the tilt first: with the picture rotated, "right on the
-  // screen" is no longer "right around the camera".
-  const onDrag = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const d = drag.current;
-    if (!d) return;
+  // Scrolling zooms; a trackpad pinch arrives as a scroll with ctrl held, in small steps.
+  useEffect(() => {
+    const c = main.current;
+    if (!ready || !c) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      cancelAnimationFrame(turning.current);
+      const delta = e.deltaY * (e.deltaMode === 1 ? 16 : 1);
+      setView((v) => zoomed(v, v.fov * Math.exp(delta * (e.ctrlKey ? 0.01 : 0.0015))));
+    };
+    c.addEventListener("wheel", onWheel, { passive: false });
+    return () => c.removeEventListener("wheel", onWheel);
+  }, [ready]);
+
+  const onPress = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    e.currentTarget.setPointerCapture(e.pointerId);
+    stopTurning();
+    pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    const [a, b] = [...pointers.current.values()];
+    gesture.current = b
+      ? { x: e.clientX, y: e.clientY, view: viewRef.current, moved: true, spread: Math.hypot(a.x - b.x, a.y - b.y) }
+      : { x: e.clientX, y: e.clientY, view: viewRef.current, moved: false };
+  };
+
+  const onMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!pointers.current.has(e.pointerId)) return;
+    pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    const g = gesture.current;
+    if (!g) return;
+    const [a, b] = [...pointers.current.values()];
+    // Two fingers pinch to zoom.
+    if (g.spread && b) return setView(zoomed(g.view, (g.view.fov * g.spread) / Math.max(1, Math.hypot(a.x - b.x, a.y - b.y))));
+    if (!g.moved && Math.hypot(e.clientX - g.x, e.clientY - g.y) < CLICK_SLOP) return;
+    g.moved = true;
+    // Dragging moves the picture under the pointer, so the view turns the other way.
+    const perPixel = g.view.fov / e.currentTarget.getBoundingClientRect().width;
+    setView(turned(g.view, -(e.clientX - g.x) * perPixel, (e.clientY - g.y) * perPixel));
+  };
+
+  const onRelease = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const g = gesture.current;
+    pointers.current.delete(e.pointerId);
+    const rest = [...pointers.current.values()][0];
+    if (rest) {
+      gesture.current = { x: rest.x, y: rest.y, view: viewRef.current, moved: true };
+      return;
+    }
+    gesture.current = null;
+    if (g && !g.moved && e.type === "pointerup") {
+      const box = e.currentTarget.getBoundingClientRect();
+      turnTo(viewAngles(viewRef.current, box.width / box.height, (e.clientX - box.left) / box.width, (e.clientY - box.top) / box.height));
+    }
+  };
+
+  const onKey = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
+    const step = e.shiftKey ? 1 : 5;
+    const keys: Record<string, (v: View) => View> = {
+      ArrowLeft: (v) => turned(v, -step, 0),
+      ArrowRight: (v) => turned(v, step, 0),
+      ArrowUp: (v) => turned(v, 0, step),
+      ArrowDown: (v) => turned(v, 0, -step),
+      "+": (v) => zoomed(v, v.fov - step),
+      "=": (v) => zoomed(v, v.fov - step),
+      "-": (v) => zoomed(v, v.fov + step),
+    };
+    const turn = keys[e.key];
+    if (!turn) return;
+    e.preventDefault();
+    stopTurning();
+    setView(turn);
+  };
+
+  const mapSpot = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const box = e.currentTarget.getBoundingClientRect();
-    const perPixel = d.view.fov / box.width;
-    const dx = (e.clientX - d.x) * perPixel, dy = (e.clientY - d.y) * perPixel;
-    const r = (d.view.roll * Math.PI) / 180;
-    const across = dx * Math.cos(r) - dy * Math.sin(r);
-    const up = dy * Math.cos(r) + dx * Math.sin(r);
-    setView({ ...d.view, yaw: wrap(d.view.yaw - across), pitch: clamp(d.view.pitch + up, -90, 90) });
+    return panoramaAngles((e.clientX - box.left) / box.width, (e.clientY - box.top) / box.height);
+  };
+
+  const togglePlay = () => {
+    const v = video.current;
+    if (!v) return;
+    if (v.paused) v.play().catch(() => setMoment("paused"));
+    else v.pause();
   };
 
   // Turning the frame keeps its long side's angle, so it frames as much as before
@@ -275,9 +497,11 @@ function AimDialog({
     if (next === orientation) return;
     const factor = next === "portrait" ? 9 / 16 : 16 / 9;
     const across = (deg: number) => (2 * Math.atan(Math.tan((deg * Math.PI) / 360) * factor) * 180) / Math.PI;
-    setView((v) => ({ ...v, fov: Math.round(clamp(across(v.fov), 30, 150)) }));
+    setView((v) => ({ ...v, fov: Math.round(clamp(across(v.fov), FOV[0], FOV[1])) }));
     setOrientation(next);
   };
+
+  const outline = useMemo(() => frameOutline(view, aspect), [view, aspect]);
 
   const render = async () => {
     setSending(true);
@@ -313,7 +537,7 @@ function AimDialog({
           <button className={btnSecondary} onClick={onClose}>
             Cancel
           </button>
-          <button className={btnPrimary} disabled={!ready || sending} onClick={() => void render()} data-autofocus>
+          <button className={btnPrimary} disabled={!ready || unpainted || sending} onClick={() => void render()} data-autofocus>
             {sending && <Loader2 className="w-4 h-4 animate-spin" />} Render
           </button>
         </>
@@ -323,7 +547,7 @@ function AimDialog({
         {h.end - h.start > MAX_SECONDS && <p className="text-body-sm text-muted">This pick is longer than 2 minutes, so its first 2 minutes are rendered.</p>}
         {frame === "loading" && (
           <p className="text-body-sm text-muted inline-flex items-center gap-2" role="status">
-            <Loader2 className="w-4 h-4 animate-spin" /> Loading a frame of the preview…
+            <Loader2 className="w-4 h-4 animate-spin" /> Loading the preview…
           </p>
         )}
         {frame === "failed" && <p role="alert" className="text-body-sm text-danger">The preview frame couldn't be loaded, so this pick can't be aimed here.</p>}
@@ -332,46 +556,86 @@ function AimDialog({
             This preview isn't a 360 frame this app can read ({frame.pixels.width}x{frame.pixels.height}), so it can't be aimed here.
           </p>
         )}
+        {unpainted && <p role="alert" className="text-body-sm text-danger">This browser can't draw the 360 view, so this pick can't be aimed here.</p>}
         {ready && (
-          <>
-            <div>
-              <p className="text-fine text-muted mb-1">All around the camera. Tap where to look.</p>
+          // One layout for both shapes, its parts rearranged by class, so the
+          // canvases are never remounted when the shape changes.
+          <div className={portrait ? "flex gap-5 items-start" : "space-y-4"}>
+            <div className={portrait ? "shrink-0" : ""}>
               <div className="relative">
                 <canvas
-                  ref={panorama}
-                  width={PANORAMA[0]}
-                  height={PANORAMA[1]}
-                  aria-label="Panorama of everything around the camera: tap to aim"
-                  className="block w-full rounded-sm bg-black cursor-crosshair touch-none"
-                  onPointerDown={aimAt}
+                  ref={main}
+                  tabIndex={0}
+                  aria-label="What the render will show. Drag to look around, click a spot to turn to it, scroll to zoom. Arrow keys turn, plus and minus zoom."
+                  className="block rounded-sm bg-black cursor-grab active:cursor-grabbing touch-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                  style={portrait ? { height: "min(440px, 58vh)", aspectRatio: "9 / 16" } : { width: "100%", aspectRatio: "16 / 9" }}
+                  onPointerDown={onPress}
+                  onPointerMove={onMove}
+                  onPointerUp={onRelease}
+                  onPointerCancel={onRelease}
+                  onKeyDown={onKey}
                 />
-                <span
-                  aria-hidden
-                  className="pointer-events-none absolute w-3 h-3 -ml-1.5 -mt-1.5 rounded-full border-2 border-white shadow-raised"
-                  style={{ left: `${((view.yaw + 180) / 360) * 100}%`, top: `${((90 - view.pitch) / 180) * 100}%` }}
-                />
+                {moment !== "unavailable" && (
+                  <div className="absolute left-2 bottom-2 flex items-center gap-1 rounded-sm bg-black/60 py-0.5 pl-0.5 pr-2 text-fine text-white tabular-nums">
+                    <button
+                      type="button"
+                      className="p-1 rounded-sm hover:bg-white/15 disabled:opacity-60"
+                      aria-label={moment === "playing" ? "Pause the moment" : "Play the moment"}
+                      disabled={moment === "loading"}
+                      onClick={togglePlay}
+                    >
+                      {moment === "loading" ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : moment === "playing" ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                    </button>
+                    <span ref={clockText}>{clock(h.start)}</span>
+                  </div>
+                )}
               </div>
-              {ready.layout === "front_only" && (
-                <p className="mt-1 text-fine text-faint">This preview holds only the front lens, so what's behind the camera is dark here. The render uses both lenses.</p>
-              )}
+              <p className="mt-1 text-fine text-faint" style={portrait ? { maxWidth: "calc(min(440px, 58vh) * 9 / 16)" } : undefined}>
+                {moment === "unavailable"
+                  ? "The moment couldn't be played here, so this is one frame from its middle. Drag to look around, click a spot to turn to it."
+                  : "Drag to look around, click a spot to turn to it, scroll to zoom."}
+              </p>
             </div>
-            <div className="flex flex-wrap gap-5 items-start">
-              <canvas
-                ref={flat}
-                width={pw}
-                height={ph}
-                aria-label="What the render will show: drag to look around"
-                className="block rounded-sm bg-black cursor-grab active:cursor-grabbing touch-none mx-auto"
-                style={{ width: pw, maxWidth: "100%" }}
-                onPointerDown={(e) => {
-                  e.currentTarget.setPointerCapture(e.pointerId);
-                  drag.current = { x: e.clientX, y: e.clientY, view };
-                }}
-                onPointerMove={onDrag}
-                onPointerUp={() => (drag.current = null)}
-                onPointerCancel={() => (drag.current = null)}
-              />
-              <div className="flex-1 min-w-[220px] space-y-3">
+            <div className={portrait ? "flex-1 min-w-0 space-y-4" : "flex gap-5 items-start"}>
+              <div className={portrait ? "" : "w-[240px] shrink-0"}>
+                <p className="text-fine text-muted mb-1">All around the camera. Tap to aim.</p>
+                <div className="relative">
+                  <canvas
+                    ref={map}
+                    aria-label="Map of everything around the camera, with the frame outlined: tap to aim"
+                    className="block w-full rounded-sm bg-black cursor-crosshair touch-none"
+                    style={{ aspectRatio: "2 / 1" }}
+                    onPointerDown={(e) => {
+                      e.currentTarget.setPointerCapture(e.pointerId);
+                      mapPress.current = { x: e.clientX, y: e.clientY, moved: false };
+                      turnTo(mapSpot(e));
+                    }}
+                    onPointerMove={(e) => {
+                      const p = mapPress.current;
+                      if (!p) return;
+                      if (!p.moved && Math.hypot(e.clientX - p.x, e.clientY - p.y) < CLICK_SLOP) return;
+                      p.moved = true;
+                      stopTurning();
+                      const spot = mapSpot(e);
+                      setView((v) => ({ ...v, ...spot }));
+                    }}
+                    onPointerUp={() => (mapPress.current = null)}
+                    onPointerCancel={() => (mapPress.current = null)}
+                  />
+                  <svg aria-hidden className="pointer-events-none absolute inset-0 h-full w-full" viewBox="0 0 1 1" preserveAspectRatio="none">
+                    {outline.map((line, i) => (
+                      <g key={i}>
+                        <polyline points={line.map((p) => `${p.x},${p.y}`).join(" ")} fill="none" stroke="black" strokeOpacity={0.5} strokeWidth={3} vectorEffect="non-scaling-stroke" />
+                        <polyline points={line.map((p) => `${p.x},${p.y}`).join(" ")} fill="none" stroke="white" strokeWidth={1.5} vectorEffect="non-scaling-stroke" />
+                      </g>
+                    ))}
+                  </svg>
+                </div>
+                {ready.layout === "front_only" && (
+                  <p className="mt-1 text-fine text-faint">This preview holds only the front lens, so what's behind the camera is dark here. The render uses both lenses.</p>
+                )}
+              </div>
+              <div className={portrait ? "space-y-3" : "flex-1 min-w-0 space-y-3"}>
                 <div className="flex items-center justify-between gap-2 text-fine text-muted">
                   Shape
                   <Segmented
@@ -401,11 +665,11 @@ function AimDialog({
                   <input
                     type="range"
                     className="w-full"
-                    min={30}
-                    max={150}
+                    min={FOV[0]}
+                    max={FOV[1]}
                     step={1}
-                    value={view.fov}
-                    onChange={(e) => setView((v) => ({ ...v, fov: Number(e.target.value) }))}
+                    value={Math.round(view.fov)}
+                    onChange={(e) => setView((v) => zoomed(v, Number(e.target.value)))}
                   />
                 </label>
                 <div className="text-fine text-muted">
@@ -431,7 +695,7 @@ function AimDialog({
                 <p className="text-fine text-faint">The view holds still on the camera for the whole moment, as aimed here.</p>
               </div>
             </div>
-          </>
+          </div>
         )}
         {error && (
           <p role="alert" className="text-body-sm text-danger">
