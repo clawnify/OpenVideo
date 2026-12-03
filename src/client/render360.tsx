@@ -11,6 +11,9 @@ import { Loader2, Orbit, Pause, Play, RotateCcw } from "lucide-react";
 import { Dialog, Segmented, btnPrimary, btnSecondary } from "./ui";
 import { frameOutline, layoutOf, panoramaAngles, viewAngles, type Layout, type Pixels, type View } from "../shared/camera360";
 import { glPainter, stillPainter, type Painter } from "./view360";
+import { RENDER_MAX_SECONDS, momentFor, renderState } from "../shared/render360";
+
+export { isPreview360 } from "../shared/render360";
 
 interface Pick360 {
   id: string;
@@ -19,7 +22,7 @@ interface Pick360 {
   end: number;
 }
 
-interface Render {
+export interface Render {
   id: string;
   highlight_id: string | null;
   start: number;
@@ -29,6 +32,7 @@ interface Render {
   status: "starting" | "running" | "importing" | "done" | "failed";
   stage: string | null;
   error: string | null;
+  asset_id: string | null;
   asset_name: string | null;
   drive_status: "waiting" | "uploading" | "done" | "failed" | null;
   drive_error: string | null;
@@ -37,16 +41,12 @@ interface Render {
 
 const BUSY = ["starting", "running", "importing"];
 const toDrive = (r: Render) => r.status === "done" && (r.drive_status === "waiting" || r.drive_status === "uploading");
-// The service renders at most this much of one moment.
-const MAX_SECONDS = 120;
 const DEFAULT_VIEW: View = { yaw: 0, pitch: 0, roll: 0, fov: 100 };
 
 const clock = (t: number) => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, "0")}`;
 const wrap = (deg: number) => ((((deg + 180) % 360) + 360) % 360) - 180;
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
-/** Only a preview file has a 360 original to render from. */
-export const isPreview360 = (name: string) => /\.lrv$/i.test(name);
 
 /** Under a pick from a 360 preview: render it from the original, and how its renders stand. */
 export function Render360({ projectId, h }: { projectId: string; h: Pick360 }) {
@@ -150,7 +150,8 @@ export function Render360({ projectId, h }: { projectId: string; h: Pick360 }) {
       {aiming && "name" in original && (
         <AimDialog
           projectId={projectId}
-          h={h}
+          span={{ assetId: h.clip.asset_id, start: h.start, end: h.end }}
+          request={{ footage_id: h.clip.id, highlight_id: h.id }}
           original={original.name}
           initial={aiming.view}
           initialSize={aiming.size}
@@ -163,6 +164,141 @@ export function Render360({ projectId, h }: { projectId: string; h: Pick360 }) {
       )}
     </div>
   );
+}
+
+/**
+ * The renders a cut names, read again while one is under way. `gone` is true
+ * only for a render read for and not found, never for one not read yet.
+ */
+export function useRenders360(projectId: string | undefined, ids: string[]): { renders: Map<string, Render>; gone: (id: string) => boolean } {
+  const key = [...ids].sort().join(",");
+  const [renders, setRenders] = useState(() => new Map<string, Render>());
+  const [readFor, setReadFor] = useState("");
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    if (!projectId || !key) return;
+    let live = true;
+    void fetch(`/api/projects/${encodeURIComponent(projectId)}/renders360?ids=${encodeURIComponent(key)}`)
+      .then((r) => (r.ok ? (r.json() as Promise<{ items: Render[] }>) : null))
+      .then((b) => {
+        if (!live || !b) return;
+        setRenders(new Map(b.items.map((r) => [r.id, r])));
+        setReadFor(key);
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [projectId, key, tick]);
+  const busy = [...renders.values()].some((r) => BUSY.includes(r.status));
+  useEffect(() => {
+    if (!busy) return;
+    const t = setTimeout(() => setTick((n) => n + 1), 10_000);
+    return () => clearTimeout(t);
+  }, [busy, renders]);
+  const gone = useCallback((id: string) => !renders.has(id) && readFor.split(",").includes(id), [renders, readFor]);
+  return { renders, gone };
+}
+
+/**
+ * The inspector's part for a timeline clip of a 360 preview: aim it and render
+ * it from the camera original, how its render stands, and aiming it again. The
+ * render plays in the clip's place once done (shared/render360.ts).
+ */
+export function Clip360({
+  projectId,
+  assetId,
+  clip,
+  dur,
+  previewDur,
+  render,
+  gone,
+  frame,
+  onRendering,
+}: {
+  projectId: string;
+  assetId: string;
+  clip: { trimStart?: number; duration?: number; render360?: { id: string } };
+  /** Seconds the clip plays. */
+  dur: number;
+  previewDur?: number;
+  render: Render | undefined;
+  /** Its render was looked for and isn't there (not merely not read yet). */
+  gone: boolean;
+  /** The video's frame, as the format on screen has it: the render takes its shape. */
+  frame: { width: number; height: number };
+  /** A render was started for the clip as it is now. */
+  onRendering: (id: string) => void;
+}) {
+  const [aiming, setAiming] = useState<{ start: number; end: number } | null>(null);
+  const from = clip.trimStart ?? 0;
+  const span = momentFor(from, dur, previewDur);
+  const found = clip.render360 ? renderState(clip, render) : null;
+  // Not read yet reads as on its way, not as lost.
+  const state = found === "missing" && !gone ? "rendering" : found;
+  const line =
+    state === null
+      ? "From a 360 camera. Aim it, and it's rendered at full quality from the camera original, then plays here in its place."
+      : state === "done"
+        ? `Playing its render from the camera original, ${render!.size}.`
+        : state === "rendering"
+          ? `${render?.stage ?? "Starting"}. It plays here in its place once done; you can keep editing.`
+          : state === "failed"
+            ? `The render failed: ${render?.error ?? "no reason given"}`
+            : state === "outside"
+              ? "Trimmed past its render, so it plays as the preview. Render it again to export it."
+              : "Its render is no longer in this project. Render it again to export it.";
+  return (
+    <div className="mb-3">
+      <p className={`text-fine ${state === "failed" ? "text-danger" : "text-muted"}`} role="status">
+        {state === "rendering" && <Loader2 className="inline w-3 h-3 mr-1 animate-spin" />}
+        {line}
+      </p>
+      {span ? (
+        <button className={`${btnSecondary} mt-2`} disabled={state === "rendering"} onClick={() => setAiming(span)}>
+          <Orbit className="w-4 h-4" /> {state === null ? "Aim and render" : state === "done" || state === "rendering" ? "Change aim" : "Render again"}
+        </button>
+      ) : (
+        <p className="mt-2 text-fine text-muted">A 360 clip renders up to 2 minutes with a second either side. Split it to render it.</p>
+      )}
+      {aiming && (
+        <AimDialog
+          projectId={projectId}
+          span={{ assetId, ...aiming }}
+          request={{ asset_id: assetId }}
+          original={null}
+          initial={render?.view ?? DEFAULT_VIEW}
+          initialSize={render?.size}
+          shape={shapeFor(frame)}
+          onClose={() => setAiming(null)}
+          onStarted={(r) => {
+            setAiming(null);
+            onRendering(r.id);
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+/**
+ * The render's shape for a video of this frame. The service renders 16:9 and
+ * 9:16 only; a video of another ratio gets the nearer one, which fills it as
+ * any clip does.
+ */
+function shapeFor({ width, height }: { width: number; height: number }): { orientation: Orientation; says: string } {
+  const ratio = width / height;
+  const orientation: Orientation = ratio >= 1 ? "landscape" : "portrait";
+  const made = orientation === "landscape" ? "16:9" : "9:16";
+  const exact = Math.abs(ratio - SIZES[orientation].aspect) < 0.01;
+  const gcd = (a: number, b: number): number => (b ? gcd(b, a % b) : a);
+  const d = gcd(Math.round(width), Math.round(height)) || 1;
+  return {
+    orientation,
+    says: exact
+      ? `Rendered ${made}, the shape of this video.`
+      : `Rendered ${made}, the nearest shape to this ${Math.round(width) / d}:${Math.round(height) / d} video; it fills the frame as any clip does.`,
+  };
 }
 
 const SIZES = {
@@ -190,26 +326,36 @@ function turned(v: View, right: number, up: number): View {
 
 type Gesture = { x: number; y: number; view: View; moved: boolean; spread?: number };
 
-function AimDialog({
+export function AimDialog({
   projectId,
-  h,
+  span,
+  request,
   original,
   initial,
   initialSize,
+  shape,
   onClose,
   onStarted,
 }: {
   projectId: string;
-  h: Pick360;
-  original: string;
+  /** The preview's moment to render, in its own seconds. */
+  span: { assetId: string | null; start: number; end: number };
+  /** What the render is of: the pick's footage and highlight, or the timeline clip's asset. */
+  request: { footage_id: string; highlight_id: string } | { asset_id: string };
+  /** The camera original's name, once found; the server finds it again either way. */
+  original: string | null;
   initial: View;
   /** The size of the render this one follows, if any. */
   initialSize?: string;
+  /** Set when the render goes in a video: its shape is the video's, not a choice here. */
+  shape?: { orientation: Orientation; says: string };
   onClose: () => void;
-  onStarted: () => void;
+  onStarted: (render: { id: string }) => void;
 }) {
   const [view, setView] = useState<View>(initial);
-  const [orientation, setOrientation] = useState<Orientation>(initialSize === SIZES.portrait["720"] || initialSize === SIZES.portrait["1080"] ? "portrait" : "landscape");
+  const [orientation, setOrientation] = useState<Orientation>(
+    shape?.orientation ?? (initialSize === SIZES.portrait["720"] || initialSize === SIZES.portrait["1080"] ? "portrait" : "landscape"),
+  );
   const [quality, setQuality] = useState<"720" | "1080">(initialSize === SIZES.landscape["1080"] || initialSize === SIZES.portrait["1080"] ? "1080" : "720");
   const [frame, setFrame] = useState<{ image: HTMLImageElement; pixels: Pixels; layout: Layout | null } | "loading" | "failed">("loading");
   const [moment, setMoment] = useState<"loading" | "playing" | "paused" | "unavailable">("loading");
@@ -232,15 +378,16 @@ function AimDialog({
   const turning = useRef(0);
   const tiltId = useId();
 
-  const end = Math.min(h.end, h.start + MAX_SECONDS);
-  const middle = (h.start + end) / 2;
+  const begin = span.start;
+  const end = Math.min(span.end, begin + RENDER_MAX_SECONDS);
+  const middle = (begin + end) / 2;
   const portrait = orientation === "portrait";
   const aspect = SIZES[orientation].aspect;
 
   // A frame from the middle, from this app's own origin: shown while the
   // moment loads, if it can't play, and where the browser has no WebGL.
   useEffect(() => {
-    if (!h.clip.asset_id) {
+    if (!span.assetId) {
       setFrame("failed");
       return;
     }
@@ -256,8 +403,8 @@ function AimDialog({
       setFrame({ image: img, pixels: { data: data.data, width: c.width, height: c.height }, layout: layoutOf(c.width, c.height) });
     };
     img.onerror = () => setFrame("failed");
-    img.src = `/api/assets/${encodeURIComponent(h.clip.asset_id)}/still?t=${middle.toFixed(2)}`;
-  }, [h.clip.asset_id, middle]);
+    img.src = `/api/assets/${encodeURIComponent(span.assetId)}/still?t=${middle.toFixed(2)}`;
+  }, [span.assetId, middle]);
 
   const ready = useMemo(
     () => (typeof frame === "object" && frame.layout ? { image: frame.image, pixels: frame.pixels, layout: frame.layout } : null),
@@ -268,7 +415,7 @@ function AimDialog({
   // Source (Safari too), so its frames can be drawn; the browser's own player
   // only where hls.js can't run.
   useEffect(() => {
-    const id = h.clip.asset_id;
+    const id = span.assetId;
     if (!ready || !id || !onCard) return;
     let dead = false;
     let hls: { destroy: () => void } | null = null;
@@ -283,7 +430,7 @@ function AimDialog({
     v.addEventListener("error", failed);
     // A moment that runs to the video's very end loops from there.
     v.addEventListener("ended", () => {
-      v.currentTime = h.start;
+      v.currentTime = begin;
       void v.play().catch(() => {});
     });
     video.current = v;
@@ -295,7 +442,7 @@ function AimDialog({
       const { default: Hls } = await import("hls.js");
       if (dead) return;
       if (Hls.isSupported()) {
-        const instance = new Hls({ startPosition: h.start, maxBufferLength: 30 });
+        const instance = new Hls({ startPosition: begin, maxBufferLength: 30 });
         instance.on(Hls.Events.MANIFEST_PARSED, (_e, data) => {
           // The sharpest rendition: a preview is small, and a narrow view enlarges it.
           let top = 0;
@@ -308,7 +455,7 @@ function AimDialog({
         hls = instance;
       } else if (v.canPlayType("application/vnd.apple.mpegurl")) {
         v.src = play.hls;
-        v.addEventListener("loadedmetadata", () => (v.currentTime = h.start), { once: true });
+        v.addEventListener("loadedmetadata", () => (v.currentTime = begin), { once: true });
       } else return failed();
       if (reducedMotion()) setMoment("paused");
       else v.play().catch(() => !dead && setMoment("paused"));
@@ -321,7 +468,7 @@ function AimDialog({
       v.load();
       video.current = null;
     };
-  }, [ready, onCard, h.clip.asset_id, h.start]);
+  }, [ready, onCard, span.assetId, begin]);
 
   // Draws the frame and the map whenever the moment moves on, the view turns or a canvas is resized.
   useEffect(() => {
@@ -363,7 +510,7 @@ function AimDialog({
       const v = video.current;
       const live = videoOk && !!v && v.readyState >= 2;
       // Past the moment's end, or before its start, back to its start.
-      if (v && live && !v.seeking && (v.currentTime >= end || v.currentTime < h.start - 0.5)) v.currentTime = h.start;
+      if (v && live && !v.seeking && (v.currentTime >= end || v.currentTime < begin - 0.5)) v.currentTime = begin;
       const source = v && live ? v : ready.image;
       const t = v && live ? v.currentTime : -1;
       const resizedMain = fit(mc, a.density);
@@ -387,7 +534,7 @@ function AimDialog({
       a.destroy();
       b.destroy();
     };
-  }, [ready, end, h.start]);
+  }, [ready, end, begin]);
 
   const stopTurning = () => cancelAnimationFrame(turning.current);
   useEffect(() => () => cancelAnimationFrame(turning.current), []);
@@ -511,18 +658,17 @@ function AimDialog({
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        footage_id: h.clip.id,
-        highlight_id: h.id,
-        start: h.start,
+        ...request,
+        start: begin,
         end,
         size: SIZES[orientation][quality],
         view: { yaw: round(view.yaw), pitch: round(view.pitch), roll: round(view.roll), fov: Math.round(view.fov) },
       }),
     }).catch(() => null);
-    const body = r ? ((await r.json().catch(() => ({}))) as { status?: string; error?: string; detail?: string }) : {};
+    const body = r ? ((await r.json().catch(() => ({}))) as { id?: string; status?: string; error?: string; detail?: string }) : {};
     setSending(false);
-    if (!r?.ok) return setError(body.detail ?? "The render couldn't be started. Try again.");
-    onStarted();
+    if (!r?.ok || !body.id) return setError(body.detail ?? "The render couldn't be started. Try again.");
+    onStarted({ id: body.id });
   };
 
   return (
@@ -531,7 +677,7 @@ function AimDialog({
       icon={<Orbit className="w-5 h-5" />}
       size="lg"
       onClose={onClose}
-      description={`Aim on the preview, then ${clock(h.start)} to ${clock(end)} is rendered at full quality from ${original}. It takes a few minutes, then joins the project and the library, and goes in Drive next to the original.`}
+      description={`Aim on the preview, then ${clock(begin)} to ${clock(end)} is rendered at full quality from ${original ?? "the camera original"}. It takes a few minutes, then joins the project and the library, and goes in Drive next to the original.`}
       footer={
         <>
           <button className={btnSecondary} onClick={onClose}>
@@ -544,7 +690,7 @@ function AimDialog({
       }
     >
       <div className="mt-4 space-y-4">
-        {h.end - h.start > MAX_SECONDS && <p className="text-body-sm text-muted">This pick is longer than 2 minutes, so its first 2 minutes are rendered.</p>}
+        {span.end - span.start > RENDER_MAX_SECONDS && <p className="text-body-sm text-muted">This moment is longer than 2 minutes, so its first 2 minutes are rendered.</p>}
         {frame === "loading" && (
           <p className="text-body-sm text-muted inline-flex items-center gap-2" role="status">
             <Loader2 className="w-4 h-4 animate-spin" /> Loading the preview…
@@ -586,7 +732,7 @@ function AimDialog({
                     >
                       {moment === "loading" ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : moment === "playing" ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
                     </button>
-                    <span ref={clockText}>{clock(h.start)}</span>
+                    <span ref={clockText}>{clock(begin)}</span>
                   </div>
                 )}
               </div>
@@ -636,18 +782,22 @@ function AimDialog({
                 )}
               </div>
               <div className={portrait ? "space-y-3" : "flex-1 min-w-0 space-y-3"}>
-                <div className="flex items-center justify-between gap-2 text-fine text-muted">
-                  Shape
-                  <Segmented
-                    label="Shape"
-                    value={orientation}
-                    options={[
-                      { value: "landscape" as const, label: "Landscape" },
-                      { value: "portrait" as const, label: "Portrait" },
-                    ]}
-                    onChange={turn}
-                  />
-                </div>
+                {shape ? (
+                  <p className="text-fine text-muted">{shape.says}</p>
+                ) : (
+                  <div className="flex items-center justify-between gap-2 text-fine text-muted">
+                    Shape
+                    <Segmented
+                      label="Shape"
+                      value={orientation}
+                      options={[
+                        { value: "landscape" as const, label: "Landscape" },
+                        { value: "portrait" as const, label: "Portrait" },
+                      ]}
+                      onChange={turn}
+                    />
+                  </div>
+                )}
                 <div className="flex items-center justify-between gap-2 text-fine text-muted">
                   Size
                   <Segmented

@@ -15,6 +15,9 @@ import { embedded, openChat, useChatCommands, useChatContext, useHostChanges } f
 // debounced PUT; validation errors surface with their JSON pointer.
 
 import { SharedHighlights, highlightAsset } from "./library-highlights";
+import { Clip360, isPreview360, useRenders360, type Render } from "./render360";
+import { renderIds, renderState, withRenders } from "../shared/render360";
+import { layoutOf } from "../shared/camera360";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { blockHeight, fitTop, lineStep, wrapLines } from "../shared/textLayout";
 import { keepEdgeFades, splitClip } from "../shared/split";
@@ -232,6 +235,8 @@ interface MainVideo {
   fadeOut?: number;
   /** How it comes in from the clip before it (shared/transition.ts). */
   transition?: Transition;
+  /** Its render from a 360 camera original, played in its place once done (shared/render360.ts). */
+  render360?: { id: string };
 }
 /** How a main clip sits in one format's frame. */
 type Framing = Pick<MainVideo, "fit" | "anchor" | "crop" | "split">;
@@ -1397,6 +1402,69 @@ export function EditEditor({
   const segments = useMemo(() => mainSegments(view, srcDur), [view, srcDur]);
   const total = cutEnd(segments);
 
+  // 360 clips: once its render is done, a clip plays from it, as the export
+  // will (shared/render360.ts). The timeline and the inspector edit the cut
+  // itself, in the preview's own time; the player is given the cut as played.
+  const named360 = useMemo(() => renderIds(edl), [edl]);
+  const { renders, gone } = useRenders360(projectId, named360);
+  const played = useMemo(() => withRenders(view, renders).edl, [view, renders]);
+  const playSegments = useMemo(() => (played === view ? segments : mainSegments(played, srcDur)), [played, view, segments, srcDur]);
+  // A preview is 360 when it is a camera's preview file in the 2:1 shape of two lenses side by side.
+  const previews = useMemo(
+    () => assets.filter((a) => isPreview360(a.name) && edl.main.elements.some((e) => e.src === `asset:${a.id}`)),
+    [assets, edl],
+  );
+  const previewShapes = useShapes(previews);
+  const is360 = useCallback(
+    (src: string) => {
+      const shape = previewShapes.get(resolveAsset(src)?.id ?? "");
+      return !!shape && layoutOf(shape.width, shape.height) !== null;
+    },
+    [previewShapes, resolveAsset],
+  );
+  // What each 360 clip on the timeline is playing, or waiting for.
+  const clip360 = useMemo(() => {
+    const said = new Map<number, string>();
+    view.main.elements.forEach((el, i) => {
+      if (el.type !== "video") return;
+      if (!el.render360) {
+        if (is360(el.src)) said.set(i, "360 · not rendered");
+        return;
+      }
+      const r = renders.get(el.render360.id);
+      const state = renderState(el, r);
+      said.set(
+        i,
+        state === "done"
+          ? "360"
+          : state === "failed"
+            ? "360 · render failed"
+            : state === "outside"
+              ? "360 · trimmed past its render"
+              : state === "missing" && gone(el.render360.id)
+                ? "360 · render missing"
+                : `360 · ${r?.stage ?? "Starting"}`,
+      );
+    });
+    return said;
+  }, [view, renders, gone, is360]);
+  // A render's video joins the library once done: bring it in here, once, to play it.
+  const askedFor = useRef(new Set<string>());
+  useEffect(() => {
+    const wanted = [...renders.values()].flatMap((r) =>
+      r.status === "done" && r.asset_id && !askedFor.current.has(r.asset_id) && !assets.some((a) => a.id === r.asset_id) ? [r.asset_id] : [],
+    );
+    if (!wanted.length) return;
+    for (const id of wanted) askedFor.current.add(id);
+    void api
+      .get<Asset[]>("/api/assets")
+      .then((all) => {
+        const add = all.filter((a) => wanted.includes(a.id));
+        if (add.length) setAssets((prev) => [...add.filter((a) => !prev.some((x) => x.id === a.id)), ...prev]);
+      })
+      .catch(() => {});
+  }, [renders, assets]);
+
   // Captions: the transcripts of the videos on the timeline, and the caption
   // lines they give once laid onto it. Worked out, never stored.
   const captionIds = useMemo(
@@ -1783,8 +1851,8 @@ export function EditEditor({
         />
         <Player
           pane={pane}
-          edl={view}
-          segments={segments}
+          edl={played}
+          segments={playSegments}
           total={total}
           playhead={playhead}
           playheadRef={playheadRef}
@@ -1833,6 +1901,10 @@ export function EditEditor({
             brief={brief}
             setBrief={setBrief}
             playheadRef={playheadRef}
+            projectId={projectId}
+            renders={renders}
+            gone={gone}
+            is360={is360}
           />
         )}
       </div>
@@ -1841,6 +1913,8 @@ export function EditEditor({
       <TimelinePanel
         pane={pane}
         edl={view}
+        played={played}
+        clip360={clip360}
         segments={segments}
         total={total}
         playhead={playhead}
@@ -5959,6 +6033,10 @@ function Inspector({
   brief,
   setBrief,
   playheadRef,
+  projectId,
+  renders,
+  gone,
+  is360,
 }: {
   pane: Pane;
   /** The cut as the format on screen sees it. */
@@ -5977,6 +6055,12 @@ function Inspector({
   setBrief: (b: string) => void;
   /** Read when the crop dialog opens, so the inspector need not re-render with the playhead. */
   playheadRef: React.MutableRefObject<number>;
+  /** The project the footage is in: a 360 clip renders from its camera original there. */
+  projectId?: string;
+  /** The renders the cut's 360 clips name (render360.tsx). */
+  renders: Map<string, Render>;
+  gone: (id: string) => boolean;
+  is360: (src: string) => boolean;
 }) {
   const [analyzing, setAnalyzing] = useState(false);
   const [analyzeMsg, setAnalyzeMsg] = useState("");
@@ -6091,6 +6175,29 @@ function Inspector({
           <Zone>{el.type === "video" ? "Video clip" : "Image"}</Zone>
           {el.type === "video" ? (
             <>
+              {projectId && seg && is360(el.src) && (
+                <Clip360
+                  projectId={projectId}
+                  assetId={el.src.slice("asset:".length)}
+                  clip={el}
+                  dur={seg.dur}
+                  previewDur={dur}
+                  render={el.render360 ? renders.get(el.render360.id) : undefined}
+                  gone={!!el.render360 && gone(el.render360.id)}
+                  frame={edl.output}
+                  // The clip names its render, and its play window is fixed in
+                  // the form the render is measured against (shared/render360.ts).
+                  onRendering={(id) =>
+                    set((x) => {
+                      const v = x as MainVideo;
+                      v.render360 = { id };
+                      v.trimStart = el.trimStart ?? 0;
+                      v.duration = seg.dur;
+                      delete v.trimEnd;
+                    })
+                  }
+                />
+              )}
               <NumberRow label="Trim start (s)" value={el.trimStart ?? 0} min={0} onChange={(n) => set((e) => ((e as MainVideo).trimStart = Math.max(0, n)))} />
               {el.duration !== undefined ? (
                 <NumberRow label="Play duration (s)" value={el.duration} min={0.1} onChange={(n) => set((e) => ((e as MainVideo).duration = Math.max(0.1, n)))} />
@@ -6985,6 +7092,8 @@ const LISTEN_BEFORE_CUT = 5;
 function TimelinePanel({
   pane,
   edl,
+  played,
+  clip360,
   segments,
   total,
   playhead,
@@ -7004,6 +7113,10 @@ function TimelinePanel({
 }: {
   pane: Pane;
   edl: Edl;
+  /** The cut as it plays: a rendered 360 clip from its render, whose frames its strip shows. */
+  played: Edl;
+  /** What each 360 clip is playing or waiting for, by its place on the main track. */
+  clip360: Map<number, string>;
   segments: ReturnType<typeof mainSegments>;
   total: number;
   playhead: number;
@@ -7293,6 +7406,10 @@ function TimelinePanel({
               // The part of its video the clip plays, and whether that is
               // exactly one of the video's highlights (to a frame).
               const from = seg.el.type === "video" ? ((seg.el as MainVideo).trimStart ?? 0) : 0;
+              // The frames shown: a rendered 360 clip's come from its render.
+              const shown = played.main.elements[seg.i] ?? seg.el;
+              const stripAsset = shown === seg.el ? a : resolveAsset(shown.src);
+              const stripFrom = shown.type === "video" ? ((shown as MainVideo).trimStart ?? 0) : 0;
               const marks = seg.el.type === "video" ? (a?.highlights ?? []) : [];
               const onHighlight = isHighlight(marks, from, from + seg.dur, 1 / edl.output.fps);
               return (
@@ -7331,23 +7448,23 @@ function TimelinePanel({
                   style={{ left: seg.start * zoom, width: w }}
                   title={onHighlight ? `${a?.name}, cut to a highlight` : a?.name}
                 >
-                  {seg.el.type === "video" && a && seg.dur > 0 ? (
-                    a.media_uid ? (
+                  {seg.el.type === "video" && stripAsset && seg.dur > 0 ? (
+                    stripAsset.media_uid ? (
                       <FrameStrip
-                        asset={a}
-                        from={(seg.el as MainVideo).trimStart ?? 0}
-                        to={((seg.el as MainVideo).trimStart ?? 0) + seg.dur}
+                        asset={stripAsset}
+                        from={stripFrom}
+                        to={stripFrom + seg.dur}
                         zoom={zoom}
                         height={mainH - 8}
-                        end={srcDur(seg.el.src)}
+                        end={srcDur(shown.src)}
                       />
                     ) : (
                       <FilmStrip
-                        url={assetUrl(a)}
-                        from={(seg.el as MainVideo).trimStart ?? 0}
-                        to={((seg.el as MainVideo).trimStart ?? 0) + seg.dur}
+                        url={assetUrl(stripAsset)}
+                        from={stripFrom}
+                        to={stripFrom + seg.dur}
                         zoom={zoom}
-                        end={srcDur(seg.el.src)}
+                        end={srcDur(shown.src)}
                         width={Math.round(w)}
                         height={mainH - 8}
                       />
@@ -7372,6 +7489,14 @@ function TimelinePanel({
                   <div className={`absolute ${seg.i > 0 ? "left-3" : "left-1"} bottom-0.5 text-fine text-on-accent/90 drop-shadow truncate max-w-[90%] tabular-nums`}>
                     {a?.name} · {seg.dur.toFixed(1)}s
                   </div>
+                  {clip360.has(seg.i) && (
+                    <div
+                      role="status"
+                      className={`absolute ${seg.i > 0 ? "left-3" : "left-1"} top-0.5 max-w-[90%] truncate rounded-xs bg-black/60 px-1 text-fine text-on-accent tabular-nums`}
+                    >
+                      {clip360.get(seg.i)}
+                    </div>
+                  )}
                   <div onPointerDown={trimDrag(seg.i, "l")} className="absolute left-0 top-0 bottom-0 w-2 cursor-ew-resize bg-white/0 hover:bg-white/30" />
                   <div onPointerDown={trimDrag(seg.i, "r")} className="absolute right-0 top-0 bottom-0 w-2 cursor-ew-resize bg-white/0 hover:bg-white/30" />
                 </div>

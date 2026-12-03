@@ -368,9 +368,12 @@ same Drive folder of the project:
 
 ```
 GET  /api/projects/{id}/footage/{footageId}/camera-original  → { name }, 404 no_camera_original, 422 not_a_preview
-POST /api/projects/{id}/renders360 { footage_id, highlight_id?, start, end, size, view: { yaw, pitch, roll, fov } }
-GET  /api/projects/{id}/renders360 → { items: [{ id, highlight_id, start, end, view, size, status, stage, error, asset_id, asset_name }] }
+POST /api/projects/{id}/renders360 { footage_id | asset_id, highlight_id?, start, end, size, view: { yaw, pitch, roll, fov } }
+GET  /api/projects/{id}/renders360[?ids=a,b] → { items: [{ id, highlight_id, start, end, view, size, status, stage, error, asset_id, asset_name }] }
 ```
+
+- Name the preview by its footage id, or by its library asset (`asset_id`) when it
+  is a clip on a video's timeline. `?ids=` reads the renders a cut names, however old.
 
 - `start` and `end` are seconds on the preview, which keeps the original's clock: 0.5 to 120 seconds of it.
 - `size` is `1280x720`, `720x1280`, `1920x1080` or `1080x1920`.
@@ -383,6 +386,15 @@ GET  /api/projects/{id}/renders360 → { items: [{ id, highlight_id, start, end,
   other; or `failed` with the reason in `error`.
 - The original is read through the workspace's Google Drive connection, which
   must be able to see it. Without one the render fails, saying so.
+
+A clip of a preview on a video's main track can name its render instead of
+being replaced by it: `"render360": { "id": "<render id>" }`, with `trimStart`
+and `duration` still in the preview's seconds. Render the clip with a second
+either side (`start` = trimStart - 1, `end` = trimStart + duration + 1, within
+the preview). Once that render is done the clip plays and exports from it, at
+the same moment; until then, or if it failed or the clip is trimmed past it,
+the export refuses with `render_360_not_ready`, naming the clip. Aiming again is
+a new render and a new `id`; the old one stays, so the change can be undone.
 
 ## API
 

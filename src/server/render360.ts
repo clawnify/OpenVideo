@@ -6,6 +6,7 @@ import { get, query, run } from "./db";
 import { driveParent, driveUploadFromLink } from "./drive";
 import { bookStep } from "./footage";
 import { importMedia } from "./media";
+import type { RenderedMoment } from "../shared/render360";
 
 // A moment found in an Insta360 camera's preview (the small .lrv it records
 // beside each .insv), rendered as a flat video from the camera original in the
@@ -96,23 +97,46 @@ renders360.get("/api/projects/:id/footage/:fid/camera-original", async (c) => {
   return c.json({ name: found.original.name });
 });
 
+// The project's newest renders, or with ?ids= the ones a cut names, however old.
 renders360.get("/api/projects/:id/renders360", async (c) => {
   const id = c.req.param("id");
-  const rows = await query<Row>("SELECT * FROM renders_360 WHERE project_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 100", [id]);
-  const origin = new URL(c.req.url).origin;
-  for (const r of rows) await settle(c.env, origin, r);
-  const now = await query<Row>(
-    `SELECT r.*, a.name AS asset_name FROM renders_360 r LEFT JOIN assets a ON a.id = r.asset_id
-      WHERE r.project_id = ? ORDER BY r.created_at DESC, r.rowid DESC LIMIT 100`,
-    [id],
-  );
-  return c.json({ items: now.map(out) });
+  const ids = (c.req.query("ids") ?? "").split(",").filter(Boolean).slice(0, MAX_IDS);
+  const rows = await settled(c.env, new URL(c.req.url).origin, id, c.req.query("ids") === undefined ? null : ids);
+  return c.json({ items: rows.map(out) });
 });
+
+const MAX_IDS = 50;
+
+/** A project's renders brought up to date with their jobs: the newest, or those named. */
+async function settled(env: Env, origin: string, projectId: string, ids: string[] | null): Promise<Row[]> {
+  if (ids && !ids.length) return [];
+  const which = ids ? `AND r.id IN (${ids.map(() => "?").join(", ")})` : "";
+  const read = () =>
+    query<Row>(
+      `SELECT r.*, a.name AS asset_name FROM renders_360 r LEFT JOIN assets a ON a.id = r.asset_id
+        WHERE r.project_id = ? ${which} ORDER BY r.created_at DESC, r.rowid DESC LIMIT 100`,
+      [projectId, ...(ids ?? [])],
+    );
+  for (const r of await read()) await settle(env, origin, r);
+  return read();
+}
+
+/** The renders a cut names, as the export swaps them in (shared/render360.ts). */
+export async function renderedMoments(env: Env, origin: string, projectId: string, ids: string[]): Promise<Map<string, RenderedMoment>> {
+  const rows = await settled(env, origin, projectId, ids.slice(0, MAX_IDS));
+  return new Map(rows.map((r) => [r.id, { id: r.id, status: r.status, start: r.src_in, end: r.src_out, asset_id: r.asset_id }]));
+}
 
 renders360.post("/api/projects/:id/renders360", async (c) => {
   const id = c.req.param("id");
   if (!c.env.CLAWNIFY_TOKEN) return c.json({ error: "not_configured", detail: "Rendering from 360 originals is not configured." }, 503);
   const b = await c.req.json<Record<string, unknown>>().catch(() => null);
+  // From the editor a clip names its preview by its asset; the pick card names the footage.
+  if (b && typeof b.footage_id !== "string" && typeof b.asset_id === "string") {
+    const clip = await get<{ id: string }>("SELECT id FROM project_footage WHERE project_id = ? AND asset_id = ? AND status != 'removed'", [id, b.asset_id]);
+    if (!clip) return c.json({ error: "not_found", detail: "This clip isn't one of the project's footage, so its 360 original can't be found." }, 404);
+    b.footage_id = clip.id;
+  }
   const v = (b?.view ?? {}) as Record<string, unknown>;
   const view = { yaw: within(v.yaw, -180, 180), pitch: within(v.pitch, -90, 90), roll: within(v.roll, -180, 180), fov: within(v.fov, 30, 150) };
   const start = within(b?.start, 0, 1e6), end = within(b?.end, 0, 1e6);

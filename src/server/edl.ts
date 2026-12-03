@@ -146,6 +146,9 @@ const mainVideo = z
     fadeIn: seconds.max(MAX_FADE_SECONDS).optional(),
     fadeOut: seconds.max(MAX_FADE_SECONDS).optional(),
     transition: transition.optional(),
+    /** A clip of a 360 preview names its render from the camera original,
+     *  which plays and exports in its place once done (shared/render360.ts). */
+    render360: z.object({ id: z.string().min(1).max(64) }).strict().optional(),
   })
   .strict();
 

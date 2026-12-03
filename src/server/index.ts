@@ -1,5 +1,6 @@
 import { reframing, readFraming, requestFraming } from "./reframe";
-import { renders360 } from "./render360";
+import { renderedMoments, renders360 } from "./render360";
+import { notRenderedLine, renderIds, withRenders } from "../shared/render360";
 import type { ClipDeps } from "./clips";
 import { parseVtt, toVtt, transcriptText } from "../shared/transcript";
 import { backfillHighlights, libraryHighlights } from "./library-highlights";
@@ -2644,6 +2645,20 @@ app.post("/api/projects/:id/export", async (c) => {
       { error: "edl_invalid", detail: "the main track is empty — add clips before exporting", path: "/main/elements" },
       422,
     );
+  }
+
+  // A 360 clip exports from its render (shared/render360.ts). One still
+  // rendering, failed, or trimmed past its render is named, never exported
+  // as the camera's preview.
+  const named = renderIds(parsed.edl);
+  if (named.length) {
+    const moments = await renderedMoments(c.env, new URL(c.req.url).origin, (await projectOf(project.id)) ?? project.id, named);
+    const swapped = withRenders(parsed.edl, moments);
+    if (swapped.notRendered.length) {
+      // Said in the clips' own words; the editor shows each clip's state on the timeline.
+      return c.json({ error: "render_360_not_ready", detail: swapped.notRendered.map(({ i, why }) => notRenderedLine(i, why)).join(" ") }, 422);
+    }
+    parsed.edl = swapped.edl;
   }
 
   const b = (await c.req.json<{ quality?: string; format?: string | null }>().catch(() => ({}))) as {
