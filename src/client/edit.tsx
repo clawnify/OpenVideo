@@ -32,7 +32,7 @@ import {
 import { parseVtt, type Cue } from "../shared/transcript";
 import { fadeGain, heardFor } from "../shared/fade";
 import { sharedPrefix } from "../shared/names";
-import { isHighlight, marksIn, snapToHighlight, type Range } from "../shared/highlight-marks";
+import { isHighlight, marksIn, trimSnapper, type Range } from "../shared/highlight-marks";
 import { repeatPasses } from "../shared/passes";
 import { playbackVerdict } from "../shared/playback";
 import {
@@ -2252,13 +2252,11 @@ function LeftPanel({
                         )}
                         {mediaFailed.has(a.id) && <span className="text-danger">Could not be prepared</span>}
                       </TileFace>
+                    ) : a.media_uid ? (
+                      <ScrubFace asset={a} />
                     ) : (
                       <TileFace asset={a}>
-                        {a.media_uid ? (
-                          <img src={frameUrl(a, 1)} alt="" loading="lazy" className={FACE_MEDIA} />
-                        ) : (
-                          <video src={assetUrl(a)} muted preload="metadata" className={FACE_MEDIA} />
-                        )}
+                        <video src={assetUrl(a)} muted preload="metadata" className={FACE_MEDIA} />
                       </TileFace>
                     )
                   ) : isImageAsset(a) ? (
@@ -2551,9 +2549,7 @@ function FootageTile({
         className="block w-full text-left"
       >
         {asset ? (
-          <TileFace asset={asset}>
-            <img src={frameUrl(asset, 1)} alt="" loading="lazy" className={FACE_MEDIA} />
-          </TileFace>
+          <ScrubFace asset={asset} />
         ) : (
           <TileFace blank>
             {item.status === "importing" ? (
@@ -2604,10 +2600,29 @@ const tileAction =
  * its highlights along its foot. `blank` is the face of one with no picture
  * yet, holding its status.
  */
-function TileFace({ asset, blank, audio, children }: { asset?: Asset; blank?: boolean; audio?: boolean; children: React.ReactNode }) {
+function TileFace({
+  asset,
+  blank,
+  audio,
+  at = null,
+  onPointerMove,
+  onPointerLeave,
+  children,
+}: {
+  asset?: Asset;
+  blank?: boolean;
+  audio?: boolean;
+  /** While scrubbing: the time shown, in place of the length. */
+  at?: number | null;
+  onPointerMove?: (e: React.PointerEvent<HTMLSpanElement>) => void;
+  onPointerLeave?: () => void;
+  children: React.ReactNode;
+}) {
   const dur = asset?.duration ?? 0;
   return (
     <span
+      onPointerMove={onPointerMove}
+      onPointerLeave={onPointerLeave}
       className={`relative block aspect-video rounded-sm overflow-hidden shadow-edge transition-shadow group-hover/tile:shadow-raised ${
         blank ? "bg-surface text-fine text-muted" : audio ? "bg-track-audio-tint" : "bg-black"
       }`}
@@ -2616,13 +2631,46 @@ function TileFace({ asset, blank, audio, children }: { asset?: Asset; blank?: bo
       {dur > 0 && (
         // Backed, so it reads on a bright frame as well as a dark one.
         <span className={`absolute top-1 right-1 px-1 rounded-xs text-fine tabular-nums ${audio ? "text-track-audio" : "bg-black/50 text-white"}`}>
-          {fmtClock(dur)}
+          {fmtClock(at ?? dur)}
         </span>
       )}
       {dur > 0 && asset?.highlights && <HighlightMarks ranges={asset.highlights} from={0} to={dur} />}
     </span>
   );
 }
+
+/**
+ * A video tile's picture that follows a mouse across it: left to right is the
+ * clip from start to end, in at most SCRUB_STEPS steps (one a second on a
+ * short clip), so each frame is fetched once and then comes from the browser's
+ * cache. A line marks the place, and the length gives way to its time. Touch
+ * has no hover, so there a tap only adds the clip.
+ */
+function ScrubFace({ asset }: { asset: Asset }) {
+  const [at, setAt] = useState<number | null>(null);
+  const dur = asset.duration ?? 0;
+  const steps = Math.max(1, Math.min(SCRUB_STEPS, Math.round(dur)));
+  return (
+    <TileFace
+      asset={asset}
+      at={at}
+      onPointerMove={(e) => {
+        if (e.pointerType !== "mouse" || !(dur > 0)) return;
+        const box = e.currentTarget.getBoundingClientRect();
+        const k = Math.min(steps - 1, Math.max(0, Math.floor(((e.clientX - box.left) / box.width) * steps)));
+        setAt(((k + 0.5) * dur) / steps);
+      }}
+      onPointerLeave={() => setAt(null)}
+    >
+      <img src={frameUrl(asset, at ?? 1)} alt="" loading="lazy" className={FACE_MEDIA} />
+      {at !== null && (
+        <span aria-hidden className="pointer-events-none absolute inset-y-0 w-px bg-white/80" style={{ left: `${(at / dur) * 100}%` }} />
+      )}
+    </TileFace>
+  );
+}
+
+const SCRUB_STEPS = 30;
 
 /** A video's highlights along the foot of a strip showing `from` to `to` of it. */
 function HighlightMarks({ ranges, from, to }: { ranges: Range[]; from: number; to: number }) {
@@ -6874,7 +6922,7 @@ const RULER_H = 22;
 const MAIN_H = 40;
 /** Space between neighbouring clips on the main track, in pixels. */
 const CLIP_GAP = 4;
-/** How close, in pixels, a dragged trim edge comes to a highlight's edge before it lands on it. */
+/** The least reach of a highlight edge's snap, and how far past it a trim edge is carried before it lets go, in pixels. */
 const SNAP_PX = 8;
 const ROW_H = 30;
 const HEAD_W = 96;
@@ -6977,8 +7025,8 @@ function TimelinePanel({
     const el = edl.main.elements[i];
     const orig = structuredClone(el);
     const src = el.type === "video" ? srcDur(el.src) : undefined;
-    // The dragged edge, in seconds of the video: brought within a few pixels
-    // of one of its highlights' ins or outs, it lands exactly on it.
+    // The dragged edge, in seconds of the video, snaps to its highlights' ins
+    // and outs and lets go when carried on (shared/highlight-marks.ts).
     const ranges = el.type === "video" ? (resolveAsset(el.src)?.highlights ?? []) : [];
     const ov = orig as MainVideo;
     const edge0 =
@@ -6987,13 +7035,14 @@ function TimelinePanel({
         : ov.duration !== undefined
           ? (ov.trimStart ?? 0) + ov.duration
           : (src ?? 0) - (ov.trimEnd ?? 0);
+    const snap = trimSnapper(ranges, edge0, { minZone: SNAP_PX / zoom, maxZone: 2, detent: SNAP_PX / zoom });
     // Where the trimmed edge now sits on the timeline: the clip's end for the
     // right handle, its start for the left (where the new in-point now plays).
     let cut: number | null = null;
     // Seconds dragged: the pointer's travel plus however far the timeline scrolled under it.
     const apply = (clientX: number) => {
       let ds = (clientX - startX + scroller.scrollLeft - scroll0) / zoom;
-      if (ranges.length) ds = snapToHighlight(ranges, edge0 + ds, SNAP_PX / zoom) - edge0;
+      if (ranges.length) ds = snap(edge0 + ds) - edge0;
       update((d) => {
         const t = d.main.elements[i];
         if (t.type === "image") {
@@ -7206,7 +7255,7 @@ function TimelinePanel({
                     setSel({ area: "main", i: seg.i });
                   }}
                   className={`absolute top-1 bottom-1 rounded-xs overflow-hidden bg-black cursor-grab ${
-                    selected && !onHighlight ? "ring-2 ring-ring" : "shadow-edge"
+                    selected && !onHighlight ? "ring-2 ring-foreground" : "shadow-edge"
                   }`}
                   style={{ left: seg.start * zoom, width: w }}
                   title={onHighlight ? `${a?.name}, cut to a highlight` : a?.name}
@@ -7235,19 +7284,20 @@ function TimelinePanel({
                     <img src={assetUrl(a)} className="w-full h-full object-cover" />
                   ) : null}
                   <FadeRamps fadeIn={seg.el.fadeIn} fadeOut={seg.el.fadeOut} heard={seg.dur} zoom={zoom} height={MAIN_H - 8} />
-                  {/* Cut to a highlight, its mark gives way to the label below, and
-                      selected, its border is the highlight's blues. */}
+                  {/* Cut to a highlight, its mark gives way to a spark at its foot,
+                      and selected, its border is the highlight's blues. */}
                   {onHighlight ? (
-                    selected && <span aria-hidden className="highlight-frame pointer-events-none absolute inset-0 z-10 rounded-xs" />
+                    <>
+                      {selected && <span aria-hidden className="highlight-frame pointer-events-none absolute inset-0 z-10 rounded-xs" />}
+                      <span aria-hidden className="highlight-fill pointer-events-none absolute right-2.5 bottom-1 grid place-items-center w-4 h-4 rounded-full">
+                        <Sparkles className="w-2.5 h-2.5 text-white" />
+                      </span>
+                    </>
                   ) : (
                     <HighlightMarks ranges={marks} from={from} to={from + seg.dur} />
                   )}
                   {/* Clear of the cut's mark, which sits half over a clip's start. */}
-                  <div
-                    className={`absolute ${seg.i > 0 ? "left-3" : "left-1"} bottom-0.5 text-fine truncate max-w-[90%] tabular-nums ${
-                      onHighlight ? "highlight-fill rounded-xs px-1 text-white" : "text-on-accent/90 drop-shadow"
-                    }`}
-                  >
+                  <div className={`absolute ${seg.i > 0 ? "left-3" : "left-1"} bottom-0.5 text-fine text-on-accent/90 drop-shadow truncate max-w-[90%] tabular-nums`}>
                     {a?.name} · {seg.dur.toFixed(1)}s
                   </div>
                   <div onPointerDown={trimDrag(seg.i, "l")} className="absolute left-0 top-0 bottom-0 w-2 cursor-ew-resize bg-white/0 hover:bg-white/30" />
@@ -7298,7 +7348,7 @@ function TimelinePanel({
                     }}
                     className={`absolute z-[6] top-1/2 grid place-items-center w-5 h-5 rounded-xs bg-surface shadow-raised ${
                       t ? "text-foreground" : "text-muted opacity-0 group-hover/track:opacity-100 focus-visible:opacity-100"
-                    } ${chosen ? "ring-2 ring-ring opacity-100" : ""}`}
+                    } ${chosen ? "ring-2 ring-foreground opacity-100" : ""}`}
                     style={{ left: at, transform: "translate(-50%, -50%)" }}
                     title={t ? `${transitionName(t.type)}, ${span.toFixed(1)}s` : "Add transition"}
                     aria-label={t ? `${transitionName(t.type)} between clips ${seg.i} and ${seg.i + 1}` : `Add a transition between clips ${seg.i} and ${seg.i + 1}`}
@@ -7333,7 +7383,7 @@ function TimelinePanel({
                     key={el.id}
                     onPointerDown={floatDrag("ovl", ti, i, "move")}
                     className={`absolute top-1 bottom-1 rounded-xs px-1.5 text-fine flex items-center gap-1 truncate cursor-grab ${
-                      selected ? "ring-2 ring-ring" : ""
+                      selected ? "ring-2 ring-foreground" : ""
                     } ${el.type === "text" ? "bg-track-text-tint text-track-text" : "bg-track-image-tint text-track-image"} ${track.hidden ? "opacity-40" : ""}`}
                     style={{ left: el.startTime * zoom, width: Math.max(14, el.duration * zoom) }}
                   >
@@ -7374,7 +7424,7 @@ function TimelinePanel({
                     key={el.id}
                     onPointerDown={floatDrag("aud", ti, i, "move")}
                     className={`absolute top-1 bottom-1 rounded-xs overflow-hidden bg-track-audio cursor-grab ${
-                      selected ? "ring-2 ring-ring" : ""
+                      selected ? "ring-2 ring-foreground" : ""
                     } ${track.muted ? "opacity-40" : ""}`}
                     style={{ left: el.startTime * zoom, width: w }}
                     title={a?.name}

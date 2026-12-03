@@ -331,7 +331,7 @@ body {
   }
 }
 
-/* A highlight's mark, the label of a clip cut to exactly one, and that clip's
+/* A highlight's mark, the spark on a clip cut to exactly one, and that clip's
    border while it is selected: a run from one blue to the other. The frame's
    mask leaves only its padding showing, so it follows the rounded corners. */
 @layer components {

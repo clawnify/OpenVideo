@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isHighlight, marksIn, snapToHighlight } from "../src/shared/highlight-marks";
+import { isHighlight, marksIn, trimSnapper } from "../src/shared/highlight-marks";
 
 describe("marksIn", () => {
   it("places highlights along the whole video", () => {
@@ -39,21 +39,45 @@ describe("isHighlight", () => {
   });
 });
 
-describe("snapToHighlight", () => {
-  const ranges: [number, number][] = [[12.4, 18.9], [30, 41.5]];
+describe("trimSnapper", () => {
+  // One highlight, 20 to 30 s: its zones reach 1 s either side of each edge.
+  const opts = { minZone: 0.2, maxZone: 2, detent: 0.2 };
+  const drag = (start: number, path: number[]) => {
+    const snap = trimSnapper([[20, 30]], start, opts);
+    return path.map((p) => Math.round(snap(p) * 100) / 100);
+  };
 
-  it("lands on a highlight's in or out when dragged close to it", () => {
-    expect(snapToHighlight(ranges, 12.5, 0.2)).toBe(12.4);
-    expect(snapToHighlight(ranges, 18.75, 0.2)).toBe(18.9);
-    expect(snapToHighlight(ranges, 41.6, 0.2)).toBe(41.5);
+  it("snaps coming into the zone and holds while the pointer approaches", () => {
+    expect(drag(15, [17, 19.2, 19.6, 19.9, 20.1])).toEqual([17, 20, 20, 20, 20]);
   });
 
-  it("takes the nearer edge when two are in reach", () => {
-    expect(snapToHighlight([[10, 10.3]], 10.2, 0.5)).toBe(10.3);
+  it("lets go once carried past, then follows the pointer finely both ways", () => {
+    // Past by the detent it lets go without a jump, then moves with the pointer.
+    expect(drag(15, [19.2, 20.2, 20.5, 20.7, 19.9, 19.6])).toEqual([20, 20, 20.3, 20.5, 19.7, 19.4]);
   });
 
-  it("stays where it is out of reach, or with no highlights", () => {
-    expect(snapToHighlight(ranges, 13, 0.2)).toBe(13);
-    expect(snapToHighlight([], 13, 0.2)).toBe(13);
+  it("snaps again after leaving the zone and coming back", () => {
+    expect(drag(15, [19.5, 20.4, 22, 20.8])).toEqual([20, 20.2, 22, 20]);
+  });
+
+  it("lets a drag that starts in a zone move freely until it leaves it", () => {
+    expect(drag(20, [20.1, 19.8, 20])).toEqual([20.1, 19.8, 20]);
+    expect(drag(20, [20.3, 21.5, 20.5])).toEqual([20.3, 21.5, 20]);
+  });
+
+  it("backing out on the side it came from lets go at once", () => {
+    expect(drag(15, [19.5, 18.5, 18])).toEqual([20, 18.5, 18]);
+  });
+
+  it("keeps a zone between its bounds", () => {
+    const short = trimSnapper([[5, 6]], 0, opts); // 10% is 0.1 s, under minZone
+    expect(short(4.85)).toBe(5);
+    const long = trimSnapper([[0, 100]], 50, opts); // 10% is 10 s, over maxZone
+    expect(long(97)).toBe(97);
+    expect(long(98.5)).toBe(100);
+  });
+
+  it("leaves the edge alone with no highlights", () => {
+    expect(trimSnapper([], 0, opts)(13)).toBe(13);
   });
 });

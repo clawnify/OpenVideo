@@ -31,20 +31,47 @@ export function isHighlight(ranges: Range[], from: number, to: number, tolerance
 }
 
 /**
- * Where a trim edge dragged to `at` seconds of its video lands: on the nearest
- * highlight edge (an in or an out) within `reach` seconds, or where it is.
+ * How a trim edge snaps to a video's highlight edges (each one's in and out)
+ * through one drag. Call it with each new position the pointer puts the edge
+ * at; it answers where the edge goes.
+ *
+ * Each highlight edge has a zone either side of it, 10% of its highlight's
+ * length, between `minZone` and `maxZone` seconds. Coming into a zone, the
+ * edge snaps onto the highlight edge and stays there while the pointer
+ * approaches it. Carried past it by more than `detent`, it lets go and
+ * follows the pointer exactly, back across it too, so a little more or less
+ * than the highlight is a matter of carrying on. Leaving the zone sets the
+ * snap again. A drag that starts in a zone does not snap to that edge until
+ * it has left it: nudging a clip already on a highlight is never pulled back.
  */
-export function snapToHighlight(ranges: Range[], at: number, reach: number): number {
-  let best = at;
-  let gap = reach;
-  for (const [a, b] of ranges) {
-    for (const edge of [a, b]) {
-      const d = Math.abs(edge - at);
-      if (d <= gap) {
-        best = edge;
-        gap = d;
-      }
+export function trimSnapper(ranges: Range[], start: number, opts: { minZone: number; maxZone: number; detent: number }) {
+  const edges = ranges.flatMap(([a, b]) => {
+    const zone = Math.min(opts.maxZone, Math.max(opts.minZone, (b - a) * 0.1));
+    return [a, b].map((at) => ({ at, zone, armed: Math.abs(start - at) > zone }));
+  });
+  let held: { at: number; zone: number; side: number } | null = null;
+  // Once a snap lets go, the edge trails the pointer by the detent, so it
+  // does not jump; it rejoins the pointer outside every zone.
+  let lag = 0;
+  return (p: number): number => {
+    for (const e of edges) if (Math.abs(p - e.at) > e.zone) e.armed = true;
+    if (held) {
+      const past = (p - held.at) * -held.side;
+      if (past < opts.detent && Math.abs(p - held.at) <= held.zone) return held.at;
+      if (past >= opts.detent) lag = held.side * opts.detent;
+      held = null;
     }
-  }
-  return best;
+    if (!edges.some((e) => Math.abs(p - e.at) <= e.zone)) lag = 0;
+    let best: (typeof edges)[number] | null = null;
+    for (const e of edges) {
+      if (e.armed && Math.abs(p - e.at) <= e.zone && (!best || Math.abs(p - e.at) < Math.abs(p - best.at))) best = e;
+    }
+    if (best) {
+      best.armed = false;
+      held = { at: best.at, zone: best.zone, side: Math.sign(p - best.at) || 1 };
+      lag = 0;
+      return best.at;
+    }
+    return p + lag;
+  };
 }
