@@ -91,6 +91,7 @@ import {
   FilePlus,
   FileVideo,
   Film,
+  Layers,
   Folder,
   Image as ImageIcon,
   Link2,
@@ -2714,7 +2715,7 @@ function HighlightMarks({ ranges, from, to, onPick }: { ranges: Range[]; from: n
             })
           }
           title={onPick && `Add this highlight, ${fmtClock(m.range[0])} to ${fmtClock(m.range[1])}`}
-          className={`highlight-fill absolute inset-y-0 min-w-1 rounded-full ${onPick ? "pointer-events-auto cursor-pointer hover:brightness-125" : ""}`}
+          className={`highlight-fill absolute inset-y-0 min-w-1 rounded-[2px] ${onPick ? "pointer-events-auto cursor-pointer hover:brightness-125" : ""}`}
           style={{ left: `${m.left * 100}%`, width: `${m.width * 100}%` }}
         />
       ))}
@@ -2732,6 +2733,20 @@ function highlightsText(a: Asset): string {
 
 /** The media rail's width on a wide screen: dragged by its edge, kept for the next visit. */
 const RAIL_W = { min: 240, max: 720, initial: 240, key: "openvideo.railWidth" };
+
+/** Whether the window is at least `px` wide, following it as it is resized. */
+function useMinWidth(px: number) {
+  const query = `(min-width: ${px}px)`;
+  const [wide, setWide] = useState(() => window.matchMedia(query).matches);
+  useEffect(() => {
+    const m = window.matchMedia(query);
+    const on = () => setWide(m.matches);
+    on();
+    m.addEventListener("change", on);
+    return () => m.removeEventListener("change", on);
+  }, [query]);
+  return wide;
+}
 
 /** A size the editor keeps on this device for the next visit, within its bounds. */
 function useStoredSize(spec: { min: number; max: number; initial: number; key: string }) {
@@ -6961,7 +6976,8 @@ const rowHeight = (main: number) => Math.round(main * 0.75);
 const CLIP_GAP = 4;
 /** The least reach of a highlight edge's snap, and how far past it a trim edge is carried before it lets go, in pixels. */
 const SNAP_PX = 8;
-const HEAD_W = 96;
+/** The track names' column: names from 640 px up, an icon and a number on a phone. */
+const HEAD_W = { wide: 96, narrow: 36 };
 /** After a trim, the playhead waits this many seconds before the cut, so play runs straight into it. */
 const LISTEN_BEFORE_CUT = 5;
 
@@ -7010,6 +7026,8 @@ function TimelinePanel({
   const scrollRef = useRef<HTMLDivElement>(null);
   const [zoom, setZoom] = useState(40); // px per second
   const [mainH, setMainH] = useStoredSize(TRACK_H);
+  const wideHead = useMinWidth(640);
+  const headW = wideHead ? HEAD_W.wide : HEAD_W.narrow;
   const rowH = rowHeight(mainH);
   // The visible width of the track area. The ruler and every row reach at
   // least this far, so a short or empty project does not stop mid-screen.
@@ -7023,7 +7041,7 @@ function TimelinePanel({
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
-  const width = Math.max(300, (total || 10) * zoom + 60, viewW - HEAD_W);
+  const width = Math.max(300, (total || 10) * zoom + 60, viewW - headW);
   const dragMain = useRef<{ from: number; over: number } | null>(null);
   // Timeline seconds under the last right-click, for "Split here".
   const menuAt = useRef(0);
@@ -7032,13 +7050,13 @@ function TimelinePanel({
   const timeAt = (clientX: number) => {
     const el = scrollRef.current!;
     const rect = el.getBoundingClientRect();
-    return Math.max(0, (clientX - rect.left - HEAD_W + el.scrollLeft) / zoom);
+    return Math.max(0, (clientX - rect.left - headW + el.scrollLeft) / zoom);
   };
 
   const scrub = (e: React.PointerEvent) => {
     setPlaying(false);
     seek(timeAt(e.clientX));
-    const auto = edgeScroll(scrollRef.current!, HEAD_W, (x) => seek(timeAt(x)));
+    const auto = edgeScroll(scrollRef.current!, headW, (x) => seek(timeAt(x)));
     const move = (ev: PointerEvent) => {
       seek(timeAt(ev.clientX));
       auto.move(ev.clientX);
@@ -7112,7 +7130,7 @@ function TimelinePanel({
         if (seg) cut = side === "r" ? seg.start + seg.dur : seg.start;
       }, true);
     };
-    const auto = edgeScroll(scroller, HEAD_W, apply);
+    const auto = edgeScroll(scroller, headW, apply);
     const move = (ev: PointerEvent) => {
       apply(ev.clientX);
       auto.move(ev.clientX);
@@ -7152,7 +7170,7 @@ function TimelinePanel({
         else t.duration = Math.max(0.2, Math.round(((orig.duration ?? 1) + ds) * 100) / 100);
       }, true);
     };
-    const auto = edgeScroll(scroller, HEAD_W, apply);
+    const auto = edgeScroll(scroller, headW, apply);
     const move = (ev: PointerEvent) => {
       apply(ev.clientX);
       auto.move(ev.clientX);
@@ -7198,7 +7216,8 @@ function TimelinePanel({
           <Trash2 className="w-4 h-4" />
         </button>
         <div className="flex-1" />
-        <MoveVertical className="w-3.5 h-3.5 text-muted shrink-0" aria-hidden />
+        {/* A phone keeps the default height: the bar has room for one slider. */}
+        <MoveVertical className="hidden sm:block w-3.5 h-3.5 text-muted shrink-0" aria-hidden />
         <input
           type="range"
           min={TRACK_H.min}
@@ -7206,11 +7225,11 @@ function TimelinePanel({
           value={mainH}
           onChange={(e) => setMainH(Number(e.target.value))}
           onDoubleClick={() => setMainH(TRACK_H.initial)}
-          className="w-20 accent-foreground"
+          className="hidden sm:block w-20 accent-foreground"
           aria-label="Track height"
           title="Track height"
         />
-        <MoveHorizontal className="w-3.5 h-3.5 text-muted shrink-0 ml-2" aria-hidden />
+        <MoveHorizontal className="hidden sm:block w-3.5 h-3.5 text-muted shrink-0 ml-2" aria-hidden />
         <input
           type="range"
           min={10}
@@ -7235,10 +7254,10 @@ function TimelinePanel({
           if (t === e.currentTarget || t.dataset.empty !== undefined) setSel(null);
         }}
       >
-        <div style={{ width: width + HEAD_W }} className="relative" data-empty>
+        <div style={{ width: width + headW }} className="relative" data-empty>
           {/* ruler */}
           <div className="sticky top-0 z-20 flex bg-surface" style={{ height: RULER_H }}>
-            <div style={{ width: HEAD_W }} className="shrink-0 border-r border-b border-border bg-surface" />
+            <div style={{ width: headW }} className="shrink-0 border-r border-b border-border bg-surface" />
             <div className="relative flex-1 border-b border-border cursor-ew-resize select-none" onPointerDown={scrub}>
               {ticks.map((t) => (
                 <div key={t} className="absolute top-0 h-full border-l border-border text-fine text-faint pl-1 pt-0.5 tabular-nums" style={{ left: t * zoom }}>
@@ -7262,7 +7281,7 @@ function TimelinePanel({
           </div>
 
           {/* main track */}
-          <TrackRow label="Video" height={mainH} group>
+          <TrackRow label="Video" icon={<Film className="w-3.5 h-3.5" />} wide={wideHead} height={mainH} group>
             {segments.map((seg) => {
               const a = resolveAsset(seg.el.src);
               const selected = sel?.area === "main" && sel.i === seg.i;
@@ -7417,6 +7436,9 @@ function TimelinePanel({
             <TrackRow
               key={track.id}
               label={`Overlay ${ti + 1}`}
+              icon={<Layers className="w-3 h-3" />}
+              number={ti + 1}
+              wide={wideHead}
               height={rowH}
               action={
                 <button
@@ -7455,6 +7477,9 @@ function TimelinePanel({
             <TrackRow
               key={track.id}
               label={`Audio ${ti + 1}`}
+              icon={<Music className="w-3 h-3" />}
+              number={ti + 1}
+              wide={wideHead}
               height={rowH}
               action={
                 <button
@@ -7491,7 +7516,7 @@ function TimelinePanel({
           ))}
 
           {/* playhead */}
-          <div className="absolute top-0 bottom-0 z-30 pointer-events-none" style={{ left: HEAD_W + playhead * zoom }}>
+          <div className="absolute top-0 bottom-0 z-30 pointer-events-none" style={{ left: headW + playhead * zoom }}>
             <div className="w-px h-full bg-foreground" />
             <div className="absolute -top-0 -left-[5px] w-[11px] h-3 bg-foreground rounded-b-xs" />
           </div>
@@ -7519,12 +7544,19 @@ function FadeRamps({ fadeIn, fadeOut, heard, zoom, height }: { fadeIn?: number; 
 
 function TrackRow({
   label,
+  icon,
+  number,
+  wide,
   height,
   action,
   group = false,
   children,
 }: {
   label: string;
+  /** On a phone the name gives way to this icon, and the track's number if it has one. */
+  icon: React.ReactNode;
+  number?: number;
+  wide: boolean;
   height: number;
   action?: React.ReactNode;
   /** Lets marks inside show on hover of the whole track (`group-hover/track:`). */
@@ -7533,10 +7565,25 @@ function TrackRow({
 }) {
   return (
     <div className="flex" style={{ height }}>
-      <div style={{ width: HEAD_W }} className="shrink-0 border-r border-b border-border px-2 flex items-center justify-between bg-surface sticky left-0 z-10">
-        <span className="text-fine text-muted truncate">{label}</span>
-        {action}
-      </div>
+      {wide ? (
+        <div style={{ width: HEAD_W.wide }} className="shrink-0 border-r border-b border-border px-2 flex items-center justify-between bg-surface sticky left-0 z-10">
+          <span className="text-fine text-muted truncate">{label}</span>
+          {action}
+        </div>
+      ) : (
+        <div
+          style={{ width: HEAD_W.narrow }}
+          title={label}
+          className="shrink-0 border-r border-b border-border flex flex-col items-center justify-center gap-0.5 bg-surface sticky left-0 z-10 text-muted"
+        >
+          <span className="sr-only">{label}</span>
+          <span aria-hidden className="flex items-center gap-px text-fine tabular-nums">
+            {icon}
+            {number}
+          </span>
+          {action}
+        </div>
+      )}
       <div className={`relative flex-1 border-b border-border bg-surface-sunken/50 ${group ? "group/track" : ""}`} data-empty>
         {children}
       </div>
