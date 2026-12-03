@@ -1218,6 +1218,16 @@ env.CREDENTIALS = {
   async proxyRequest(service, orgId, req) {
     (world.proxied ??= []).push(`${req.method} ${req.endpoint}`);
     const q = Object.fromEntries((req.parameters ?? []).map((p) => [p.name, p.value]));
+    // The connected Drive's own folders (`world.connTree`): one folder's
+    // children, and a folder's name, type and parent.
+    if (req.endpoint === "/files" && world.connTree) {
+      const parent = /'([^']+)' in parents/.exec(q.q ?? "")?.[1];
+      return { data: { files: world.connTree[parent]?.children ?? [] }, error: null, successful: true, status: 200 };
+    }
+    const node = world.connTree?.[decodeURIComponent(req.endpoint.split("/").pop())];
+    if (node && q.fields?.includes("parents")) {
+      return { data: { name: node.name, mimeType: "application/vnd.google-apps.folder", parents: [node.parent] }, error: null, successful: true, status: 200 };
+    }
     const m = /^\/files\/([^/?]+)$/.exec(req.endpoint);
     if (service !== "googledrive" || !m) return { data: null, error: `googledrive 404: no ${req.endpoint}`, successful: false, status: 404 };
     const id = decodeURIComponent(m[1]);
@@ -1364,6 +1374,173 @@ console.log("12 ok: imports through the Drive API over the connection on deliver
   assert.equal(r.status, 200, JSON.stringify(r.data));
   console.log("12c ok: a file whose shared link Drive refuses entirely comes in through the connection, size and pieces");
   console.log("12d ok: one over the 30 GB limit fails at once, on the connection's size");
+}
+
+// 12e. A folder picked in the connected Drive, shared with no one: read
+// through the connection, the folders inside it too, and its clips come in
+// only through it, small ones whole and big ones a piece at a time. Their
+// shared links are never asked for, not even a byte. The org's folder limit
+// holds here as in the picker.
+const stepOf = (project) => async () => {
+  const body = JSON.stringify({ project_id: project });
+  const res = await app.request("https://open-video.apps.clawnify.com/api/footage/step", { method: "POST", headers: { "content-type": "application/json", ...(await signed(body)) }, body }, env, ctx);
+  assert.equal(res.status, 200, await res.text());
+};
+{
+  const FOLDER = "application/vnd.google-apps.folder";
+  const P = 200 * 2 ** 20;
+  const size = 2 * P + 3 * 2 ** 20;
+  world.connTree = {
+    [fid("pick")]: {
+      name: "Shoot B",
+      parent: "root_folder_id",
+      children: [
+        { id: fid("pk_small"), name: "S_0001.MP4", mimeType: "video/mp4" },
+        { id: fid("pk_big"), name: "S_0002.MP4", mimeType: "video/mp4" },
+        { id: fid("pk_drone"), name: "Drone", mimeType: FOLDER },
+        { id: fid("pk_doc"), name: "Shot list", mimeType: "application/vnd.google-apps.document" },
+      ],
+    },
+    [fid("pk_drone")]: { name: "Drone", parent: fid("pick"), children: [{ id: fid("pk_dji"), name: "DJI_0001.MP4", mimeType: "video/mp4" }] },
+    [fid("lim")]: { name: "Clients", parent: "root_folder_id", children: [] },
+  };
+  CONN_SIZES[fid("pk_small")] = 1000;
+  CONN_SIZES[fid("pk_dji")] = 1000;
+  CONN_SIZES[fid("pk_big")] = size;
+  const linkCalls = () => world.calls.filter((c) => c.includes("drive.usercontent") && c.includes("pk_"));
+
+  r = await call("PUT", "/api/drive/folder", { folderId: fid("lim") });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  r = await call("POST", "/api/projects", { driveFolder: fid("pick") });
+  assert.equal(r.status, 403, JSON.stringify(r.data));
+  assert.match(r.data.detail, /outside Clients/);
+  r = await call("PUT", "/api/drive/folder", { folderId: null });
+  r = await call("POST", "/api/projects", { driveFolder: "sharedWithMe" });
+  assert.equal(r.status, 422, JSON.stringify(r.data));
+
+  r = await call("POST", "/api/projects", { driveFolder: fid("pick") });
+  assert.equal(r.status, 201, JSON.stringify(r.data));
+  assert.equal(r.data.name, "Shoot B");
+  assert.deepEqual([r.data.footage.found, r.data.footage.added], [3, 3]);
+  const pp = r.data.id;
+  assert.equal(db.prepare("SELECT via FROM footage_sources WHERE project_id = ?").get(pp).via, "drive");
+  assert.deepEqual(
+    db.prepare("SELECT folder, drive_only FROM project_footage WHERE project_id = ? ORDER BY name").all(pp).map((x) => [x.folder, x.drive_only]),
+    [["Shoot B/Drone", 1], ["Shoot B", 1], ["Shoot B", 1]],
+  );
+  const deliverP = stepOf(pp);
+  const rowP = (name) => db.prepare("SELECT status, upload_uid, upload_size, asset_id FROM project_footage WHERE project_id = ? AND name = ?").get(pp, name);
+  await deliverP();
+  assert.ok(world.importUrls.includes(`https://temp.r2.test/${fid("pk_small")}`), "a small one whole, through the connection's link");
+  assert.ok(rowP("S_0002.MP4").upload_uid, JSON.stringify(rowP("S_0002.MP4")));
+  assert.equal(rowP("S_0002.MP4").upload_size, size, "a big one's size through the connection");
+  world.proxiedRanges = [];
+  await deliverP();
+  assert.deepEqual(world.proxiedRanges, [0, P, 2 * P], "every piece through the connection");
+  assert.ok(rowP("S_0002.MP4").asset_id, "and it is in");
+  assert.deepEqual(linkCalls(), [], "no shared link was asked for");
+  console.log("12e ok: a folder picked in the connected Drive is read through it, subfolders too; its clips come in only through it; the org's folder limit holds");
+
+  // 12f. Without the connection, a clip from it waits for the connection,
+  // saying why, and still never touches its shared link. Once it's back, the
+  // clip comes in.
+  world.connTree[fid("pick")].children.push({ id: fid("pk_late"), name: "S_0003.MP4", mimeType: "video/mp4" });
+  r = await call("POST", `/api/projects/${pp}/footage/sync`);
+  assert.equal(r.data.added, 1, JSON.stringify(r.data));
+  const creds = env.CREDENTIALS;
+  delete env.CREDENTIALS;
+  const fp = (await call("GET", `/api/projects/${pp}/footage?logs=0`)).data;
+  assert.match(fp.imports_paused ?? "", /isn't connected/, JSON.stringify(fp.imports_paused));
+  await deliverP();
+  assert.equal(rowP("S_0003.MP4").status, "waiting");
+  assert.deepEqual(linkCalls(), [], "still no shared link");
+  env.CREDENTIALS = creds;
+  await deliverP();
+  assert.equal(rowP("S_0003.MP4").status, "importing", JSON.stringify(rowP("S_0003.MP4")));
+  assert.deepEqual(linkCalls(), []);
+  r = await call("DELETE", `/api/projects/${pp}`);
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  console.log("12f ok: without the connection those clips wait for it, saying why; with it back they come in");
+
+  // 12g. A folder first pasted as a link, then picked in Drive: its clips move
+  // to the connection, and pasting the link again doesn't move them back.
+  world.drive[fid("dual")] = page("Dual", [fileEntry(fid("du1"), "U_0001.MP4")]);
+  world.connTree[fid("dual")] = { name: "Dual", parent: "root_folder_id", children: [{ id: fid("du1"), name: "U_0001.MP4", mimeType: "video/mp4" }] };
+  r = await call("POST", "/api/projects", { folder: `https://drive.google.com/drive/folders/${fid("dual")}` });
+  const pd = r.data.id;
+  const du = () => [db.prepare("SELECT via FROM footage_sources WHERE project_id = ?").get(pd).via, db.prepare("SELECT drive_only FROM project_footage WHERE project_id = ?").get(pd).drive_only];
+  assert.deepEqual(du(), ["link", 0]);
+  r = await call("POST", `/api/projects/${pd}/footage/folders`, { folderId: fid("dual") });
+  assert.deepEqual([r.status, r.data.added], [201, 0], JSON.stringify(r.data));
+  assert.deepEqual(du(), ["drive", 1]);
+  r = await call("POST", `/api/projects/${pd}/footage/folders`, { url: `https://drive.google.com/drive/folders/${fid("dual")}` });
+  assert.deepEqual(du(), ["drive", 1]);
+  r = await call("DELETE", `/api/projects/${pd}`);
+  console.log("12g ok: picking a folder the project took by its link moves its clips to the connection, for good");
+}
+
+// 12h. Drive refuses one of a project's files even a byte by its shared link:
+// the project's other clips keep off the links for half an hour, coming
+// through the connection though their links would serve them. After that,
+// the links are tried again.
+{
+  const P = 200 * 2 ** 20;
+  const size = 2 * P + 3 * 2 ** 20;
+  for (const id of ["h1", "h2", "h3"]) {
+    world.big[fid(id)] = { size, ...(id === "h1" ? { refuseFrom: 0 } : {}) };
+    CONN_SIZES[fid(id)] = size;
+  }
+  const files = (n) => page("Day 12", ["h1", "h2", "h3"].slice(0, n).map((id, i) => fileEntry(fid(id), `H_000${i + 1}.MP4`)));
+  world.drive[fid("day12")] = files(1);
+  r = await call("POST", "/api/projects", { folder: `https://drive.google.com/drive/folders/${fid("day12")}` });
+  const ph = r.data.id;
+  const deliverH = stepOf(ph);
+  const rowH = (name) => db.prepare("SELECT status, upload_uid, asset_id FROM project_footage WHERE project_id = ? AND name = ?").get(ph, name);
+  const linkOf = (id) => world.calls.filter((c) => c.includes("drive.usercontent") && c.includes(fid(id)));
+  await deliverH();
+  const until = db.prepare("SELECT link_held_until FROM edit_projects WHERE id = ?").get(ph).link_held_until;
+  assert.ok(Date.parse(until) > Date.now() + 25 * 60_000, `held until ${until}`);
+  world.drive[fid("day12")] = files(2);
+  r = await call("POST", `/api/projects/${ph}/footage/sync`);
+  assert.equal(r.data.added, 1, JSON.stringify(r.data));
+  await deliverH();
+  await deliverH();
+  assert.ok(rowH("H_0002.MP4").asset_id, JSON.stringify(rowH("H_0002.MP4")));
+  assert.deepEqual(linkOf("h2"), [], "the second clip kept off its shared link");
+  db.prepare("UPDATE edit_projects SET link_held_until = ? WHERE id = ?").run(new Date(Date.now() - 1000).toISOString(), ph);
+  world.drive[fid("day12")] = files(3);
+  r = await call("POST", `/api/projects/${ph}/footage/sync`);
+  await deliverH();
+  assert.ok(linkOf("h3").length > 0, "once the hold is over, a new clip's link is tried again");
+  r = await call("DELETE", `/api/projects/${ph}`);
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  console.log("12h ok: a link refused even a byte holds the project's other links half an hour; those clips come through the connection");
+}
+
+// 12i. The same without a connection: the clips not yet tried wait out the
+// hold like a refused clip, uncounted, rather than each being refused in turn.
+{
+  world.big[fid("s0")] = { size: 500 * 2 ** 20, refuseFrom: 0 };
+  const names = ["A_0000.MP4", ...Array.from({ length: 10 }, (_, i) => `B_${String(i + 1).padStart(4, "0")}.MP4`)];
+  world.drive[fid("day13")] = page("Day 13", names.map((name, i) => fileEntry(fid(`s${i}`), name)));
+  const creds = env.CREDENTIALS;
+  delete env.CREDENTIALS;
+  r = await call("POST", "/api/projects", { folder: `https://drive.google.com/drive/folders/${fid("day13")}` });
+  const ps = r.data.id;
+  await stepOf(ps)();
+  const rowS = (name) => db.prepare("SELECT status, retry_at, drive_tries, error FROM project_footage WHERE project_id = ? AND name = ?").get(ps, name);
+  assert.equal(rowS("A_0000.MP4").drive_tries, 1, JSON.stringify(rowS("A_0000.MP4")));
+  const last = rowS("B_0010.MP4");
+  assert.equal(last.status, "waiting");
+  assert.equal(last.drive_tries, 0, "not counted as refused");
+  assert.ok(Date.parse(last.retry_at) > Date.now() + 25 * 60_000, JSON.stringify(last));
+  assert.match(last.error, /Waiting for Google Drive/);
+  await stepOf(ps)();
+  assert.deepEqual(world.calls.filter((c) => c.includes("drive.usercontent") && c.includes(fid("s10"))), [], "its link was never asked");
+  env.CREDENTIALS = creds;
+  r = await call("DELETE", `/api/projects/${ps}`);
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  console.log("12i ok: without a connection, the clips not yet tried wait the hold out, uncounted, their links unasked");
 }
 
 // 13. A source over the video host's bitrate cap goes back in line marked for

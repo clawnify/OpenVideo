@@ -10,6 +10,7 @@
 // back as a short-lived link to its bytes, at most 250 MB in one answer.
 
 import { accounts, connect, describe, type ConnectionsEnv } from "@clawnify/connections";
+import { WALK_LIMITS, walkFolder, type DriveFolderEntry, type FolderVideo } from "./drive-link";
 
 /** Bound our wait even when the credentials RPC cannot accept an AbortSignal.
  * The remote staging call is read-only and size-bounded; a late answer is ignored. */
@@ -216,18 +217,18 @@ export async function listDriveFiles(
   };
 }
 
-/** One item's name and parents, or null when Drive will not show it to us. */
+/** One item's name, type and parents, or null when Drive will not show it to us. */
 async function driveItem(
   env: ConnectionsEnv,
   id: string,
-): Promise<{ name: string; parents: string[] } | null> {
+): Promise<{ name: string; mimeType: string; parents: string[] } | null> {
   const service = await requireDriveService(env);
   try {
     const data = (await driveCall(env, service, "GET", `/files/${encodeURIComponent(id)}`, {
-      fields: "name,parents",
+      fields: "name,mimeType,parents",
       supportsAllDrives: "true",
-    })) as { name?: string; parents?: string[] };
-    return data.name ? { name: data.name, parents: data.parents ?? [] } : null;
+    })) as { name?: string; mimeType?: string; parents?: string[] };
+    return data.name ? { name: data.name, mimeType: data.mimeType ?? "", parents: data.parents ?? [] } : null;
   } catch (e) {
     if (notFound(e)) return null;
     throw e;
@@ -253,6 +254,51 @@ export async function withinFolder(env: ConnectionsEnv, itemId: string, folderId
   }
   return false;
 }
+
+/** One folder's direct children through the connection, every page of them. */
+async function driveChildren(env: ConnectionsEnv, service: Service, folderId: string): Promise<DriveFolderEntry[]> {
+  const out: DriveFolderEntry[] = [];
+  let pageToken: string | undefined;
+  do {
+    const data = (await driveCall(env, service, "GET", "/files", {
+      // Every type: a camera file Drive has no video type for (.mxf, .mts)
+      // is still a video by its name.
+      q: `'${folderId}' in parents and trashed = false`,
+      pageSize: "1000",
+      fields: "nextPageToken,files(id,name,mimeType)",
+      supportsAllDrives: "true",
+      includeItemsFromAllDrives: "true",
+      ...(pageToken ? { pageToken } : {}),
+    })) as { files?: { id: string; name: string; mimeType: string }[]; nextPageToken?: string };
+    for (const f of data.files ?? []) out.push({ id: f.id, name: f.name, folder: f.mimeType === FOLDER_MIME, mimeType: f.mimeType });
+    pageToken = data.nextPageToken;
+  } while (pageToken && out.length < WALK_LIMITS.videos + WALK_LIMITS.folders);
+  return out;
+}
+
+/**
+ * Every video in a folder of the connected Drive and in the folders inside
+ * it, read through the connection, or why not. The same walk and limits as a
+ * folder shared with the link, but the folder need not be shared at all.
+ */
+export async function walkDriveFolder(
+  env: ConnectionsEnv,
+  folderId: string,
+): Promise<{ name: string; videos: FolderVideo[]; truncated: boolean } | { failure: string }> {
+  if (!DRIVE_FILE_ID.test(folderId) || folderId === SHARED_WITH_ME) return { failure: "that isn't a Google Drive folder" };
+  const service = await driveService(env);
+  if (!service) return { failure: DRIVE_NOT_CONNECTED };
+  const item = await driveItem(env, folderId);
+  if (!item) return { failure: "that folder isn't in the connected Google Drive" };
+  if (item.mimeType !== FOLDER_MIME) return { failure: "that isn't a Google Drive folder" };
+  const walk = await walkFolder((id) => driveChildren(env, service, id), folderId);
+  if (walk.videos.length === 0) return { failure: `no videos in ${item.name}, or in the folders inside it` };
+  return { name: item.name, videos: walk.videos, truncated: walk.truncated };
+}
+
+/** Why a folder picked in Drive can't be read now, in words a person can act on. */
+export const DRIVE_NOT_CONNECTED =
+  "Google Drive isn't connected. Connect it in your Clawnify dashboard under Integrations";
 
 export interface DriveFileInfo {
   name: string;

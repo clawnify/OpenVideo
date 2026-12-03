@@ -82,10 +82,13 @@ import {
   AlignStartHorizontal,
   AlignStartVertical,
   Check,
+  ChevronDown,
   ChevronRight,
   Crop as CropIcon,
   Cloud,
   Download,
+  FilePlus,
+  FileVideo,
   Film,
   Folder,
   Image as ImageIcon,
@@ -889,7 +892,7 @@ export function ProjectsHome({ navigate }: { navigate: (to: string) => void }) {
   const [projects, setProjects] = useState<ProjectSummary[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [confirmDel, setConfirmDel] = useState<ProjectSummary | null>(null);
-  const [fromFolder, setFromFolder] = useState(false);
+  const [fromFolder, setFromFolder] = useState<FolderFrom | null>(null);
   // A project with a lot of footage is deleted over several calls.
   const [removing, setRemoving] = useState<{ id: string; left: number } | null>(null);
   const [removeErr, setRemoveErr] = useState("");
@@ -930,15 +933,19 @@ export function ProjectsHome({ navigate }: { navigate: (to: string) => void }) {
     }
   };
 
-  const newProject = (
-    <>
-      {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />} New project
-    </>
-  );
-  const fromFolderButton = (
-    <button onClick={() => setFromFolder(true)} className={btnSecondary}>
-      <Folder className="w-4 h-4" /> From a Drive folder
-    </button>
+  // One button, and where the project starts from in its menu.
+  const newProject = (align: "center" | "end") => (
+    <FolderMenu
+      align={align}
+      onBlank={create}
+      onPick={setFromFolder}
+      trigger={
+        <button disabled={busy} className={btnPrimary}>
+          {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />} New project
+          <ChevronDown className="w-4 h-4 -mr-1" />
+        </button>
+      }
+    />
   );
 
   return (
@@ -960,14 +967,7 @@ export function ProjectsHome({ navigate }: { navigate: (to: string) => void }) {
               short clips, a teaser. Each video has its own timeline, shapes and export.
             </p>
           </div>
-          {projects && projects.length > 0 && (
-            <div className="flex gap-2 shrink-0">
-              {fromFolderButton}
-              <button onClick={create} disabled={busy} className={btnPrimary}>
-                {newProject}
-              </button>
-            </div>
-          )}
+          {projects && projects.length > 0 && <div className="shrink-0">{newProject("end")}</div>}
         </div>
         {removeErr && <p className="text-body-sm text-danger mb-4">Could not delete {removeErr}</p>}
 
@@ -989,14 +989,7 @@ export function ProjectsHome({ navigate }: { navigate: (to: string) => void }) {
             icon={<Scissors className="w-8 h-8" />}
             title="No projects yet"
             body="Start a project, upload a clip, and cut it down."
-            action={
-              <div className="flex gap-2 justify-center">
-                {fromFolderButton}
-                <button onClick={create} disabled={busy} className={btnPrimary}>
-                  {newProject}
-                </button>
-              </div>
-            }
+            action={newProject("center")}
           />
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -1048,15 +1041,26 @@ export function ProjectsHome({ navigate }: { navigate: (to: string) => void }) {
           />
         )}
 
-        {fromFolder && (
+        {fromFolder === "link" && (
           <FolderLinkDialog
-            title="New project from a Drive folder"
+            title="New project from a Drive link"
             submitLabel="Create project"
             onSubmit={async (url) => {
               const p = await api.send<EditProject>("POST", "/api/projects", { folder: url });
               navigate(`/edits/${p.id}`);
             }}
-            onClose={() => setFromFolder(false)}
+            onClose={() => setFromFolder(null)}
+          />
+        )}
+        {fromFolder === "drive" && (
+          <DriveFolderDialog
+            title="New project from a Drive folder"
+            submitLabel="Create project"
+            onSubmit={async (folder) => {
+              const p = await api.send<EditProject>("POST", "/api/projects", { driveFolder: folder.id });
+              navigate(`/edits/${p.id}`);
+            }}
+            onClose={() => setFromFolder(null)}
           />
         )}
       </div>
@@ -2004,7 +2008,7 @@ function LeftPanel({
   };
   const [driveOpen, setDriveOpen] = useState(false);
   const closeDrive = useCallback(() => setDriveOpen(false), []);
-  const [folderOpen, setFolderOpen] = useState(false);
+  const [folderFrom, setFolderFrom] = useState<FolderFrom | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const list =
@@ -2104,17 +2108,30 @@ function LeftPanel({
                 ))}
               </div>
             )}
-            {folderOpen && (
+            {folderFrom === "link" && (
               <FolderLinkDialog
-                title="Add a Drive folder"
+                title="Add a folder by its Drive link"
                 submitLabel="Add folder"
                 onSubmit={async (url) => {
                   await api.send("POST", `/api/projects/${projectId}/footage/folders`, { url });
                   footage.refresh();
                   setView("project");
-                  setFolderOpen(false);
+                  setFolderFrom(null);
                 }}
-                onClose={() => setFolderOpen(false)}
+                onClose={() => setFolderFrom(null)}
+              />
+            )}
+            {folderFrom === "drive" && (
+              <DriveFolderDialog
+                title="Add a Drive folder"
+                submitLabel="Add folder"
+                onSubmit={async (folder) => {
+                  await api.send("POST", `/api/projects/${projectId}/footage/folders`, { folderId: folder.id });
+                  footage.refresh();
+                  setView("project");
+                  setFolderFrom(null);
+                }}
+                onClose={() => setFolderFrom(null)}
               />
             )}
             {deleteErr && <div className="text-fine text-danger mb-2">{deleteErr}</div>}
@@ -2141,7 +2158,7 @@ function LeftPanel({
                 footage={footage}
                 onAdd={onAdd}
                 onDelete={(a) => { if (footageIds.has(a.id)) setDeleting(a); }}
-                onAddFolder={() => setFolderOpen(true)}
+                onAddFolder={setFolderFrom}
               />
             ) : (
           <>
@@ -2151,18 +2168,22 @@ function LeftPanel({
             >
               <Upload className="w-4 h-4" /> Upload
             </button>
-            <button
-              onClick={() => setDriveOpen(true)}
-              className="w-full h-8 mb-2 rounded-sm border border-dashed border-border text-body-sm text-muted hover:text-foreground hover:border-faint flex items-center justify-center gap-1.5"
-            >
-              <Cloud className="w-4 h-4" /> Google Drive
-            </button>
-            {tab === "media" && (
-              <button
-                onClick={() => setFolderOpen(true)}
-                className="w-full h-8 mb-3 rounded-sm border border-dashed border-border text-body-sm text-muted hover:text-foreground hover:border-faint flex items-center justify-center gap-1.5"
-              >
-                <Link2 className="w-4 h-4" /> Drive folder link
+            {tab === "media" ? (
+              // One Drive button: single files for the library, or a whole
+              // folder as this project's logged footage.
+              <FolderMenu
+                align="start"
+                onFiles={() => setDriveOpen(true)}
+                onPick={setFolderFrom}
+                trigger={
+                  <button className="w-full h-8 mb-3 rounded-sm border border-dashed border-border text-body-sm text-muted hover:text-foreground hover:border-faint flex items-center justify-center gap-1.5">
+                    <Cloud className="w-4 h-4" /> Google Drive <ChevronDown className="w-3.5 h-3.5" />
+                  </button>
+                }
+              />
+            ) : (
+              <button onClick={() => setDriveOpen(true)} className="w-full h-8 mb-3 rounded-sm border border-dashed border-border text-body-sm text-muted hover:text-foreground hover:border-faint flex items-center justify-center gap-1.5">
+                <Cloud className="w-4 h-4" /> Google Drive
               </button>
             )}
             {driveOpen && (
@@ -2356,7 +2377,7 @@ function FootagePanel({
   footage: { list: FootageList; refresh: () => void };
   onAdd: (a: Asset) => void;
   onDelete: (a: Asset) => void;
-  onAddFolder: () => void;
+  onAddFolder: (from: FolderFrom) => void;
 }) {
   const { list, refresh } = footage;
   const c = list.counts;
@@ -2425,9 +2446,14 @@ function FootagePanel({
             {busy === "retry" ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Redo2 className="w-3.5 h-3.5" />} Retry {failed} failed
           </button>
         )}
-        <button onClick={onAddFolder} className={railAction}>
-          <Plus className="w-3.5 h-3.5" /> Add folder
-        </button>
+        <FolderMenu
+          onPick={onAddFolder}
+          trigger={
+            <button className={railAction}>
+              <Plus className="w-3.5 h-3.5" /> Add folder
+            </button>
+          }
+        />
       </div>
       {note && <p className="text-fine text-muted mb-2">{note}</p>}
       {groups.map(({ folder, items, prefix }) => (
@@ -2509,6 +2535,275 @@ function FootageRow({
         </button>
       )}
     </div>
+  );
+}
+
+/** Where a folder of footage comes from: picked in the connected Drive, or a pasted link. */
+type FolderFrom = "drive" | "link";
+
+/**
+ * The ways to bring a folder of footage in, as a menu on `trigger`. With
+ * `onBlank`, starting empty is the first of them (a new project). With
+ * `onFiles`, picking single files for the library is (the media rail's one
+ * Google Drive button), and each item says where its clips end up.
+ */
+function FolderMenu({
+  trigger,
+  onBlank,
+  onFiles,
+  onPick,
+  align = "end",
+}: {
+  trigger: React.ReactElement;
+  onBlank?: () => void;
+  onFiles?: () => void;
+  onPick: (from: FolderFrom) => void;
+  align?: "start" | "center" | "end";
+}) {
+  const [open, setOpen] = useState(false);
+  const choose = (act: () => void) => () => {
+    setOpen(false);
+    act();
+  };
+  const item = (icon: React.ReactNode, label: string, hint: string) => (
+    <>
+      <span className="text-muted shrink-0">{icon}</span>
+      <span className="min-w-0">
+        <span className="block">{label}</span>
+        <span className="block text-fine text-muted">{hint}</span>
+      </span>
+    </>
+  );
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>{trigger}</PopoverTrigger>
+      <PopoverContent align={align} width="w-80">
+        <Command label={onBlank ? "Start a project" : "Add a folder"}>
+          {onBlank && (
+            <CommandItem value="blank" onSelect={choose(onBlank)}>
+              {item(<FilePlus className="w-4 h-4" />, "Blank", "Start empty and upload clips")}
+            </CommandItem>
+          )}
+          {onFiles && (
+            <CommandItem value="files" onSelect={choose(onFiles)}>
+              {item(<FileVideo className="w-4 h-4" />, "Files", "Copy videos or images into the library")}
+            </CommandItem>
+          )}
+          <CommandItem value="drive" onSelect={choose(() => onPick("drive"))}>
+            {onFiles
+              ? item(<Folder className="w-4 h-4" />, "A whole folder", "Its clips come into this project, each one logged")
+              : item(<Folder className="w-4 h-4" />, "From a Drive folder", "Pick one in your connected Google Drive")}
+          </CommandItem>
+          <CommandItem value="link" onSelect={choose(() => onPick("link"))}>
+            {onFiles
+              ? item(<Link2 className="w-4 h-4" />, "A folder by its link", "Paste a link to a folder anyone can view")
+              : item(<Link2 className="w-4 h-4" />, "From a Drive link", "Paste a link to a folder anyone can view")}
+          </CommandItem>
+        </Command>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
+/**
+ * Where a Drive walk is, deepest last. A deep path keeps its start and its
+ * end; the middle collapses.
+ */
+function DriveCrumbs({ trail, onGo }: { trail: DriveFolder[]; onGo: (at: number) => void }) {
+  const crumbs: ({ folder: DriveFolder; at: number } | "gap")[] =
+    trail.length > 3
+      ? [{ folder: trail[0], at: 0 }, "gap", ...trail.slice(-2).map((f, i) => ({ folder: f, at: trail.length - 2 + i }))]
+      : trail.map((f, i) => ({ folder: f, at: i }));
+  return (
+    <nav className="flex items-center gap-1 min-w-0 flex-1 text-fine text-muted">
+      {crumbs.map((c, i) =>
+        c === "gap" ? (
+          <span key="gap" className="flex items-center gap-1 shrink-0 text-faint">
+            <ChevronRight className="w-3 h-3" />…
+          </span>
+        ) : (
+          <span key={c.folder.id} className="flex items-center gap-1 min-w-0">
+            {i > 0 && <ChevronRight className="w-3 h-3 shrink-0 text-faint" />}
+            <button
+              onClick={() => onGo(c.at)}
+              disabled={c.at === trail.length - 1}
+              className="truncate hover:text-foreground disabled:text-foreground disabled:hover:text-foreground"
+            >
+              {c.folder.name}
+            </button>
+          </span>
+        ),
+      )}
+    </nav>
+  );
+}
+
+/**
+ * A folder picked in the org's connected Google Drive: its videos, and those
+ * in every folder inside it, become the project's footage, read through the
+ * connection. It needn't be shared, and Drive's limit on shared links
+ * doesn't apply. The walk starts at the org's folder limit when it has one.
+ */
+function DriveFolderDialog({
+  title,
+  submitLabel,
+  onSubmit,
+  onClose,
+}: {
+  title: string;
+  submitLabel: string;
+  /** Throws with the reason the folder can't be used. */
+  onSubmit: (folder: DriveFolder) => Promise<void>;
+  onClose: () => void;
+}) {
+  const [connected, setConnected] = useState<boolean | null>(null);
+  const [trail, setTrail] = useState<DriveFolder[]>([]);
+  const [folders, setFolders] = useState<DriveFolder[] | null>(null);
+  const [videos, setVideos] = useState<DriveFile[]>([]);
+  const [next, setNext] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const here = trail[trail.length - 1];
+  // My Drive's root and Shared with me are places to walk through, not folders to take.
+  const pickable = !!here && here.id !== "root" && here.id !== "sharedWithMe";
+
+  useEffect(() => {
+    api
+      .get<{ connected: boolean; folder: DriveFolder | null }>("/api/drive")
+      .then((s) => {
+        setConnected(s.connected);
+        setTrail([s.folder ?? { id: "root", name: "My Drive" }]);
+      })
+      .catch((e) => setErr(String((e as Error).message)));
+  }, []);
+
+  const load = useCallback(
+    async (page?: string) => {
+      if (!here) return;
+      const qs = new URLSearchParams({ kind: "media", folder: here.id });
+      if (page) qs.set("page", page);
+      const r = await api.get<{ folders: DriveFolder[]; files: DriveFile[]; nextPageToken: string | null }>(`/api/drive/files?${qs}`);
+      const found = r.files.filter((f) => f.mimeType.startsWith("video/"));
+      setFolders((cur) => (page && cur ? [...cur, ...r.folders] : r.folders));
+      setVideos((cur) => (page ? [...cur, ...found] : found));
+      setNext(r.nextPageToken);
+    },
+    [here],
+  );
+
+  useEffect(() => {
+    if (!connected || !here) return;
+    setErr("");
+    load().catch((e) => setErr(String((e as Error).message)));
+  }, [connected, here, load]);
+
+  const go = (to: DriveFolder[]) => {
+    setTrail(to);
+    setFolders(null);
+    setVideos([]);
+    setNext(null);
+  };
+
+  const submit = async () => {
+    if (!pickable || busy) return;
+    setBusy(true);
+    setErr("");
+    try {
+      await onSubmit(here);
+    } catch (e) {
+      setErr(String((e as Error).message));
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Dialog
+      title={title}
+      icon={<Folder className="w-4 h-4 text-muted" />}
+      description="Pick a folder in your connected Google Drive. Every video in it, and in the folders inside it, is copied into this project and logged clip by clip, in the background. It comes through your Drive connection, so the folder doesn't need to be shared."
+      onClose={onClose}
+      size="lg"
+      footer={
+        <>
+          <button onClick={onClose} className={btnGhost}>
+            Cancel <Kbd>esc</Kbd>
+          </button>
+          {connected && (
+            <button onClick={submit} disabled={!pickable || busy} className={btnPrimary}>
+              {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Folder className="w-4 h-4" />}
+              {busy ? "Reading the folder" : submitLabel}
+            </button>
+          )}
+        </>
+      }
+    >
+      {connected === false ? (
+        <p className="mt-4 text-body-sm text-muted">
+          Google Drive isn't connected yet. Connect Google Drive in your Clawnify dashboard under Integrations, then open
+          this again, or paste the folder's link instead.
+        </p>
+      ) : (
+        <div className="mt-4">
+          <div className="flex items-center gap-2 mb-2 min-h-7">
+            <DriveCrumbs trail={trail} onGo={(at) => go(trail.slice(0, at + 1))} />
+          </div>
+          <div className="max-h-80 overflow-y-auto scroll-slim -ml-2 pr-1">
+            {folders === null ? (
+              /* Loading is the shape of the answer, never a spinner. */
+              [0, 1, 2].map((i) => (
+                <div key={i} className="flex items-center gap-3 px-2 py-2">
+                  <div className="w-12 h-9 rounded-sm bg-surface-sunken animate-pulse" />
+                  <div className="h-3 w-1/2 rounded-full bg-surface-sunken animate-pulse" />
+                </div>
+              ))
+            ) : folders.length === 0 && videos.length === 0 ? (
+              <p className="px-2 py-4 text-center text-fine text-muted">No folders or videos in here.</p>
+            ) : (
+              <>
+                {folders.map((f) => (
+                  <button
+                    key={f.id}
+                    onClick={() => go([...trail, f])}
+                    className="w-full flex items-center gap-3 px-2 py-2 rounded-sm text-left hover:bg-surface-sunken"
+                  >
+                    <span className="grid place-items-center w-12 h-9 rounded-sm bg-surface-sunken text-muted shrink-0">
+                      <Folder className="w-4 h-4" />
+                    </span>
+                    <span className="min-w-0 flex-1 truncate text-body-sm">{f.name}</span>
+                    <ChevronRight className="w-4 h-4 text-faint shrink-0" />
+                  </button>
+                ))}
+                {/* What taking this folder brings in: shown, not picked one by one. */}
+                {videos.map((f) => (
+                  <div key={f.id} className="flex items-center gap-3 px-2 py-2 text-muted">
+                    <span className="grid place-items-center w-12 h-9 rounded-sm bg-surface-sunken shrink-0 overflow-hidden">
+                      {f.thumbnail ? <img src={f.thumbnail} alt="" className="w-full h-full object-cover" loading="lazy" /> : <Film className="w-4 h-4" />}
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-body-sm">{f.name}</span>
+                      <span className="block text-fine text-faint tabular-nums">
+                        {[fmtBytes(f.size), f.duration ? fmtTime(f.duration) : ""].filter(Boolean).join(" · ")}
+                      </span>
+                    </span>
+                  </div>
+                ))}
+                {next && (
+                  <button onClick={() => load(next).catch((e) => setErr(String((e as Error).message)))} className={`${btnGhost} ${stretch} mt-1`}>
+                    Load more
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+          {here && (
+            <p className="mt-2 text-fine text-muted">
+              {pickable ? `Takes “${here.name}” and every folder inside it.` : "Open a folder to choose it."}
+            </p>
+          )}
+          {err && <p className="mt-2 text-fine text-danger break-words">{err}</p>}
+        </div>
+      )}
+    </Dialog>
   );
 }
 
@@ -3234,11 +3529,6 @@ function DriveDialog({
   const atLimitRoot = trail.length === 1;
   const atRoot = !limited && here?.id === "root";
   const canLimitHere = !atLimitRoot && here?.id !== "sharedWithMe";
-  // A deep path keeps its start and its end; the middle collapses.
-  const crumbs: ({ folder: DriveFolder; at: number } | "gap")[] =
-    trail.length > 3
-      ? [{ folder: trail[0], at: 0 }, "gap", ...trail.slice(-2).map((f, i) => ({ folder: f, at: trail.length - 2 + i }))]
-      : trail.map((f, i) => ({ folder: f, at: i }));
 
   return (
     <Dialog
@@ -3287,26 +3577,7 @@ function DriveDialog({
           )}
           {/* Where you are, and the org's one folder rule. */}
           <div className="flex items-center gap-2 mb-2 min-h-7">
-            <nav className="flex items-center gap-1 min-w-0 flex-1 text-fine text-muted">
-              {crumbs.map((c, i) =>
-                c === "gap" ? (
-                  <span key="gap" className="flex items-center gap-1 shrink-0 text-faint">
-                    <ChevronRight className="w-3 h-3" />…
-                  </span>
-                ) : (
-                  <span key={c.folder.id} className="flex items-center gap-1 min-w-0">
-                    {i > 0 && <ChevronRight className="w-3 h-3 shrink-0 text-faint" />}
-                    <button
-                      onClick={() => goTo(c.at)}
-                      disabled={c.at === trail.length - 1}
-                      className="truncate hover:text-foreground disabled:text-foreground disabled:hover:text-foreground"
-                    >
-                      {c.folder.name}
-                    </button>
-                  </span>
-                ),
-              )}
-            </nav>
+            <DriveCrumbs trail={trail} onGo={goTo} />
             {limited && atLimitRoot ? (
               <button onClick={() => setLimit(null)} disabled={savingFolder} className={`${btnGhost} shrink-0`}>
                 Show all of Drive

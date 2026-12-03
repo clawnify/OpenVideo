@@ -26,6 +26,7 @@ import {
   RELAY_AT_ONCE,
   RELAY_BUDGET_MS,
   RELAY_EXPIRY_MARGIN_MS,
+  pieceVerdict,
   rangedSize,
   relayPieces,
   sharedLinkReader,
@@ -290,30 +291,54 @@ export async function addFolderVideos(
   folder: { id: string; name: string },
   videos: FolderVideo[],
   language: string,
+  via: FolderVia = "link",
 ): Promise<number> {
+  // A folder picked in Drive stays picked: pasting its link later doesn't
+  // put its clips back on the shared link.
   await run(
-    `INSERT INTO footage_sources (project_id, folder_id, name, language) VALUES (?, ?, ?, ?)
-     ON CONFLICT (project_id, folder_id) DO UPDATE SET name = excluded.name`,
-    [projectId, folder.id, folder.name.slice(0, 200), language],
+    `INSERT INTO footage_sources (project_id, folder_id, name, language, via) VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT (project_id, folder_id) DO UPDATE SET name = excluded.name,
+       via = CASE WHEN footage_sources.via = 'drive' THEN 'drive' ELSE excluded.via END`,
+    [projectId, folder.id, folder.name.slice(0, 200), language, via],
   );
+  const driveOnly = via === "drive" ? 1 : 0;
   let added = 0;
-  // Five values a row, and D1 takes at most 100 bound values a statement.
-  for (let i = 0; i < videos.length; i += 20) {
-    const chunk = videos.slice(i, i + 20);
+  // Six values a row, and D1 takes at most 100 bound values a statement.
+  for (let i = 0; i < videos.length; i += 16) {
+    const chunk = videos.slice(i, i + 16);
     const res = await run(
-      `INSERT OR IGNORE INTO project_footage (project_id, drive_file_id, name, folder, language) VALUES ${chunk.map(() => "(?, ?, ?, ?, ?)").join(", ")}`,
+      `INSERT OR IGNORE INTO project_footage (project_id, drive_file_id, name, folder, language, drive_only) VALUES ${chunk.map(() => "(?, ?, ?, ?, ?, ?)").join(", ")}`,
       chunk.flatMap((v) => [
         projectId,
         v.id,
         v.name.slice(0, 200),
         (v.folder ? `${folder.name}/${v.folder}` : folder.name).slice(0, 400),
         language,
+        driveOnly,
       ]),
     );
     added += res.changes;
+    // Clips this project first took by the shared link come through the
+    // connection from now on; one waiting on the link's limit is tried now.
+    if (driveOnly) {
+      await run(
+        `UPDATE project_footage SET drive_only = 1, retry_at = CASE WHEN status = 'waiting' THEN NULL ELSE retry_at END
+          WHERE project_id = ? AND drive_only = 0 AND drive_file_id IN (${chunk.map(() => "?").join(", ")})`,
+        [projectId, ...chunk.map((v) => v.id)],
+      );
+    }
   }
   return added;
 }
+
+/**
+ * How a project reads a folder's files. "link": the folder was shared with
+ * the link, and its files come by their shared links, the org's Drive
+ * connection helping when it has one. "drive": the folder was picked in the
+ * connected Drive, and its files come only through the connection, so
+ * Drive's limit on shared links never applies to them.
+ */
+export type FolderVia = "link" | "drive";
 
 // ── the step ────────────────────────────────────────────────────────────────
 
@@ -323,6 +348,8 @@ interface WorkRow {
   /** Legacy source key: Drive ID or asset:<id>; source_kind controls behavior. */
   drive_file_id: string;
   source_kind: "drive" | "library";
+  /** 1: picked in the connected Drive, so read only through the connection. */
+  drive_only: number;
   name: string;
   folder: string;
   language: string;
@@ -435,7 +462,7 @@ export async function stepFootage(cfg: MediaConfig, projectId: string, opts: Ste
     }
   }
   const rows = await query<WorkRow>(
-    `SELECT f.id, f.status, f.source_kind, f.drive_file_id, f.name, f.folder, f.language, f.asset_id, f.log_status, f.log_job,
+    `SELECT f.id, f.status, f.source_kind, f.drive_only, f.drive_file_id, f.name, f.folder, f.language, f.asset_id, f.log_status, f.log_job,
             f.updated_at, f.retry_at, f.drive_tries, f.link_only, f.copy_id, f.transcode, f.transcode_job,
             f.upload_uid, f.upload_url, f.upload_expires, f.upload_size, a.media_uid, a.duration
        FROM project_footage f LEFT JOIN assets a ON a.id = f.asset_id
@@ -446,6 +473,25 @@ export async function stepFootage(cfg: MediaConfig, projectId: string, opts: Ste
     [projectId],
   );
   const out: StepOutcome = { pending: rows.length, moving: false, importsBlocked: null, logsBlocked: null, nextAt: null };
+  // Drive refused one of the project's files by its shared link a moment ago:
+  // the clips it hasn't refused yet keep off the links until the hold ends. A
+  // clip it refused tries its link again when its own wait is over: that try
+  // is what finds the limit lifted.
+  const held = await get<{ link_held_until: string | null }>("SELECT link_held_until FROM edit_projects WHERE id = ?", [projectId]);
+  const linksHeld = !!held?.link_held_until && held.link_held_until > new Date().toISOString();
+  const via: Via = {
+    drive: opts.drive,
+    link: (r) => !r.drive_only && (!linksHeld || r.drive_tries > 0),
+    // A refusal happens only in a step that imports or relays, which has the
+    // connection whenever the org has one.
+    hold: () => holdLinks(projectId, !!opts.drive),
+  };
+  // A step that starts imports without the connection runs where the org has
+  // none: a clip picked in Drive has no other way in, and waits for it.
+  const unreachable =
+    !opts.drive &&
+    opts.startImports !== false &&
+    rows.some((r) => r.source_kind === "drive" && r.drive_only && (r.status === "waiting" || r.upload_uid));
   if (rows.length === 0 || !cfg.token) {
     if (rows.length && !cfg.token) {
       out.importsBlocked = "importing needs the managed media service, which deployed apps have and local dev does not";
@@ -523,7 +569,7 @@ export async function stepFootage(cfg: MediaConfig, projectId: string, opts: Ste
   //     counts from here, so it doesn't matter what ran before.
   if (opts.relay && relaying.length) {
     const until = Date.now() + RELAY_BUDGET_MS;
-    await Promise.all(relaying.slice(0, RELAY_AT_ONCE).map((r) => relayClip(cfg, r, until, opts.drive)));
+    await Promise.all(relaying.slice(0, RELAY_AT_ONCE).map((r) => relayClip(cfg, r, until, via)));
   }
 
   // 2. Start imports while there is room, together. A refusal that is about
@@ -534,11 +580,12 @@ export async function stepFootage(cfg: MediaConfig, projectId: string, opts: Ste
   for (const r of rows) {
     if (claimed.length >= room) break;
     if (r.source_kind !== "drive" || r.status !== "waiting" || (r.retry_at && r.retry_at > now)) continue;
+    if (r.drive_only && !opts.drive) continue;
     if (await setRow(r.id, { status: "importing", error: null, retry_at: null }, " AND status = 'waiting'")) claimed.push(r);
   }
   await Promise.all(
     claimed.map(async (r) => {
-      const started = await startImport(cfg, r, opts.drive);
+      const started = await startImport(cfg, r, via);
       if (started === true) return;
       if (started.driveLimit) {
         await waitOnDrive(cfg, r);
@@ -634,6 +681,7 @@ export async function stepFootage(cfg: MediaConfig, projectId: string, opts: Ste
   const left = await get<{
     waiting: number;
     waiting_now: number;
+    picked_now: number;
     next_retry: string | null;
     importing: number;
     unlogged: number;
@@ -642,26 +690,30 @@ export async function stepFootage(cfg: MediaConfig, projectId: string, opts: Ste
   }>(
     `SELECT COALESCE(SUM(status = 'waiting'), 0) AS waiting,
             COALESCE(SUM(status = 'waiting' AND (retry_at IS NULL OR retry_at <= ?)), 0) AS waiting_now,
+            COALESCE(SUM(status = 'waiting' AND drive_only = 1 AND (retry_at IS NULL OR retry_at <= ?)), 0) AS picked_now,
             MIN(CASE WHEN status = 'waiting' AND retry_at > ? THEN retry_at END) AS next_retry,
             COALESCE(SUM(status = 'importing'), 0) AS importing,
             COALESCE(SUM(status = 'ready' AND log_status IS NULL), 0) AS unlogged,
             COALESCE(SUM(status = 'ready' AND log_status = 'preparing'), 0) AS preparing,
             COALESCE(SUM(status = 'ready' AND log_status = 'running'), 0) AS running
        FROM project_footage WHERE project_id = ?`,
-    [at, at, projectId],
+    [at, at, at, projectId],
   );
-  const n = left ?? { waiting: 0, waiting_now: 0, next_retry: null, importing: 0, unlogged: 0, preparing: 0, running: 0 };
+  const n = left ?? { waiting: 0, waiting_now: 0, picked_now: 0, next_retry: null, importing: 0, unlogged: 0, preparing: 0, running: 0 };
+  // Without the connection, clips picked in Drive can't move: only the rest count.
+  const waitingNow = unreachable ? n.waiting_now - n.picked_now : n.waiting_now;
   out.pending = n.waiting + n.importing + n.unlogged + n.preparing + n.running;
   // Clips a limit holds are not moving: a step would only be refused again.
   // The next read tries once more, and starts the chain again if it can.
   out.moving =
     n.importing > 0 ||
     n.running > 0 ||
-    (n.waiting_now > 0 && !out.importsBlocked) ||
+    (waitingNow > 0 && !out.importsBlocked) ||
     (n.unlogged + n.preparing > 0 && !out.logsBlocked);
   // Clips waiting on Google Drive: nothing to do until the first is due, so
   // the next step is booked for then rather than every minute.
   if (!out.moving && n.next_retry) out.nextAt = n.next_retry;
+  if (!out.importsBlocked && unreachable) out.importsBlocked = PICKED_NEEDS_DRIVE;
   if (!out.importsBlocked && n.waiting_now === 0 && n.next_retry) out.importsBlocked = DRIVE_WAIT_ALL;
   return out;
 }
@@ -673,6 +725,42 @@ const DRIVE_WAIT_ALL =
   "Google Drive is limiting downloads of these files for now. Importing carries on by itself as it lifts, usually within a day. A copy of the folder in another Drive account has its own limit";
 /** How long a clip Drive refused waits before each new try: about a day in all. */
 const DRIVE_RETRY_MS = [30, 60, 120, 240, 240, 240, 240, 240].map((m) => m * 60_000);
+const PICKED_NEEDS_DRIVE =
+  "Clips from a folder picked in Google Drive come in through your Google Drive connection, which isn't connected. Connect it in your Clawnify dashboard under Integrations";
+/**
+ * How long a project's clips keep off the shared links once Drive refuses
+ * one of them a piece. A refusal measured on 2026-12-03 lifted within about
+ * ten minutes, so this is the first wait of a refused clip, not a day.
+ */
+const LINK_HOLD_MS = DRIVE_RETRY_MS[0];
+
+/** What a clip may be read through this step. */
+interface Via {
+  /** The org's Drive connection, on a step that may use it. */
+  drive?: DriveSource;
+  /** Whether this clip may be read by its shared link. */
+  link: (r: WorkRow) => boolean;
+  /** Drive refused a piece by a shared link: hold the project's links. */
+  hold: () => Promise<void>;
+}
+
+/**
+ * Drive refused one of the project's files a piece by its shared link. Its
+ * limit has covered the files around it too (a new file in the same folder
+ * was refused at once), so the project's other clips keep off the links for
+ * a while rather than each being refused in turn: through the connection
+ * when the org has one, otherwise waiting like a refused clip, uncounted.
+ */
+async function holdLinks(projectId: string, connected: boolean): Promise<void> {
+  const until = new Date(Date.now() + LINK_HOLD_MS).toISOString();
+  await run("UPDATE edit_projects SET link_held_until = ? WHERE id = ?", [until, projectId]);
+  if (connected) return;
+  await run(
+    `UPDATE project_footage SET retry_at = ?, error = ?
+      WHERE project_id = ? AND source_kind = 'drive' AND status = 'waiting' AND drive_only = 0 AND (retry_at IS NULL OR retry_at < ?)`,
+    [until, DRIVE_WAIT, projectId, until],
+  );
+}
 
 /** Why a file over the video host's limit can't come in, in the size people see. */
 const overHostLimit = (bytes: number) => `${(bytes / 1e9).toFixed(1)} GB is over the video host's 30 GB limit`;
@@ -729,9 +817,15 @@ async function dropUpload(cfg: MediaConfig, r: WorkRow): Promise<boolean> {
 async function openRelay(
   cfg: MediaConfig,
   r: WorkRow,
-  drive?: DriveSource,
+  via: Via,
 ): Promise<true | { orgWide: boolean; detail: string } | null> {
-  const size = (await rangedSize(r.drive_file_id)) ?? (drive?.size ? await drive.size(r.drive_file_id) : null);
+  const drive = via.drive;
+  let size: number | null = null;
+  if (via.link(r)) {
+    size = await rangedSize(r.drive_file_id);
+    if (size === null) await via.hold();
+  }
+  size ??= drive?.size ? await drive.size(r.drive_file_id) : null;
   if (!size) return null;
   if (size > MAX_RELAY_BYTES) return { orgWide: false, detail: overHostLimit(size) };
   if (r.transcode) return null;
@@ -753,16 +847,31 @@ async function openRelay(
  * Pieces come from the shared link, or, where Drive refuses those, through the
  * org's Drive connection when it has one.
  */
-async function relayClip(cfg: MediaConfig, r: WorkRow, until: number, drive?: DriveSource): Promise<void> {
+async function relayClip(cfg: MediaConfig, r: WorkRow, until: number, via: Via): Promise<void> {
   const uid = r.upload_uid!;
+  const drive = via.drive;
   const expiring = r.upload_expires !== null && Date.parse(r.upload_expires) - Date.now() < RELAY_EXPIRY_MARGIN_MS;
-  const readers: PieceReader[] = [sharedLinkReader(r.drive_file_id)];
+  const readers: PieceReader[] = [];
+  let linkRefused = false;
+  if (via.link(r)) {
+    const viaLink = sharedLinkReader(r.drive_file_id);
+    readers.push(async (start, end, signal) => {
+      const res = await viaLink(start, end, signal);
+      if (res && pieceVerdict(res.status, res.headers.get("content-type"), res.headers.get("content-range"), { start, end }, r.upload_size!) === "refused") {
+        linkRefused = true;
+      }
+      return res;
+    });
+  }
   if (drive?.piece) readers.push((start, end, signal) => drive.piece!(r.drive_file_id, start, end, signal));
+  // Picked in Drive, with the connection gone: it keeps its upload and waits.
+  if (readers.length === 0) return;
   const result = expiring
     ? ({ state: "gone" } as const)
     : await relayPieces({ url: r.upload_url!, size: r.upload_size! }, readers, until, async (received) => {
         await setRow(r.id, { upload_done: received });
       });
+  if (linkRefused) await via.hold();
   if (result.state === "moving") return;
   if (result.state === "done") return finishRelay(r, uid, result.contentType);
   if (result.state === "drive") return waitOnDrive(cfg, r);
@@ -817,8 +926,9 @@ async function finishRelay(r: WorkRow, uid: string, contentType: string): Promis
 async function startImport(
   cfg: MediaConfig,
   r: WorkRow,
-  drive?: DriveSource,
+  via: Via,
 ): Promise<true | { orgWide: boolean; detail: string; driveLimit?: true }> {
+  const drive = via.drive;
   // Already coming in a piece at a time, back from a wait on Drive: it
   // carries on from where its upload got to, on the next delivery.
   if (r.upload_uid) return true;
@@ -833,6 +943,10 @@ async function startImport(
     if ("url" in got) return importFrom(cfg, r, got.url, got.mimeType.startsWith("video/") ? got.mimeType : "video/mp4", 0);
     await setRow(r.id, { link_only: 2 });
   }
+  // Kept off the shared link (picked in Drive, or Drive is refusing the
+  // project's links for now): a file the connection can't hand over whole
+  // comes a piece at a time through it, or waits.
+  if (!via.link(r)) return (drive && (await openRelay(cfg, r, via))) || { orgWide: false, detail: DRIVE_QUOTA, driveLimit: true };
   const url = directDownloadUrl(r.drive_file_id);
   const probe = await fetch(url, { redirect: "follow" }).catch(() => null);
   if (!probe) return { orgWide: true, detail: "Google Drive could not be reached" };
@@ -844,7 +958,7 @@ async function startImport(
   if (!verdict.ok) {
     // Drive's limit refuses the whole file but still serves pieces of it.
     if (/<title>[^<]*quota exceeded/i.test(page)) {
-      return (await openRelay(cfg, r, drive)) ?? { orgWide: false, detail: DRIVE_QUOTA, driveLimit: true };
+      return (await openRelay(cfg, r, via)) ?? { orgWide: false, detail: DRIVE_QUOTA, driveLimit: true };
     }
     return { orgWide: false, detail: verdict.reason ?? "that file isn't a video" };
   }

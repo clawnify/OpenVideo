@@ -8,6 +8,7 @@ import {
   driveFolderName,
   driveRemove,
   listDriveFiles,
+  walkDriveFolder,
   withinFolder,
 } from "../src/server/drive";
 
@@ -105,7 +106,58 @@ describe("browsing", () => {
     expect(await driveFolderName(c.env, "gone_id_0000")).toBeNull();
     expect(await withinFolder(c.env, "clip_id_0000", "limit_id_000")).toBe(true);
     expect(await withinFolder(c.env, "mid_id_00000", "other_id_000")).toBe(false);
-    expect(param(c.sent[0], "fields")).toBe("name,parents");
+    expect(param(c.sent[0], "fields")).toBe("name,mimeType,parents");
+  });
+});
+
+describe("a folder picked in the connected Drive", () => {
+  const FOLDER = "application/vnd.google-apps.folder";
+  // Each folder's children; `next` makes the root answer in two pages.
+  const tree: Record<string, { id: string; name: string; mimeType: string }[]> = {
+    root_id_0000: [
+      { id: "cam_a_id_000", name: "Cam A", mimeType: FOLDER },
+      { id: "clip1_id_000", name: "intro.mp4", mimeType: "video/mp4" },
+      { id: "still_id_000", name: "poster.jpg", mimeType: "image/jpeg" },
+    ],
+    root_id_0000_2: [{ id: "mxf_id_00000", name: "A001C003.MXF", mimeType: "application/octet-stream" }],
+    cam_a_id_000: [{ id: "clip2_id_000", name: "take 2.MOV", mimeType: "video/quicktime" }],
+  };
+  const drive = () =>
+    connection("googledrive", (req) => {
+      if (req.endpoint !== "/files") {
+        const id = req.endpoint.split("/").pop()!;
+        if (id === "gone_id_0000") return { data: null, error: "googledrive 404: File not found", successful: false, status: 404 };
+        return ok({ name: id === "root_id_0000" ? "Shoot day 1" : id, mimeType: id === "file_id_0000" ? "video/mp4" : FOLDER, parents: [] });
+      }
+      const parent = /'([^']+)' in parents/.exec(param(req, "q") ?? "")![1];
+      if (parent === "root_id_0000" && !param(req, "pageToken")) return ok({ files: tree.root_id_0000, nextPageToken: "p2" });
+      return ok({ files: tree[parent === "root_id_0000" ? "root_id_0000_2" : parent] ?? [] });
+    });
+
+  it("walks it and its folders through the connection, every page, keeping camera files by their name", async () => {
+    const c = drive();
+    expect(await walkDriveFolder(c.env, "root_id_0000")).toEqual({
+      name: "Shoot day 1",
+      truncated: false,
+      videos: [
+        { id: "clip1_id_000", name: "intro.mp4", folder: "" },
+        { id: "mxf_id_00000", name: "A001C003.MXF", folder: "" },
+        { id: "clip2_id_000", name: "take 2.MOV", folder: "Cam A" },
+      ],
+    });
+    // Every child is asked for, not only video types, across shared drives.
+    const listing = c.sent.find((r) => r.endpoint === "/files")!;
+    expect(param(listing, "q")).toBe("'root_id_0000' in parents and trashed = false");
+    expect(param(listing, "includeItemsFromAllDrives")).toBe("true");
+  });
+
+  it("says why when it can't be used: not a folder, not there, Shared with me, nothing in it", async () => {
+    const c = drive();
+    expect(await walkDriveFolder(c.env, "file_id_0000")).toEqual({ failure: "that isn't a Google Drive folder" });
+    expect(await walkDriveFolder(c.env, "gone_id_0000")).toEqual({ failure: "that folder isn't in the connected Google Drive" });
+    expect(await walkDriveFolder(c.env, SHARED_WITH_ME)).toEqual({ failure: "that isn't a Google Drive folder" });
+    expect(await walkDriveFolder(c.env, "x' or name contains '")).toEqual({ failure: "that isn't a Google Drive folder" });
+    expect(await walkDriveFolder(c.env, "empty_id_000")).toEqual({ failure: "no videos in empty_id_000, or in the folders inside it" });
   });
 });
 
