@@ -124,7 +124,7 @@ async function settled(env: Env, origin: string, projectId: string, ids: string[
 /** The renders a cut names, as the export swaps them in (shared/render360.ts). */
 export async function renderedMoments(env: Env, origin: string, projectId: string, ids: string[]): Promise<Map<string, RenderedMoment>> {
   const rows = await settled(env, origin, projectId, ids.slice(0, MAX_IDS));
-  return new Map(rows.map((r) => [r.id, { id: r.id, status: r.status, start: r.src_in, end: r.src_out, asset_id: r.asset_id }]));
+  return new Map(rows.map((r) => [r.id, { id: r.id, status: r.status, start: r.src_in, end: r.src_out, asset_id: r.asset_id, view: JSON.parse(r.view) }]));
 }
 
 renders360.post("/api/projects/:id/renders360", async (c) => {

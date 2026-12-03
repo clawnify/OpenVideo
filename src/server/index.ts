@@ -1,6 +1,6 @@
 import { reframing, readFraming, requestFraming } from "./reframe";
 import { renderedMoments, renders360 } from "./render360";
-import { notRenderedLine, renderIds, withRenders } from "../shared/render360";
+import { isInsta360Preview, notRenderedLine, renderIds, withRenders, withoutAims } from "../shared/render360";
 import type { ClipDeps } from "./clips";
 import { parseVtt, toVtt, transcriptText } from "../shared/transcript";
 import { backfillHighlights, libraryHighlights } from "./library-highlights";
@@ -668,7 +668,11 @@ app.get("/api/assets/:id/frame", async (c) => {
   return c.redirect(frameUrl(play.playback, Number.isFinite(at) ? at : 0), 302);
 });
 
-/** The same frame, larger and from this app's own origin, so a canvas can read its pixels (aiming a 360 render). */
+/**
+ * The same frame from this app's own origin, so a canvas can read its pixels:
+ * aiming a 360 render, and every 360 frame the editor draws flat. `h` asks
+ * for a smaller one (a thumbnail), 720 by default.
+ */
 app.get("/api/assets/:id/still", async (c) => {
   const asset = await get<Asset>("SELECT * FROM assets WHERE id = ?", [c.req.param("id")]);
   if (!asset?.media_uid) return c.json({ error: "Not found" }, 404);
@@ -676,7 +680,8 @@ app.get("/api/assets/:id/still", async (c) => {
   if ("failure" in play) return c.json(play.failure, 502);
   const at = Number(c.req.query("t") ?? 0);
   const url = new URL(frameUrl(play.playback, Number.isFinite(at) ? at : 0));
-  if (url.searchParams.has("height")) url.searchParams.set("height", "720");
+  const h = Number(c.req.query("h"));
+  if (url.searchParams.has("height")) url.searchParams.set("height", String(Number.isFinite(h) ? Math.round(Math.min(720, Math.max(90, h))) : 720));
   const res = await fetch(url);
   if (!res.ok || !res.body) return c.json({ error: "frame_unavailable", detail: "The video host didn't return this frame." }, 502);
   return new Response(res.body, { headers: { "Content-Type": res.headers.get("Content-Type") ?? "image/jpeg", "Cache-Control": "private, max-age=3600" } });
@@ -2647,19 +2652,31 @@ app.post("/api/projects/:id/export", async (c) => {
     );
   }
 
-  // A 360 clip exports from its render (shared/render360.ts). One still
-  // rendering, failed, or trimmed past its render is named, never exported
-  // as the camera's preview.
+  // A 360 clip exports from its render (shared/render360.ts). One never
+  // rendered, still rendering, failed, trimmed past its render or aimed again
+  // since is named, never exported as the camera's preview.
   const named = renderIds(parsed.edl);
-  if (named.length) {
-    const moments = await renderedMoments(c.env, new URL(c.req.url).origin, (await projectOf(project.id)) ?? project.id, named);
-    const swapped = withRenders(parsed.edl, moments);
+  const unnamed = [...new Set(parsed.edl.main.elements.flatMap((el) => (el.type === "video" && !el.render360 && el.src.startsWith("asset:") ? [el.src.slice(6)] : [])))];
+  const previews = new Set<string>();
+  // In chunks: D1 binds at most 100 values a statement.
+  for (let k = 0; k < unnamed.length; k += 90) {
+    const ids = unnamed.slice(k, k + 90);
+    for (const a of await query<{ id: string; name: string }>(`SELECT id, name FROM assets WHERE id IN (${ids.map(() => "?").join(",")})`, ids)) {
+      if (isInsta360Preview(a.name)) previews.add(`asset:${a.id}`);
+    }
+  }
+  if (named.length || previews.size) {
+    const moments = named.length
+      ? await renderedMoments(c.env, new URL(c.req.url).origin, (await projectOf(project.id)) ?? project.id, named)
+      : new Map();
+    const swapped = withRenders(parsed.edl, moments, (src) => previews.has(src));
     if (swapped.notRendered.length) {
       // Said in the clips' own words; the editor shows each clip's state on the timeline.
       return c.json({ error: "render_360_not_ready", detail: swapped.notRendered.map(({ i, why }) => notRenderedLine(i, why)).join(" ") }, 422);
     }
     parsed.edl = swapped.edl;
   }
+  parsed.edl = withoutAims(parsed.edl);
 
   const b = (await c.req.json<{ quality?: string; format?: string | null }>().catch(() => ({}))) as {
     quality?: string;

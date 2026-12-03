@@ -11,7 +11,7 @@ import { Loader2, Orbit, Pause, Play, RotateCcw } from "lucide-react";
 import { Dialog, Segmented, btnPrimary, btnSecondary } from "./ui";
 import { frameOutline, layoutOf, panoramaAngles, viewAngles, type Layout, type Pixels, type View } from "../shared/camera360";
 import { glPainter, stillPainter, type Painter } from "./view360";
-import { RENDER_MAX_SECONDS, momentFor, renderState } from "../shared/render360";
+import { DEFAULT_VIEW, RENDER_MAX_SECONDS, momentFor, renderState, roundView } from "../shared/render360";
 
 export { isPreview360 } from "../shared/render360";
 
@@ -41,7 +41,6 @@ export interface Render {
 
 const BUSY = ["starting", "running", "importing"];
 const toDrive = (r: Render) => r.status === "done" && (r.drive_status === "waiting" || r.drive_status === "uploading");
-const DEFAULT_VIEW: View = { yaw: 0, pitch: 0, roll: 0, fov: 100 };
 
 const clock = (t: number) => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, "0")}`;
 const wrap = (deg: number) => ((((deg + 180) % 360) + 360) % 360) - 180;
@@ -201,9 +200,10 @@ export function useRenders360(projectId: string | undefined, ids: string[]): { r
 }
 
 /**
- * The inspector's part for a timeline clip of a 360 preview: aim it and render
- * it from the camera original, how its render stands, and aiming it again. The
- * render plays in the clip's place once done (shared/render360.ts).
+ * The inspector's part for a timeline clip of a 360 preview: its aim, how its
+ * render stands, and rendering it from the camera original. The editor shows
+ * the clip flat with its aim at any length; a render covers up to 2 minutes
+ * and plays in the clip's place once done (shared/render360.ts).
  */
 export function Clip360({
   projectId,
@@ -214,11 +214,11 @@ export function Clip360({
   render,
   gone,
   frame,
-  onRendering,
+  onAim,
 }: {
   projectId: string;
   assetId: string;
-  clip: { trimStart?: number; duration?: number; render360?: { id: string } };
+  clip: { trimStart?: number; duration?: number; render360?: { id: string }; view360?: View };
   /** Seconds the clip plays. */
   dur: number;
   previewDur?: number;
@@ -227,53 +227,65 @@ export function Clip360({
   gone: boolean;
   /** The video's frame, as the format on screen has it: the render takes its shape. */
   frame: { width: number; height: number };
-  /** A render was started for the clip as it is now. */
-  onRendering: (id: string) => void;
+  /** The clip was aimed, and with `render` a render of it as it is now was started. */
+  onAim: (change: { view: View; render?: string }) => void;
 }) {
-  const [aiming, setAiming] = useState<{ start: number; end: number } | null>(null);
+  const [aiming, setAiming] = useState(false);
   const from = clip.trimStart ?? 0;
-  const span = momentFor(from, dur, previewDur);
+  // The moment a render takes, or null when the clip is longer than one covers.
+  const moment = momentFor(from, dur, previewDur);
   const found = clip.render360 ? renderState(clip, render) : null;
   // Not read yet reads as on its way, not as lost.
   const state = found === "missing" && !gone ? "rendering" : found;
+  const aim = clip.view360 ?? render?.view;
   const line =
     state === null
-      ? "From a 360 camera. Aim it, and it's rendered at full quality from the camera original, then plays here in its place."
+      ? aim
+        ? "From a 360 camera, shown flat with its aim. Render it at full quality from the camera original to export it."
+        : "From a 360 camera, shown flat looking out of the front lens. Aim it, then render it at full quality from the camera original to export it."
       : state === "done"
         ? `Playing its render from the camera original, ${render!.size}.`
         : state === "rendering"
           ? `${render?.stage ?? "Starting"}. It plays here in its place once done; you can keep editing.`
           : state === "failed"
             ? `The render failed: ${render?.error ?? "no reason given"}`
-            : state === "outside"
-              ? "Trimmed past its render, so it plays as the preview. Render it again to export it."
-              : "Its render is no longer in this project. Render it again to export it.";
+            : state === "aimed"
+              ? "Aimed again since its render, so it shows the new aim here from the preview. Render it again to export it."
+              : state === "outside"
+                ? "Trimmed past its render, so it plays from the preview. Render it again to export it."
+                : "Its render is no longer in this project. Render it again to export it.";
   return (
     <div className="mb-3">
       <p className={`text-fine ${state === "failed" ? "text-danger" : "text-muted"}`} role="status">
         {state === "rendering" && <Loader2 className="inline w-3 h-3 mr-1 animate-spin" />}
         {line}
       </p>
-      {span ? (
-        <button className={`${btnSecondary} mt-2`} disabled={state === "rendering"} onClick={() => setAiming(span)}>
-          <Orbit className="w-4 h-4" /> {state === null ? "Aim and render" : state === "done" || state === "rendering" ? "Change aim" : "Render again"}
-        </button>
-      ) : (
-        <p className="mt-2 text-fine text-muted">A 360 clip renders up to 2 minutes with a second either side. Split it to render it.</p>
+      <button className={`${btnSecondary} mt-2`} onClick={() => setAiming(true)}>
+        <Orbit className="w-4 h-4" /> {aim ? "Change aim" : "Aim"}
+      </button>
+      {!moment && (
+        <p className="mt-2 text-fine text-muted">
+          A render covers up to 2 minutes, with a second either side. Cut the clip to render it: each piece keeps the aim.
+        </p>
       )}
       {aiming && (
         <AimDialog
           projectId={projectId}
-          span={{ assetId, ...aiming }}
+          span={{ assetId, ...(moment ?? { start: from, end: previewDur ? Math.min(from + dur, previewDur) : from + dur }) }}
           request={{ asset_id: assetId }}
           original={null}
-          initial={render?.view ?? DEFAULT_VIEW}
+          initial={aim ?? DEFAULT_VIEW}
           initialSize={render?.size}
           shape={shapeFor(frame)}
-          onClose={() => setAiming(null)}
+          renderable={!!moment && state !== "rendering"}
+          onAimed={(view) => {
+            setAiming(false);
+            onAim({ view });
+          }}
+          onClose={() => setAiming(false)}
           onStarted={(r) => {
-            setAiming(null);
-            onRendering(r.id);
+            setAiming(false);
+            onAim({ view: r.view, render: r.id });
           }}
         />
       )}
@@ -334,11 +346,13 @@ export function AimDialog({
   initial,
   initialSize,
   shape,
+  renderable = true,
+  onAimed,
   onClose,
   onStarted,
 }: {
   projectId: string;
-  /** The preview's moment to render, in its own seconds. */
+  /** The preview's moment to aim and render, in its own seconds. */
   span: { assetId: string | null; start: number; end: number };
   /** What the render is of: the pick's footage and highlight, or the timeline clip's asset. */
   request: { footage_id: string; highlight_id: string } | { asset_id: string };
@@ -349,8 +363,12 @@ export function AimDialog({
   initialSize?: string;
   /** Set when the render goes in a video: its shape is the video's, not a choice here. */
   shape?: { orientation: Orientation; says: string };
+  /** False when this moment can't be rendered as it is (a timeline clip longer than a render covers). */
+  renderable?: boolean;
+  /** Set for a timeline clip, which keeps its aim without rendering. */
+  onAimed?: (view: View) => void;
   onClose: () => void;
-  onStarted: (render: { id: string }) => void;
+  onStarted: (render: { id: string; view: View }) => void;
 }) {
   const [view, setView] = useState<View>(initial);
   const [orientation, setOrientation] = useState<Orientation>(
@@ -653,7 +671,7 @@ export function AimDialog({
   const render = async () => {
     setSending(true);
     setError("");
-    const round = (n: number) => Math.round(n * 10) / 10;
+    const aimed = roundView(view);
     const r = await fetch(`/api/projects/${encodeURIComponent(projectId)}/renders360`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -662,35 +680,53 @@ export function AimDialog({
         start: begin,
         end,
         size: SIZES[orientation][quality],
-        view: { yaw: round(view.yaw), pitch: round(view.pitch), roll: round(view.roll), fov: Math.round(view.fov) },
+        view: aimed,
       }),
     }).catch(() => null);
     const body = r ? ((await r.json().catch(() => ({}))) as { id?: string; status?: string; error?: string; detail?: string }) : {};
     setSending(false);
     if (!r?.ok || !body.id) return setError(body.detail ?? "The render couldn't be started. Try again.");
-    onStarted({ id: body.id });
+    onStarted({ id: body.id, view: aimed });
   };
 
   return (
     <Dialog
-      title="Render from the 360 original"
+      title={onAimed ? "Aim the 360 clip" : "Render from the 360 original"}
       icon={<Orbit className="w-5 h-5" />}
       size="lg"
       onClose={onClose}
-      description={`Aim on the preview, then ${clock(begin)} to ${clock(end)} is rendered at full quality from ${original ?? "the camera original"}. It takes a few minutes, then joins the project and the library, and goes in Drive next to the original.`}
+      description={
+        onAimed
+          ? `Aim on the preview. The clip shows this way in the editor, the whole clip long; rendering makes it at full quality from ${original ?? "the camera original"} for the export.`
+          : `Aim on the preview, then ${clock(begin)} to ${clock(end)} is rendered at full quality from ${original ?? "the camera original"}. It takes a few minutes, then joins the project and the library, and goes in Drive next to the original.`
+      }
       footer={
         <>
           <button className={btnSecondary} onClick={onClose}>
             Cancel
           </button>
-          <button className={btnPrimary} disabled={!ready || unpainted || sending} onClick={() => void render()} data-autofocus>
-            {sending && <Loader2 className="w-4 h-4 animate-spin" />} Render
-          </button>
+          {onAimed && (
+            <button className={renderable ? btnSecondary : btnPrimary} disabled={!ready || unpainted || sending} onClick={() => onAimed(roundView(view))} data-autofocus={renderable ? undefined : true}>
+              Save aim
+            </button>
+          )}
+          {renderable && (
+            <button className={btnPrimary} disabled={!ready || unpainted || sending} onClick={() => void render()} data-autofocus>
+              {sending && <Loader2 className="w-4 h-4 animate-spin" />} {onAimed ? "Save and render" : "Render"}
+            </button>
+          )}
         </>
       }
     >
       <div className="mt-4 space-y-4">
-        {span.end - span.start > RENDER_MAX_SECONDS && <p className="text-body-sm text-muted">This moment is longer than 2 minutes, so its first 2 minutes are rendered.</p>}
+        {span.end - span.start > RENDER_MAX_SECONDS &&
+          (onAimed ? (
+            <p className="text-body-sm text-muted">
+              The aim holds for the whole clip; its first 2 minutes play here. A render covers up to 2 minutes, so cut the clip to render a piece of it.
+            </p>
+          ) : (
+            <p className="text-body-sm text-muted">This moment is longer than 2 minutes, so its first 2 minutes are rendered.</p>
+          ))}
         {frame === "loading" && (
           <p className="text-body-sm text-muted inline-flex items-center gap-2" role="status">
             <Loader2 className="w-4 h-4 animate-spin" /> Loading the preview…

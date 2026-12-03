@@ -149,6 +149,17 @@ const mainVideo = z
     /** A clip of a 360 preview names its render from the camera original,
      *  which plays and exports in its place once done (shared/render360.ts). */
     render360: z.object({ id: z.string().min(1).max(64) }).strict().optional(),
+    /** Where the editor aims a clip of a 360 preview, in degrees: what it shows
+     *  and what a render of it frames (src/shared/camera360.ts). */
+    view360: z
+      .object({
+        yaw: z.number().finite().min(-180).max(180),
+        pitch: z.number().finite().min(-90).max(90),
+        roll: z.number().finite().min(-180).max(180),
+        fov: z.number().finite().min(30).max(150),
+      })
+      .strict()
+      .optional(),
   })
   .strict();
 

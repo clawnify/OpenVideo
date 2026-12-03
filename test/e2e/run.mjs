@@ -2422,9 +2422,39 @@ console.log("ALL OK");
   x = await ask("POST", "/api/projects/v360/export", { quality: "draft" });
   assert.deepEqual([x.status, x.data.detail], [422, "Clip 2 was trimmed past its 360 render. Render it again, then export."]);
 
+  // The clip keeps its own aim. The one it was rendered with exports, and the
+  // aim stays in the editor; aimed again since, it asks for a new render.
+  x = await ask("PUT", "/api/projects/v360", { edl: cut360({ trimStart: 12, duration: 6, view360: good.view }) });
+  assert.equal(x.status, 200, JSON.stringify(x.data));
+  x = await ask("POST", "/api/projects/v360/export", { quality: "draft" });
+  assert.equal(x.status, 201, JSON.stringify(x.data));
+  assert.equal("view360" in world.lastEdit.edl.main.elements[1], false, "the aim isn't sent to the edit service");
+  x = await ask("PUT", "/api/projects/v360", { edl: cut360({ trimStart: 12, duration: 6, view360: { ...good.view, yaw: 120 } }) });
+  x = await ask("POST", "/api/projects/v360/export", { quality: "draft" });
+  assert.deepEqual([x.status, x.data.detail], [422, "Clip 2 was aimed again since its 360 render. Render it again, then export."]);
+  x = await ask("PUT", "/api/projects/v360", { edl: cut360({ trimStart: 12, duration: 6, view360: { ...good.view, fov: 200 } }) });
+  assert.equal(x.status, 422, "an aim out of range is refused");
+
+  // A 360 clip that names no render, aimed or not, is named rather than
+  // exported as the camera's two lenses, however long it is.
+  const unrendered = (clip) => ({ ...cut360({}), main: { elements: [cut360({}).main.elements[0], { id: "a", type: "video", src: "asset:alrv", ...clip }] } });
+  for (const clip of [{ trimStart: 0, duration: 1800, view360: good.view }, { trimStart: 3, duration: 5 }]) {
+    x = await ask("PUT", "/api/projects/v360", { edl: unrendered(clip) });
+    assert.equal(x.status, 200, JSON.stringify(x.data));
+    x = await ask("POST", "/api/projects/v360/export", { quality: "draft" });
+    assert.deepEqual([x.status, x.data.error], [422, "render_360_not_ready"]);
+    assert.match(x.data.detail, /^Clip 2 is from a 360 camera and isn't rendered yet\./);
+  }
+
+  // Thumbnails drawn flat ask for a smaller frame from the same origin.
+  x = await ask("GET", "/api/assets/alrv/still?t=16&h=360");
+  assert.equal(world.stills.at(-1), `https://stream.test/${uid}/thumbnails/thumbnail.jpg?time=16s&height=360`);
+  x = await ask("GET", "/api/assets/alrv/still?t=16&h=5000");
+  assert.equal(world.stills.at(-1), `https://stream.test/${uid}/thumbnails/thumbnail.jpg?time=16s&height=720`, "never larger than 720");
+
   // The frame to aim on comes from this app's origin, larger than a thumbnail.
   x = await ask("GET", "/api/assets/alrv/still?t=16");
   assert.deepEqual([x.status, x.type], [200, "image/jpeg"]);
   assert.equal(world.stills.at(-1), `https://stream.test/${uid}/thumbnails/thumbnail.jpg?time=16s&height=720`);
-  console.log("20 ok: a 360 preview's moment renders from its camera original and joins the library and the project once; it goes in the original's Drive folder once, a refusal says why without the link, and the folder isn't read back; refusals say why; the aiming frame is served same-origin; a timeline clip renders by its asset, and exports from its render in its place, or is named until it can");
+  console.log("20 ok: a 360 preview's moment renders from its camera original and joins the library and the project once; it goes in the original's Drive folder once, a refusal says why without the link, and the folder isn't read back; refusals say why; the aiming frame is served same-origin; a timeline clip renders by its asset, and exports from its render in its place, or is named until it can; a clip keeps its own aim, the editor's alone, and one never rendered or aimed again since is named");
 }
