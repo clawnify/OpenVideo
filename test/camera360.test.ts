@@ -97,15 +97,15 @@ describe("views", () => {
   });
 
   it("frame the front lens at yaw 0 and the back one at 180, with a positive roll turning the picture anticlockwise", () => {
-    // Front lens red on the left half, back lens blue on the right.
-    const frame = pixels(200, 100, (x) => (x < 100 ? [255, 0, 0] : [0, 0, 255]));
+    // Front lens red on the right half, back lens blue on the left, as the camera's preview holds them.
+    const frame = pixels(200, 100, (x) => (x >= 100 ? [255, 0, 0] : [0, 0, 255]));
     const out = pixels(16, 9);
     drawView(frame, "side_by_side", { yaw: 0, pitch: 0, roll: 0, fov: 90 }, out);
     expect(at(out, 8, 4)).toEqual([255, 0, 0]);
     drawView(frame, "side_by_side", { yaw: 180, pitch: 0, roll: 0, fov: 90 }, out);
     expect(at(out, 8, 4)).toEqual([0, 0, 255]);
     // Top half of the front lens green: looking level, green is above the middle.
-    const halves = pixels(200, 100, (x, y) => (x < 100 ? (y < 50 ? [0, 255, 0] : [255, 0, 0]) : [0, 0, 255]));
+    const halves = pixels(200, 100, (x, y) => (x >= 100 ? (y < 50 ? [0, 255, 0] : [255, 0, 0]) : [0, 0, 255]));
     drawView(halves, "side_by_side", { yaw: 0, pitch: 0, roll: 0, fov: 90 }, out);
     expect(at(out, 8, 1)).toEqual([0, 255, 0]);
     expect(at(out, 8, 7)).toEqual([255, 0, 0]);
@@ -122,13 +122,14 @@ describe("views", () => {
     drawView(frame, "front_only", { yaw: 180, pitch: 0, roll: 0, fov: 60 }, out);
     expect(at(out, 8, 4)).toEqual([24, 24, 24]);
     expect(framePoint("front_only", { lens: 1, x: 0.5, y: 0.5 })).toBeNull();
-    expect(framePoint("side_by_side", { lens: 1, x: 0.5, y: 0.5 })).toEqual({ x: 0.75, y: 0.5 });
+    expect(framePoint("side_by_side", { lens: 1, x: 0.5, y: 0.5 })).toEqual({ x: 0.25, y: 0.5 });
+    expect(framePoint("side_by_side", { lens: 0, x: 0.5, y: 0.5 })).toEqual({ x: 0.75, y: 0.5 });
   });
 });
 
 describe("the panorama", () => {
   it("runs yaw across and pitch down, and a tap on it reads back the same angles", () => {
-    const frame = pixels(200, 100, (x) => (x < 100 ? [255, 0, 0] : [0, 0, 255]));
+    const frame = pixels(200, 100, (x) => (x >= 100 ? [255, 0, 0] : [0, 0, 255]));
     const pano = pixels(36, 18);
     drawPanorama(frame, "side_by_side", pano);
     expect(at(pano, 18, 9)).toEqual([255, 0, 0]); // straight ahead
