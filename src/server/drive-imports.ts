@@ -6,7 +6,9 @@ import { enqueueJob, type QueueEnv } from "@clawnify/queue";
 import { get, query, run } from "./db";
 import { driveImportSource, driveFilePiece, driveDeadline, type DriveImportSource, type DriveService } from "./drive";
 import { deleteMedia, mediaState, openMediaUpload, type MediaConfig } from "./media";
-import { relayPieces } from "./relay";
+import { relayPieces, type PieceReader } from "./relay";
+import { fixedReader, previewFix, readThrough, UNREADABLE } from "./preview-timing";
+import { isInsta360Preview } from "../shared/render360";
 
 export type ImportEnv = ConnectionsEnv & QueueEnv & { SERVICES_URL?: string };
 type State = "queued" | "uploading" | "processing" | "ready" | "failed" | "cancelling" | "cancelled";
@@ -239,10 +241,16 @@ export async function stepImport(env: ImportEnv, origin: string, id: string) {
           row.upload_uid = null; row.upload_url = null;
           await run("UPDATE drive_imports SET received=0, state='queued' WHERE id=? AND lease_token=?", [id, lease]);
         }
+        // An Insta360 preview whose picture runs behind its sound comes in with
+        // its index put right (preview-timing.ts): its upload is that file's size.
+        const read: PieceReader = (start, end, signal) => driveFilePiece(env, row!.service, row!.file_id, start, end, signal, row!.account);
+        const fix = isInsta360Preview(row.name) ? await previewFix({ size: row.size, read: readThrough([read], row.size) }) : null;
+        if (fix === UNREADABLE) throw new ImportError("drive_unavailable");
+        const uploadSize = fix?.size ?? row.size;
         if (!row.upload_uid) {
           if (row.attempts >= MAX_ATTEMPTS) throw new ImportError("upload_expired");
           await assertLease(id, lease);
-          const opened = await bounded(openMediaUpload(cfg(env), row.size, row.name, row.duration ? Math.ceil(row.duration * 1.1 + 30) : undefined));
+          const opened = await bounded(openMediaUpload(cfg(env), uploadSize, row.name, row.duration ? Math.ceil(row.duration * 1.1 + 30) : undefined));
           if ("failure" in opened) throw new ImportError(opened.failure.error === "storage_full" ? "storage_full" : "transfer_failed");
           // Persist the cleanup pointer before anything can upload bytes. A host
           // reservation whose response is lost expires automatically in six hours.
@@ -266,8 +274,8 @@ export async function stepImport(env: ImportEnv, origin: string, id: string) {
           [id, lease, row.upload_uid, Date.now()]);
         if (!(await readImport(id))!.cancel_requested) {
           const before = row.received;
-          const result = await relayPieces({ url: row.upload_url!, size: row.size }, [
-            (start, end, signal) => driveFilePiece(env, row!.service, row!.file_id, start, end, signal, row!.account),
+          const result = await relayPieces({ url: row.upload_url!, size: uploadSize }, [
+            fix ? fixedReader(read, fix, row.size) : read,
           ], Date.now() + 120_000, async received => {
             await run("UPDATE drive_imports SET received=?, failures=0, error_code=NULL WHERE id=? AND lease_token=?", [received, id, lease]);
           }, 1);
