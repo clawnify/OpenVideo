@@ -575,3 +575,7 @@ ALTER TABLE renders_360 ADD COLUMN for_clip INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE renders_360 ADD COLUMN unused_since INTEGER;
 ALTER TABLE renders_360 ADD COLUMN checked_at INTEGER;
 CREATE INDEX IF NOT EXISTS idx_renders_360_clip_asset ON renders_360(asset_id) WHERE for_clip = 1;
+-- A clip that follows someone (src/shared/path360.ts) is rendered along its
+-- path; path_key is the fingerprint of the points it was sent, so the editor
+-- can tell when the clip was followed differently since.
+ALTER TABLE renders_360 ADD COLUMN path_key TEXT;

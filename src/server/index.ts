@@ -1,5 +1,6 @@
 import { reframing, readFraming, requestFraming } from "./reframe";
 import { dropProjectClipRenders, notClipRender, renderedMoments, renders360, sweepClipRenders } from "./render360";
+import { track360 } from "./track360";
 import { isInsta360Preview, notRenderedLine, renderIds, withRenders, withoutAims } from "../shared/render360";
 import type { ClipDeps } from "./clips";
 import { parseVtt, toVtt, transcriptText } from "../shared/transcript";
@@ -93,6 +94,7 @@ app.use("/s/*", init);
 app.route("/api/highlights", libraryHighlights);
 app.route("/api/reframe", reframing);
 app.route("/", renders360);
+app.route("/", track360);
 
 app.onError((err, c) => {
   if (err.message.includes("source_unavailable")) return c.json({ error: "source_unavailable", detail: "A video in this edit was removed or is being deleted. Refresh the library before saving." }, 409);

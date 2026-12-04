@@ -8,6 +8,7 @@ import { bookStep } from "./footage";
 import { deleteMedia, importMedia } from "./media";
 import { deleteUpload } from "./uploads";
 import type { RenderedMoment } from "../shared/render360";
+import { pathFor, pathKey, pathProblem, type PathPoint } from "../shared/path360";
 
 // A moment found in an Insta360 camera's preview (the small .lrv it records
 // beside each .insv), rendered as a flat video from the camera original in the
@@ -24,6 +25,10 @@ import type { RenderedMoment } from "../shared/render360";
 // Drive folder, so aiming a clip again and again leaves no files to manage.
 // Its video is kept on the media service while a saved cut names it, and
 // deleted a day after none does (sweepClipRenders), or with its project.
+//
+// A timeline clip that follows someone (shared/path360.ts) sends its path, and
+// the render turns along it; the render keeps the path's fingerprint, so the
+// editor can tell when the clip was followed differently since.
 
 export type Render360Env = ConnectionsEnv & QueueEnv & { CLAWNIFY_TOKEN?: string; SERVICES_URL?: string };
 type Env = Render360Env;
@@ -44,7 +49,7 @@ type Row = {
   src_in: number; src_out: number; view: string; width: number; height: number; status: string; attempt: string;
   job_id: string | null; stage: string | null; error: string | null; asset_id: string | null; created_at: string; updated_at: number;
   drive_status: "waiting" | "uploading" | "done" | "failed" | null; drive_file_id: string | null; drive_error: string | null; drive_at: number | null;
-  for_clip: number; unused_since: number | null; checked_at: number | null;
+  for_clip: number; unused_since: number | null; checked_at: number | null; path_key: string | null;
   asset_name?: string | null;
 };
 
@@ -52,7 +57,7 @@ const sdk = (e: Env) => ({ CLAWNIFY_TOKEN: e.CLAWNIFY_TOKEN!, CLAWNIFY_SERVICES_
 const out = (r: Row) => ({
   id: r.id, footage_id: r.footage_id, highlight_id: r.highlight_id, start: r.src_in, end: r.src_out,
   view: JSON.parse(r.view), size: `${r.width}x${r.height}`, status: r.status, stage: r.stage, error: r.error,
-  asset_id: r.asset_id, asset_name: r.asset_name ?? null, created_at: r.created_at, for_clip: !!r.for_clip,
+  asset_id: r.asset_id, asset_name: r.asset_name ?? null, created_at: r.created_at, for_clip: !!r.for_clip, path_key: r.path_key ?? null,
   drive_status: r.drive_status, drive_error: r.drive_error,
   drive_url: r.drive_file_id ? `https://drive.google.com/file/d/${encodeURIComponent(r.drive_file_id)}/view` : null,
 });
@@ -141,7 +146,7 @@ async function settled(env: Env, origin: string, projectId: string, ids: string[
 /** The renders a cut names, as the export swaps them in (shared/render360.ts). */
 export async function renderedMoments(env: Env, origin: string, projectId: string, ids: string[]): Promise<Map<string, RenderedMoment>> {
   const rows = await settled(env, origin, projectId, ids.slice(0, MAX_IDS));
-  return new Map(rows.map((r) => [r.id, { id: r.id, status: r.status, start: r.src_in, end: r.src_out, asset_id: r.asset_id, view: JSON.parse(r.view) }]));
+  return new Map(rows.map((r) => [r.id, { id: r.id, status: r.status, start: r.src_in, end: r.src_out, asset_id: r.asset_id, view: JSON.parse(r.view), path_key: r.path_key ?? null }]));
 }
 
 renders360.post("/api/projects/:id/renders360", async (c) => {
@@ -164,6 +169,16 @@ renders360.post("/api/projects/:id/renders360", async (c) => {
     || Object.values(view).some((x) => x === undefined) || !size || (b.highlight_id !== undefined && typeof b.highlight_id !== "string")) {
     return c.json({ error: "invalid_request", detail: `Choose a moment of 0.5 to ${MAX_SECONDS} seconds, an aim (yaw, pitch, roll, fov in degrees) and one of the sizes ${RENDER_SIZES.join(", ")}.` }, 400);
   }
+  // A clip that follows someone sends its points for the moment (pathFor).
+  let path: PathPoint[] | null = null;
+  if (b.path !== undefined && b.path !== null) {
+    const problem = forClip ? pathProblem(b.path) : "only a timeline clip follows a path";
+    const points = problem ? [] : (b.path as PathPoint[]).map(({ t, yaw, pitch, roll }) => ({ t, yaw, pitch, roll }));
+    if (problem || pathFor(points, { start, end }).length !== points.length) {
+      return c.json({ error: "invalid_request", detail: `The path can't be rendered: ${problem ?? "its points must lie within half a second of the moment"}.` }, 400);
+    }
+    path = points;
+  }
   const found = await cameraOriginal(id, b.footage_id);
   if ("code" in found) return c.json(found.body, found.code);
   if (typeof b.highlight_id === "string" && !(await get("SELECT 1 FROM footage_highlights WHERE id = ? AND project_id = ? AND footage_id = ?", [b.highlight_id, id, b.footage_id]))) {
@@ -172,15 +187,15 @@ renders360.post("/api/projects/:id/renders360", async (c) => {
   const [width, height] = size.split("x").map(Number);
   const rid = crypto.randomUUID(), attempt = crypto.randomUUID();
   await run(
-    `INSERT INTO renders_360 (id, project_id, footage_id, highlight_id, camera_file_id, src_in, src_out, view, width, height, status, attempt, updated_at, for_clip)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'starting', ?, ?, ?)`,
-    [rid, id, b.footage_id, (b.highlight_id as string | undefined) ?? null, found.original.drive_file_id, start, end, JSON.stringify(view), width, height, attempt, Date.now(), forClip ? 1 : 0],
+    `INSERT INTO renders_360 (id, project_id, footage_id, highlight_id, camera_file_id, src_in, src_out, view, width, height, status, attempt, updated_at, for_clip, path_key)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'starting', ?, ?, ?, ?)`,
+    [rid, id, b.footage_id, (b.highlight_id as string | undefined) ?? null, found.original.drive_file_id, start, end, JSON.stringify(view), width, height, attempt, Date.now(), forClip ? 1 : 0, path ? pathKey(path) : null],
   );
   try {
     const job = await startVideo360Reframe(sdk(c.env), {
       source: { drive: { fileId: found.original.drive_file_id } },
       size,
-      clips: [{ start, end, view: view as { yaw: number; pitch: number; roll: number; fov: number } }],
+      clips: [{ start, end, view: view as { yaw: number; pitch: number; roll: number; fov: number }, ...(path ? { path } : {}) }],
     });
     await run("UPDATE renders_360 SET status = 'running', job_id = ?, stage = 'Waiting for a render server', updated_at = ? WHERE id = ? AND attempt = ?", [job.job_id, Date.now(), rid, attempt]);
   } catch (e) {

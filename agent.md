@@ -368,7 +368,7 @@ same Drive folder of the project:
 
 ```
 GET  /api/projects/{id}/footage/{footageId}/camera-original  → { name }, 404 no_camera_original, 422 not_a_preview
-POST /api/projects/{id}/renders360 { footage_id | asset_id, highlight_id?, start, end, size, view: { yaw, pitch, roll, fov } }
+POST /api/projects/{id}/renders360 { footage_id | asset_id, highlight_id?, start, end, size, view: { yaw, pitch, roll, fov }, path? }
 GET  /api/projects/{id}/renders360[?ids=a,b] → { items: [{ id, highlight_id, start, end, view, size, status, stage, error, asset_id, asset_name }] }
 ```
 
@@ -380,7 +380,8 @@ GET  /api/projects/{id}/renders360[?ids=a,b] → { items: [{ id, highlight_id, s
 - `view` is in degrees, in the camera's own frame: yaw 0 looks out of the front
   lens and grows to the right, pitch grows upward, roll turns the picture
   anticlockwise, and fov is the angle across the frame (30 to 150). The view
-  holds still on the camera for the whole moment.
+  holds still on the camera for the whole moment, unless a clip's render
+  (`asset_id`) sends the `path` its clip follows (below).
 - A render takes minutes. Read the list to follow it: `starting`, `running` with
   a `stage`, `importing`, then `done` with `asset_id`, a library video like any
   other; or `failed` with the reason in `error`.
@@ -408,6 +409,16 @@ piece rendered with that `view`. When the aim and the render's `view` differ,
 the export refuses, saying the clip was aimed again since its render. A preview
 clip with no render at all is refused the same way, so a cut never exports the
 camera's two lenses.
+
+A preview clip can also follow someone: `"path360": [{ "t", "yaw", "pitch", "roll" }, …]`,
+where its view looks at times of the preview, in the same degrees (2 to 1500
+points, each after the one before; yaw and roll -180 to 180, pitch -90 to 90).
+The editor makes it when a person clicks who to follow; the clip's `view360`
+keeps its zoom. Render such a clip with `path`: the clip's points within half a
+second of the moment, and the render's view eases through them. A render made
+before the clip was followed, followed again or held still is named at export
+the same way as one aimed again since. Like the aim, the path is the editor's
+alone: the export never sends it.
 
 ## API
 

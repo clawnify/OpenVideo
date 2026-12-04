@@ -18,6 +18,7 @@ import { MAX_FADE_SECONDS } from "../shared/fade";
 import { MAX_TRANSITION_SECONDS, TRANSITION_TYPES } from "../shared/transition";
 import { parseRatio, sameShape } from "../shared/format";
 import { MAX_FORMATS } from "../shared/formats";
+import { pathProblem } from "../shared/path360";
 
 export const MAX_ELEMENTS = 100;
 export const MAX_SOURCES = 20;
@@ -159,6 +160,16 @@ const mainVideo = z
         fov: z.number().finite().min(30).max(150),
       })
       .strict()
+      .optional(),
+    /** Where its view looks over time when the editor follows someone
+     *  through it: yaw, pitch and roll at times of the preview
+     *  (src/shared/path360.ts). The aim keeps its zoom. */
+    path360: z
+      .array(z.object({ t: z.number(), yaw: z.number(), pitch: z.number(), roll: z.number() }).strict())
+      .superRefine((points, ctx) => {
+        const problem = pathProblem(points);
+        if (problem) ctx.addIssue({ code: z.ZodIssueCode.custom, message: problem });
+      })
       .optional(),
   })
   .strict();

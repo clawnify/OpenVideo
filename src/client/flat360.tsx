@@ -8,6 +8,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { drawView, layoutOf, type Pixels, type View } from "../shared/camera360";
+import { viewAt, type Aim, type PathPoint } from "../shared/path360";
 import { glPainter, stillPainter, type Painter } from "./view360";
 
 /** A frame from this app's own origin, so a canvas may read it; the video host's frames can't be. */
@@ -53,14 +54,18 @@ export function FlatView360({
   media,
   view,
   still,
+  stillAt,
   shape,
   ...canvas
 }: {
   /** The clip's video element, once mounted. Read on every frame, so it may change. */
   media: () => HTMLVideoElement | null | undefined;
-  view: View;
+  /** Turned along its path as the video plays, when the clip follows someone (shared/path360.ts). */
+  view: Aim;
   /** A frame of the same moment, from stillUrl. */
   still: string;
+  /** The still's time in the video: where a path is when the still is drawn. */
+  stillAt?: number;
   /** The render's shape (renderShape): the picture is drawn in these proportions, whatever the box. */
   shape: { width: number; height: number };
 } & React.CanvasHTMLAttributes<HTMLCanvasElement>) {
@@ -69,6 +74,8 @@ export function FlatView360({
   mediaRef.current = media;
   const viewRef = useRef(view);
   viewRef.current = view;
+  const stillAtRef = useRef(stillAt ?? 0);
+  stillAtRef.current = stillAt ?? 0;
   const aspect = shape.width / shape.height;
 
   useEffect(() => {
@@ -79,7 +86,7 @@ export function FlatView360({
     const img = new Image();
     img.src = still;
     let videoOk = !!painter;
-    let last: { source: unknown; t: number; view: View | null; w: number; h: number } = { source: null, t: NaN, view: null, w: 0, h: 0 };
+    let last: { source: unknown; t: number; view: Aim | null; path?: PathPoint[]; w: number; h: number } = { source: null, t: NaN, view: null, w: 0, h: 0 };
     let raf = 0;
     // Without WebGL: the still alone, drawn by the processor at a size it can keep up with.
     if (!painter) {
@@ -108,14 +115,14 @@ export function FlatView360({
       const layout = live ? layoutOf(v.videoWidth, v.videoHeight) : layoutOf(img.naturalWidth, img.naturalHeight);
       if (!layout) return;
       const t = live ? v.currentTime : -1;
-      const now = viewRef.current;
-      if (source === last.source && t === last.t && now === last.view && w === last.w && h === last.h) return;
-      if (!painter.draw(source, layout, now)) {
+      const base = viewRef.current, path = base.path;
+      if (source === last.source && t === last.t && base === last.view && path === last.path && w === last.w && h === last.h) return;
+      if (!painter.draw(source, layout, viewAt(base, path, live ? t : stillAtRef.current))) {
         // The host doesn't let this page read the video's frames: the still it is.
         if (live) videoOk = false;
         return;
       }
-      last = { source, t, view: now, w, h };
+      last = { source, t, view: base, path, w, h };
     };
     raf = requestAnimationFrame(tick);
     return () => {
@@ -204,7 +211,8 @@ export function Still360({
 }: {
   assetId: string;
   t: number;
-  view: View;
+  /** Turned along its path to `t`, when the clip follows someone. */
+  view: Aim;
   /** The render's shape: tall in a tall video. */
   portrait: boolean;
   fit?: "cover" | "contain";
@@ -222,16 +230,18 @@ export function Still360({
     return () => seen.disconnect();
   }, [near]);
   const src = stillUrl(assetId, t, 360);
+  // A clip that follows someone looks where its path is at this frame.
+  const shown = viewAt(view, view.path, t);
   useEffect(() => {
     if (!near) return;
     let live = true;
-    void flatStill(src, view, portrait).then((u) => live && setUrl(u));
+    void flatStill(src, shown, portrait).then((u) => live && setUrl(u));
     return () => {
       live = false;
     };
     // The aim by value: a new object with the same numbers is the same picture.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [near, src, view.yaw, view.pitch, view.roll, view.fov, portrait]);
+  }, [near, src, shown.yaw, shown.pitch, shown.roll, shown.fov, portrait]);
   return (
     <div ref={box} className={className} style={{ ...style, background: "#18181b" }}>
       {url && <img src={url} alt="" className={`w-full h-full ${fit === "contain" ? "object-contain" : "object-cover"}`} />}

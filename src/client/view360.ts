@@ -17,6 +17,8 @@ export interface Painter {
   destroy(): void;
   /** Pixels per CSS pixel to draw at: the card draws a full screen, the fallback a small picture. */
   density: number;
+  /** What the last draw put on the canvas, RGBA, bottom row first. Read it before the page paints. */
+  read?(): Uint8Array;
 }
 
 // Each lens's picture fades into the other's over this many degrees either side of the seam.
@@ -151,6 +153,11 @@ export function glPainter(canvas: HTMLCanvasElement): Painter | null {
       }
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       return true;
+    },
+    read() {
+      const px = new Uint8Array(canvas.width * canvas.height * 4);
+      gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, px);
+      return px;
     },
     destroy() {
       gl.getExtension("WEBGL_lose_context")?.loseContext();

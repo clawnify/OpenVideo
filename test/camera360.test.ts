@@ -7,11 +7,15 @@ import {
   frameOutline,
   framePoint,
   layoutOf,
+  levelRoll,
   onLens,
   panoramaAngles,
+  pictureUp,
   viewAngles,
   viewMatrix,
+  viewSpot,
   type Pixels,
+  type View,
 } from "../src/shared/camera360";
 
 // [yaw, pitch, lens, x, y]: where reframe360 0.2.0 (b49f181) projects each
@@ -165,6 +169,20 @@ describe("aiming on the flat view", () => {
     expect(viewAngles({ ...level, roll: 90 }, 1, 0.5, 0).yaw).toBeCloseTo(65);
   });
 
+  it("finds where a direction shows on a view, the spot it was turned to from", () => {
+    const tilted = { yaw: 120, pitch: -70, roll: -150, fov: 80 };
+    for (const shape of [16 / 9, 9 / 16]) {
+      for (const [x, y] of [[0.5, 0.5], [0.1, 0.9], [0.8, 0.25], [1.3, -0.2]]) {
+        const at = viewAngles(tilted, shape, x, y);
+        const spot = viewSpot(tilted, shape, direction(at.yaw, at.pitch))!;
+        expect(spot.x).toBeCloseTo(x, 6);
+        expect(spot.y).toBeCloseTo(y, 6);
+      }
+    }
+    // What is behind the view shows nowhere on it.
+    expect(viewSpot({ yaw: 0, pitch: 0, roll: 0, fov: 90 }, 1, direction(180, 0))).toBeNull();
+  });
+
   it("outlines the view on the panorama, breaking where it wraps behind the camera", () => {
     const ahead = frameOutline({ yaw: 0, pitch: 0, roll: 0, fov: 90 }, 1);
     expect(ahead).toHaveLength(1);
@@ -174,6 +192,37 @@ describe("aiming on the flat view", () => {
     const behind = frameOutline({ yaw: 180, pitch: 0, roll: 0, fov: 90 }, 1);
     expect(behind.length).toBeGreaterThan(1);
     for (const line of behind) for (const p of line) expect(p.x < 0.15 || p.x > 0.85).toBe(true);
+  });
+});
+
+describe("keeping a turning view level", () => {
+  // How far the picture of `b` is turned from that of `a`, about b's middle, in degrees.
+  const turn = (a: View, b: View) => {
+    const M = viewMatrix(b.yaw, b.pitch, b.roll);
+    const F = [M[2], M[5], M[8]], up = pictureUp(a);
+    const along = up[0] * F[0] + up[1] * F[1] + up[2] * F[2];
+    const w = up.map((c, i) => c - along * F[i]);
+    return (Math.atan2(w[0] * M[0] + w[1] * M[3] + w[2] * M[6], -(w[0] * M[1] + w[1] * M[4] + w[2] * M[7])) * 180) / Math.PI;
+  };
+
+  it("keeps an upright camera's views unrolled, and gives a view its own roll back", () => {
+    const up = pictureUp({ yaw: 0, pitch: 0, roll: 0, fov: 100 });
+    for (const [yaw, pitch] of [[70, 30], [-150, -60], [180, 10]]) expect(levelRoll(yaw, pitch, up, 99)).toBeCloseTo(0);
+    const aimed = { yaw: 10, pitch: -80, roll: -90, fov: 100 };
+    expect(levelRoll(aimed.yaw, aimed.pitch, pictureUp(aimed), 0)).toBeCloseTo(-90);
+  });
+
+  it("stops the spin a yaw makes near the camera's pole", () => {
+    // The rider of a kitesurf clip, one fifth of a second apart.
+    const a = { yaw: 10.63, pitch: -86.35, roll: -90, fov: 100 };
+    const b = { yaw: 65.33, pitch: -86.24, roll: -90, fov: 100 };
+    expect(Math.abs(turn(a, b))).toBeGreaterThan(45);
+    const level = { ...b, roll: levelRoll(b.yaw, b.pitch, pictureUp(a), 0) };
+    expect(Math.abs(turn(a, level))).toBeLessThan(0.01);
+  });
+
+  it("falls back where the view looks along up itself", () => {
+    expect(levelRoll(0, 90, pictureUp({ yaw: 0, pitch: 0, roll: 0, fov: 100 }), 7)).toBe(7);
   });
 });
 

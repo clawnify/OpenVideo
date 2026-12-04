@@ -76,6 +76,28 @@ export function angles(d: Vec): { yaw: number; pitch: number } {
   return { yaw: Math.atan2(d[0], d[2]) / RAD, pitch: Math.asin(Math.max(-1, Math.min(1, -d[1] / n))) / RAD };
 }
 
+/** Which way is up in a view's picture, as a direction around the camera. */
+export function pictureUp(v: View): Vec {
+  const M = viewMatrix(v.yaw, v.pitch, v.roll);
+  return [-M[1], -M[4], -M[7]];
+}
+
+/**
+ * The roll at which a view along `yaw` and `pitch` shows `up` straight up its
+ * picture. Turning a view by its yaw and pitch alone spins the picture near
+ * the camera's poles (on a kitesurf clip, 17° every fifth of a second), so a
+ * view that follows someone keeps, at each point, the roll that holds the up
+ * of the picture it started from. `fallback` where it looks along `up` itself.
+ */
+export function levelRoll(yaw: number, pitch: number, up: Vec, fallback: number): number {
+  const M = viewMatrix(yaw, pitch, 0);
+  const along = up[0] * M[2] + up[1] * M[5] + up[2] * M[8];
+  const w = [up[0] - along * M[2], up[1] - along * M[5], up[2] - along * M[8]];
+  const x = w[0] * M[0] + w[1] * M[3] + w[2] * M[6];
+  const y = -(w[0] * M[1] + w[1] * M[4] + w[2] * M[7]);
+  return Math.hypot(x, y) < 1e-6 ? fallback : Math.atan2(x, y) / RAD;
+}
+
 /** Where `d` shows: on the lens that sees it nearest its centre, or null if neither does. */
 export function onLens(d: Vec): Spot | null {
   let best: Spot | null = null;
@@ -180,6 +202,22 @@ export function viewAngles(view: View, aspect: number, x: number, y: number): { 
   const f = 0.5 / Math.tan((view.fov * RAD) / 2);
   const u = x - 0.5, v = (y - 0.5) / aspect;
   return angles([M[0] * u + M[1] * v + M[2] * f, M[3] * u + M[4] * v + M[5] * f, M[6] * u + M[7] * v + M[8] * f]);
+}
+
+/**
+ * Where a direction around the camera shows on a flat view (0 to 1 across and
+ * down, past 0 or 1 when off its edge), whose width over height is `aspect`;
+ * null when it is behind the view. viewAngles the other way round.
+ */
+export function viewSpot(view: View, aspect: number, d: Vec): { x: number; y: number } | null {
+  const M = viewMatrix(view.yaw, view.pitch, view.roll);
+  const f = 0.5 / Math.tan((view.fov * RAD) / 2);
+  // The matrix's columns are the view's right, down and forward.
+  const u = M[0] * d[0] + M[3] * d[1] + M[6] * d[2];
+  const v = M[1] * d[0] + M[4] * d[1] + M[7] * d[2];
+  const w = M[2] * d[0] + M[5] * d[1] + M[8] * d[2];
+  if (w <= 1e-6) return null;
+  return { x: 0.5 + (f * u) / w, y: 0.5 + ((f * v) / w) * aspect };
 }
 
 /**

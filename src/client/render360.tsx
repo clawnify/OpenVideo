@@ -2,17 +2,22 @@
 // quality from the camera original (.insv) beside it in Drive. The aim is set
 // here, on the preview's moment playing in the shape of the render: a drag
 // looks around, a click turns to a spot, scrolling zooms, and the map of
-// everything around the camera shows where the frame is.
+// everything around the camera shows where the frame is. A timeline clip can
+// also follow someone instead: a click picks them, the editor follows them
+// through the moment on the graphics card (track360.ts), and the view turns
+// along that path, in the editor and in the render.
 // The render runs on the server (src/server/render360.ts). A pick's render
 // joins the library and the project, then goes in the original's folder in
 // Drive; a timeline clip's render is that clip's own, listed nowhere else.
 
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { Loader2, Orbit, Pause, Play, RotateCcw } from "lucide-react";
+import { Crosshair, Loader2, Orbit, Pause, Play, RotateCcw } from "lucide-react";
 import { Dialog, Segmented, btnPrimary, btnSecondary } from "./ui";
-import { frameOutline, layoutOf, panoramaAngles, viewAngles, type Layout, type Pixels, type View } from "../shared/camera360";
+import { frameOutline, layoutOf, panoramaAngles, viewAngles, viewSpot, type Layout, type Pixels, type View } from "../shared/camera360";
 import { glPainter, stillPainter, type Painter } from "./view360";
 import { DEFAULT_VIEW, RENDER_MAX_SECONDS, momentFor, renderState, roundView } from "../shared/render360";
+import { PATH_RATE, pathAngle, pathFor, viewAt, type PathPoint } from "../shared/path360";
+import { follow, kindName, loadFollower, lostStretches, pickAt, type Box, type Follower } from "./track360";
 import type { Asset } from "./edit";
 
 export { isPreview360 } from "../shared/render360";
@@ -224,7 +229,7 @@ export function Clip360({
 }: {
   projectId: string;
   assetId: string;
-  clip: { trimStart?: number; duration?: number; render360?: { id: string }; view360?: View };
+  clip: { trimStart?: number; duration?: number; render360?: { id: string }; view360?: View; path360?: PathPoint[] };
   /** Seconds the clip plays. */
   dur: number;
   previewDur?: number;
@@ -233,8 +238,8 @@ export function Clip360({
   gone: boolean;
   /** The video's frame, as the format on screen has it: the render takes its shape. */
   frame: { width: number; height: number };
-  /** The clip was aimed, and with `render` a render of it as it is now was started. */
-  onAim: (change: { view: View; render?: string }) => void;
+  /** The clip was aimed, or set to follow `path`; with `render` a render of it as it is now was started. */
+  onAim: (change: { view: View; path: PathPoint[] | null; render?: string }) => void;
 }) {
   const [aiming, setAiming] = useState(false);
   const from = clip.trimStart ?? 0;
@@ -246,7 +251,9 @@ export function Clip360({
   const aim = clip.view360 ?? render?.view;
   const line =
     state === null
-      ? aim
+      ? clip.path360?.length
+        ? "From a 360 camera, shown flat following who you picked. Render it at full quality from the camera original to export it."
+        : aim
         ? "From a 360 camera, shown flat with its aim. Render it at full quality from the camera original to export it."
         : "From a 360 camera, shown flat looking out of the front lens. Aim it, then render it at full quality from the camera original to export it."
       : state === "done"
@@ -256,7 +263,7 @@ export function Clip360({
           : state === "failed"
             ? `The render failed: ${render?.error ?? "no reason given"}`
             : state === "aimed"
-              ? "Aimed again since its render, so it shows the new aim here from the preview. Render it again to export it."
+              ? "Aimed or followed again since its render, so it shows that here from the preview. Render it again to export it."
               : state === "outside"
                 ? "Trimmed past its render, so it plays from the preview. Render it again to export it."
                 : "Its render was deleted. Render it again to export it.";
@@ -281,17 +288,18 @@ export function Clip360({
           request={{ asset_id: assetId }}
           original={null}
           initial={aim ?? DEFAULT_VIEW}
+          initialPath={clip.path360}
           initialSize={render?.size}
           shape={shapeFor(frame)}
           renderable={!!moment && state !== "rendering"}
-          onAimed={(view) => {
+          onAimed={(view, path) => {
             setAiming(false);
-            onAim({ view });
+            onAim({ view, path });
           }}
           onClose={() => setAiming(false)}
           onStarted={(r) => {
             setAiming(false);
-            onAim({ view: r.view, render: r.id });
+            onAim({ view: r.view, path: r.path, render: r.id });
           }}
         />
       )}
@@ -327,6 +335,8 @@ type Orientation = keyof typeof SIZES;
 const FOV = [30, 150] as const;
 // A press that moves less than this is a click on a spot, not a drag.
 const CLICK_SLOP = 4;
+/** The path and who it follows, drawn over the footage: one colour that reads on any of it, in either theme. */
+const FOLLOWED = "#facc15";
 
 const reducedMotion = () => typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
 const zoomed = (v: View, fov: number): View => ({ ...v, fov: clamp(fov, FOV[0], FOV[1]) });
@@ -350,6 +360,7 @@ export function AimDialog({
   request,
   original,
   initial,
+  initialPath,
   initialSize,
   shape,
   renderable = true,
@@ -365,16 +376,18 @@ export function AimDialog({
   /** The camera original's name, once found; the server finds it again either way. */
   original: string | null;
   initial: View;
+  /** The path the clip follows, if it does (shared/path360.ts). */
+  initialPath?: PathPoint[];
   /** The size of the render this one follows, if any. */
   initialSize?: string;
   /** Set when the render goes in a video: its shape is the video's, not a choice here. */
   shape?: { orientation: Orientation; says: string };
   /** False when this moment can't be rendered as it is (a timeline clip longer than a render covers). */
   renderable?: boolean;
-  /** Set for a timeline clip, which keeps its aim without rendering. */
-  onAimed?: (view: View) => void;
+  /** Set for a timeline clip, which keeps its aim, or the path it follows, without rendering. */
+  onAimed?: (view: View, path: PathPoint[] | null) => void;
   onClose: () => void;
-  onStarted: (render: { id: string; view: View }) => void;
+  onStarted: (render: { id: string; view: View; path: PathPoint[] | null }) => void;
 }) {
   const [view, setView] = useState<View>(initial);
   const [orientation, setOrientation] = useState<Orientation>(
@@ -389,6 +402,27 @@ export function AimDialog({
   const [onCard, setOnCard] = useState<boolean | null>(null);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
+  // Following someone: the path once followed, what is happening now, and
+  // the stretches they were lost in, to say where to look.
+  const [path, setPath] = useState<PathPoint[] | null>(initialPath?.length ? initialPath : null);
+  const [following, setFollowing] = useState<
+    | { stage: "idle" | "loading" }
+    | { stage: "picking"; whole: boolean }
+    | { stage: "following"; done: number; total: number; kind: number }
+    | { stage: "failed"; detail: string }
+  >({ stage: "idle" });
+  const [followed, setFollowed] = useState<{ kind: number; lost: { from: number; to: number }[] } | null>(null);
+  const [pickNote, setPickNote] = useState("");
+  const pathRef = useRef(path);
+  pathRef.current = path;
+  const follower = useRef<Follower | null>(null);
+  // While following, the aim of the look on screen, what it saw, and how to stop it.
+  const look = useRef<{ aim: View | null; box: Box | null; stop: AbortController | null }>({ aim: null, box: null, stop: null });
+  // Where they were seen, five times a second, once followed here: shown on
+  // the view so it is clear who it follows. Not kept with the clip.
+  const boxes = useRef<{ t: number; box: Box }[]>([]);
+  const boxEl = useRef<HTMLDivElement>(null);
+  const mapDot = useRef<SVGCircleElement>(null);
   const main = useRef<HTMLCanvasElement>(null);
   const map = useRef<HTMLCanvasElement>(null);
   const clockText = useRef<HTMLSpanElement>(null);
@@ -407,6 +441,32 @@ export function AimDialog({
   const middle = (begin + end) / 2;
   const portrait = orientation === "portrait";
   const aspect = SIZES[orientation].aspect;
+  // A clip on the timeline follows someone through a moment it can render.
+  const canFollow = !!onAimed && span.end - span.start <= RENDER_MAX_SECONDS;
+  /** What the view shows at `t`: the look being followed, the path, or the aim. */
+  const shownAt = (t: number) => look.current.aim ?? viewAt(viewRef.current, pathRef.current ?? undefined, t);
+
+  /** Where who is followed shows on `now` at `t` (0 to 1 across and down), between the looks that saw them; null where they weren't seen. */
+  const boxOn = (now: View, shape: number, t: number) => {
+    const rect = (b: Box) => {
+      const spots = b.map((d) => viewSpot(now, shape, d));
+      if (spots.some((s) => !s)) return null;
+      const xs = spots.map((s) => s!.x), ys = spots.map((s) => s!.y);
+      return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+    };
+    if (look.current.stop) return look.current.box && rect(look.current.box);
+    if (!pathRef.current) return null;
+    const seen = boxes.current;
+    let i = seen.length - 1;
+    while (i >= 0 && seen[i].t > t) i--;
+    const a = seen[i], b = seen[i + 1];
+    if (a && b && b.t - a.t <= 1.5 / PATH_RATE) {
+      const ra = rect(a.box), rb = rect(b.box), f = (t - a.t) / (b.t - a.t);
+      return ra && rb ? ra.map((v, k) => v + (rb[k] - v) * f) : ra ?? rb;
+    }
+    const near = [a, b].find((s) => s && Math.abs(s.t - t) <= 0.5 / PATH_RATE);
+    return near ? rect(near.box) : null;
+  };
 
   // A frame from the middle, from this app's own origin: shown while the
   // moment loads, if it can't play, and where the browser has no WebGL.
@@ -529,18 +589,28 @@ export function AimDialog({
     let videoOk = true;
     let last: { source: unknown; t: number; view: View | null } = { source: null, t: NaN, view: null };
     let raf = 0;
+    const same = (x: View, y: View | null) => !!y && x.yaw === y.yaw && x.pitch === y.pitch && x.roll === y.roll && x.fov === y.fov;
     const tick = () => {
       raf = requestAnimationFrame(tick);
       const v = video.current;
       const live = videoOk && !!v && v.readyState >= 2;
-      // Past the moment's end, or before its start, back to its start.
-      if (v && live && !v.seeking && (v.currentTime >= end || v.currentTime < begin - 0.5)) v.currentTime = begin;
+      // Past the moment's end, or before its start, back to its start; not while following steps through it.
+      if (v && live && !v.seeking && !look.current.stop && (v.currentTime >= end || v.currentTime < begin - 0.5)) v.currentTime = begin;
       const source = v && live ? v : ready.image;
       const t = v && live ? v.currentTime : -1;
+      const now = shownAt(t < 0 ? middle : t);
+      const box = boxEl.current;
+      if (box) {
+        const r = boxOn(now, mc.clientWidth / Math.max(1, mc.clientHeight), t < 0 ? middle : t);
+        const [x0, y0, x1, y1] = r ? [Math.max(0, r[0]), Math.max(0, r[1]), Math.min(1, r[2]), Math.min(1, r[3])] : [0, 0, 0, 0];
+        const shown = x1 - x0 > 0.01 && y1 - y0 > 0.01;
+        box.style.display = shown ? "" : "none";
+        if (shown) Object.assign(box.style, { left: `${x0 * 100}%`, top: `${y0 * 100}%`, width: `${(x1 - x0) * 100}%`, height: `${(y1 - y0) * 100}%` });
+      }
       const resizedMain = fit(mc, a.density);
       const resizedMap = fit(pc, b.density);
-      if (!resizedMain && !resizedMap && source === last.source && t === last.t && viewRef.current === last.view) return;
-      if (!a.draw(source, ready.layout, viewRef.current)) {
+      if (!resizedMain && !resizedMap && source === last.source && t === last.t && same(now, last.view)) return;
+      if (!a.draw(source, ready.layout, now)) {
         // The moment's host doesn't let this page read its frames: aim on the still.
         if (source !== ready.image) {
           videoOk = false;
@@ -549,7 +619,13 @@ export function AimDialog({
         return;
       }
       b.draw(source, ready.layout, null);
-      last = { source, t, view: viewRef.current };
+      last = { source, t, view: now };
+      // Where the path is now, on the map.
+      const dot = mapDot.current;
+      if (dot) {
+        dot.setAttribute("cx", String((wrap(now.yaw) + 180) / 360));
+        dot.setAttribute("cy", String((90 - now.pitch) / 180));
+      }
       if (v && live && clockText.current) clockText.current.textContent = clock(v.currentTime);
     };
     raf = requestAnimationFrame(tick);
@@ -558,7 +634,12 @@ export function AimDialog({
       a.destroy();
       b.destroy();
     };
-  }, [ready, end, begin]);
+    // shownAt reads refs only.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ready, end, begin, middle]);
+
+  // Stop following when the dialog closes.
+  useEffect(() => () => look.current.stop?.abort(), []);
 
   const stopTurning = () => cancelAnimationFrame(turning.current);
   useEffect(() => () => cancelAnimationFrame(turning.current), []);
@@ -611,6 +692,8 @@ export function AimDialog({
     // Two fingers pinch to zoom.
     if (g.spread && b) return setView(zoomed(g.view, (g.view.fov * g.spread) / Math.max(1, Math.hypot(a.x - b.x, a.y - b.y))));
     if (!g.moved && Math.hypot(e.clientX - g.x, e.clientY - g.y) < CLICK_SLOP) return;
+    // A path aims the view; tilt and zoom still apply.
+    if (pathRef.current || following.stage === "following") return;
     g.moved = true;
     // Dragging moves the picture under the pointer, so the view turns the other way.
     const perPixel = g.view.fov / e.currentTarget.getBoundingClientRect().width;
@@ -628,11 +711,22 @@ export function AimDialog({
     gesture.current = null;
     if (g && !g.moved && e.type === "pointerup") {
       const box = e.currentTarget.getBoundingClientRect();
-      turnTo(viewAngles(viewRef.current, box.width / box.height, (e.clientX - box.left) / box.width, (e.clientY - box.top) / box.height));
+      const x = (e.clientX - box.left) / box.width, y = (e.clientY - box.top) / box.height;
+      if (following.stage === "picking") void pickHere(x, y);
+      else if (!pathRef.current && following.stage !== "following") turnTo(viewAngles(viewRef.current, box.width / box.height, x, y));
     }
   };
 
   const onKey = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
+    if (following.stage === "picking" && (e.key === "Enter" || e.key === " ")) {
+      e.preventDefault();
+      return void pickHere(0.5, 0.5);
+    }
+    if (following.stage === "picking" && e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      return setFollowing({ stage: "idle" });
+    }
     const step = e.shiftKey ? 1 : 5;
     const keys: Record<string, (v: View) => View> = {
       ArrowLeft: (v) => turned(v, -step, 0),
@@ -645,6 +739,8 @@ export function AimDialog({
     };
     const turn = keys[e.key];
     if (!turn) return;
+    // A path aims the view; tilt and zoom still apply.
+    if ((pathRef.current || following.stage === "following") && e.key.startsWith("Arrow")) return;
     e.preventDefault();
     stopTurning();
     setView(turn);
@@ -673,11 +769,117 @@ export function AimDialog({
   };
 
   const outline = useMemo(() => frameOutline(view, aspect), [view, aspect]);
+  // Following, or about to: the aim can't be saved until it is done.
+  const busy = following.stage === "loading" || following.stage === "following";
+  const steering = !!path || following.stage === "following";
+  // The path on the map, broken where it crosses behind the camera.
+  const trail = useMemo(() => {
+    const lines: { x: number; y: number }[][] = [];
+    for (const p of path ?? []) {
+      const at = { x: (wrap(p.yaw) + 180) / 360, y: (90 - p.pitch) / 180 };
+      const line = lines[lines.length - 1];
+      const prev = line?.[line.length - 1];
+      if (!prev || Math.abs(at.x - prev.x) > 0.5) lines.push([at]);
+      else line.push(at);
+    }
+    return lines.filter((l) => l.length > 1);
+  }, [path]);
+
+  /** The aim as kept: with a path, it is where the path starts, so saving again changes nothing. */
+  const aimed = (): View => {
+    const v = roundView(view);
+    if (!path) return v;
+    const at = viewAt(v, path, begin);
+    return { ...v, yaw: pathAngle(at.yaw, true), pitch: pathAngle(at.pitch), roll: pathAngle(at.roll, true) };
+  };
+
+  /** Load the detector if need be, then wait for a click on who to follow: over the whole moment, or from where it is paused on. */
+  const startPicking = async (whole: boolean) => {
+    setPickNote("");
+    video.current?.pause();
+    if (!follower.current) {
+      setFollowing({ stage: "loading" });
+      try {
+        follower.current = await loadFollower();
+      } catch (e) {
+        return setFollowing({ stage: "failed", detail: e instanceof Error ? e.message : "The detector couldn't be loaded." });
+      }
+    }
+    setFollowing({ stage: "picking", whole });
+  };
+
+  /** Pick what is at (x, y) on the view, then follow it through the moment, or from here on. */
+  const pickHere = async (x: number, y: number) => {
+    const v = video.current, f = follower.current, layout = ready?.layout;
+    if (following.stage !== "picking" || !v || !f || !layout || moment === "unavailable") return;
+    const whole = following.whole;
+    v.pause();
+    const seen = shownAt(v.currentTime);
+    const picked = await pickAt(f, v, layout, seen, aspect, x, y).catch(() => null);
+    if (!picked) return setPickNote("Nothing the detector knows is there. Click a person, or a thing like a bike, a board or a kite.");
+    setPickNote("");
+    const first = picked.point;
+    const keep = whole ? [] : (pathRef.current ?? []).filter((p) => p.t < first.t - 1e-3);
+    const total = Math.floor(((whole ? first.t - begin : 0) + (end - first.t)) * PATH_RATE);
+    const stop = new AbortController();
+    look.current = { aim: { ...viewRef.current, yaw: first.yaw, pitch: first.pitch, roll: first.roll }, box: picked.box, stop };
+    let done = 0;
+    setFollowing({ stage: "following", done, total, kind: picked.kind });
+    const onLook = (p: PathPoint, box: Box | null) => {
+      look.current.aim = { ...viewRef.current, yaw: p.yaw, pitch: p.pitch, roll: p.roll };
+      look.current.box = box;
+      done++;
+      setFollowing((s) => (s.stage === "following" ? { ...s, done } : s));
+    };
+    const common = { follower: f, video: v, layout, up: picked.up, from: first, kind: picked.kind, signal: stop.signal, onLook };
+    try {
+      const back = whole ? await follow({ ...common, to: begin }) : { points: [], missed: [], boxes: [] };
+      const ahead = await follow({ ...common, to: end });
+      const followedPath = [...keep, ...back.points.reverse(), first, ...ahead.points];
+      if (followedPath.length < 2) {
+        setFollowing({ stage: "idle" });
+        return setPickNote("That is the moment's last frame. Pause earlier to follow them from there.");
+      }
+      boxes.current = [
+        ...boxes.current.filter((s) => s.t < first.t - 1e-3 && !whole),
+        ...back.boxes.reverse(),
+        { t: first.t, box: picked.box },
+        ...ahead.boxes,
+      ];
+      setPath(followedPath);
+      setFollowed({ kind: picked.kind, lost: lostStretches([...back.missed, ...ahead.missed]) });
+      setFollowing({ stage: "idle" });
+      v.currentTime = keep.length ? first.t : begin;
+      if (!reducedMotion()) void v.play().catch(() => {});
+    } catch (e) {
+      const stopped = e instanceof DOMException && e.name === "AbortError";
+      setFollowing(stopped ? { stage: "idle" } : { stage: "failed", detail: e instanceof Error ? e.message : "Following stopped." });
+    } finally {
+      look.current = { aim: null, box: null, stop: null };
+    }
+  };
+
+  /** Tilt the picture; a path's points all turn by the same amount, so it stays as level as before. */
+  const tilt = (roll: number) => {
+    const by = roll - viewRef.current.roll;
+    setView((v) => ({ ...v, roll }));
+    if (pathRef.current) setPath(pathRef.current.map((p) => ({ ...p, roll: pathAngle(p.roll + by, true) })));
+  };
+
+  /** Back to one aim: where the path looked at the moment it is on. */
+  const stopFollowing = () => {
+    const v = video.current;
+    const at = shownAt(v ? v.currentTime : middle);
+    setView((x) => ({ ...x, yaw: pathAngle(at.yaw, true), pitch: pathAngle(at.pitch), roll: pathAngle(at.roll, true) }));
+    setPath(null);
+    setFollowed(null);
+    boxes.current = [];
+  };
 
   const render = async () => {
     setSending(true);
     setError("");
-    const aimed = roundView(view);
+    const kept = aimed();
     const r = await fetch(`/api/projects/${encodeURIComponent(projectId)}/renders360`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -686,13 +888,14 @@ export function AimDialog({
         start: begin,
         end,
         size: SIZES[orientation][quality],
-        view: aimed,
+        view: kept,
+        ...(path ? { path: pathFor(path, { start: begin, end }) } : {}),
       }),
     }).catch(() => null);
     const body = r ? ((await r.json().catch(() => ({}))) as { id?: string; status?: string; error?: string; detail?: string }) : {};
     setSending(false);
     if (!r?.ok || !body.id) return setError(body.detail ?? "The render couldn't be started. Try again.");
-    onStarted({ id: body.id, view: aimed });
+    onStarted({ id: body.id, view: kept, path });
   };
 
   return (
@@ -712,12 +915,12 @@ export function AimDialog({
             Cancel
           </button>
           {onAimed && (
-            <button className={renderable ? btnSecondary : btnPrimary} disabled={!ready || unpainted || sending} onClick={() => onAimed(roundView(view))} data-autofocus={renderable ? undefined : true}>
+            <button className={renderable ? btnSecondary : btnPrimary} disabled={!ready || unpainted || sending || busy} onClick={() => onAimed(aimed(), path)} data-autofocus={renderable ? undefined : true}>
               Save aim
             </button>
           )}
           {renderable && (
-            <button className={btnPrimary} disabled={!ready || unpainted || sending} onClick={() => void render()} data-autofocus>
+            <button className={btnPrimary} disabled={!ready || unpainted || sending || busy} onClick={() => void render()} data-autofocus>
               {sending && <Loader2 className="w-4 h-4 animate-spin" />} {onAimed ? "Save and render" : "Render"}
             </button>
           )}
@@ -754,8 +957,12 @@ export function AimDialog({
                 <canvas
                   ref={main}
                   tabIndex={0}
-                  aria-label="What the render will show. Drag to look around, click a spot to turn to it, scroll to zoom. Arrow keys turn, plus and minus zoom."
-                  className="block rounded-sm bg-black cursor-grab active:cursor-grabbing touch-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                  aria-label={
+                    following.stage === "picking"
+                      ? "What the render will show. Click who to follow, or press Enter to follow what is in the middle."
+                      : "What the render will show. Drag to look around, click a spot to turn to it, scroll to zoom. Arrow keys turn, plus and minus zoom."
+                  }
+                  className={`block rounded-sm bg-black ${following.stage === "picking" ? "cursor-crosshair" : steering ? "cursor-default" : "cursor-grab active:cursor-grabbing"} touch-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring`}
                   style={portrait ? { height: "min(440px, 58vh)", aspectRatio: "9 / 16" } : { width: "100%", aspectRatio: "16 / 9" }}
                   onPointerDown={onPress}
                   onPointerMove={onMove}
@@ -763,13 +970,21 @@ export function AimDialog({
                   onPointerCancel={onRelease}
                   onKeyDown={onKey}
                 />
+                {steering && (
+                  <div
+                    ref={boxEl}
+                    aria-hidden
+                    className="pointer-events-none absolute rounded-md border-2 border-dashed"
+                    style={{ display: "none", borderColor: FOLLOWED, backgroundColor: `${FOLLOWED}26` }}
+                  />
+                )}
                 {moment !== "unavailable" && (
                   <div className="absolute left-2 bottom-2 flex items-center gap-1 rounded-sm bg-black/60 py-0.5 pl-0.5 pr-2 text-fine text-white tabular-nums">
                     <button
                       type="button"
                       className="p-1 rounded-sm hover:bg-white/15 disabled:opacity-60"
                       aria-label={moment === "playing" ? "Pause the moment" : "Play the moment"}
-                      disabled={moment === "loading"}
+                      disabled={moment === "loading" || following.stage === "following"}
                       onClick={togglePlay}
                     >
                       {moment === "loading" ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : moment === "playing" ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
@@ -779,21 +994,26 @@ export function AimDialog({
                 )}
               </div>
               <p className="mt-1 text-fine text-faint" style={portrait ? { maxWidth: "calc(min(440px, 58vh) * 9 / 16)" } : undefined}>
-                {moment === "unavailable"
+                {following.stage === "picking"
+                  ? "Click who to follow. Pause first on a frame where they are clear."
+                  : steering
+                  ? "The view follows the path here. Scroll to zoom."
+                  : moment === "unavailable"
                   ? "The moment couldn't be played here, so this is one frame from its middle. Drag to look around, click a spot to turn to it."
                   : "Drag to look around, click a spot to turn to it, scroll to zoom."}
               </p>
             </div>
             <div className={portrait ? "flex-1 min-w-0 space-y-4" : "flex gap-5 items-start"}>
               <div className={portrait ? "" : "w-[240px] shrink-0"}>
-                <p className="text-fine text-muted mb-1">All around the camera. Tap to aim.</p>
+                <p className="text-fine text-muted mb-1">{steering ? "All around the camera, with the path." : "All around the camera. Tap to aim."}</p>
                 <div className="relative">
                   <canvas
                     ref={map}
-                    aria-label="Map of everything around the camera, with the frame outlined: tap to aim"
-                    className="block w-full rounded-sm bg-black cursor-crosshair touch-none"
+                    aria-label={steering ? "Map of everything around the camera, with the path the view follows" : "Map of everything around the camera, with the frame outlined: tap to aim"}
+                    className={`block w-full rounded-sm bg-black ${steering ? "" : "cursor-crosshair"} touch-none`}
                     style={{ aspectRatio: "2 / 1" }}
                     onPointerDown={(e) => {
+                      if (steering) return;
                       e.currentTarget.setPointerCapture(e.pointerId);
                       mapPress.current = { x: e.clientX, y: e.clientY, moved: false };
                       turnTo(mapSpot(e));
@@ -811,7 +1031,14 @@ export function AimDialog({
                     onPointerCancel={() => (mapPress.current = null)}
                   />
                   <svg aria-hidden className="pointer-events-none absolute inset-0 h-full w-full" viewBox="0 0 1 1" preserveAspectRatio="none">
-                    {outline.map((line, i) => (
+                    {trail.map((line, i) => (
+                      <g key={`t${i}`}>
+                        <polyline points={line.map((p) => `${p.x},${p.y}`).join(" ")} fill="none" stroke="black" strokeOpacity={0.5} strokeWidth={3} vectorEffect="non-scaling-stroke" />
+                        <polyline points={line.map((p) => `${p.x},${p.y}`).join(" ")} fill="none" stroke={FOLLOWED} strokeWidth={1.5} vectorEffect="non-scaling-stroke" />
+                      </g>
+                    ))}
+                    {steering && <circle ref={mapDot} r={0.012} fill="white" stroke="black" strokeWidth={1} vectorEffect="non-scaling-stroke" />}
+                    {!steering && outline.map((line, i) => (
                       <g key={i}>
                         <polyline points={line.map((p) => `${p.x},${p.y}`).join(" ")} fill="none" stroke="black" strokeOpacity={0.5} strokeWidth={3} vectorEffect="non-scaling-stroke" />
                         <polyline points={line.map((p) => `${p.x},${p.y}`).join(" ")} fill="none" stroke="white" strokeWidth={1.5} vectorEffect="non-scaling-stroke" />
@@ -867,8 +1094,8 @@ export function AimDialog({
                 <div className="text-fine text-muted">
                   <div className="flex h-5 items-center justify-between">
                     <label htmlFor={tiltId}>Tilt · {Math.round(view.roll)}°</label>
-                    {view.roll !== 0 && (
-                      <button className="inline-flex items-center gap-1 hover:text-foreground" onClick={() => setView((v) => ({ ...v, roll: 0 }))}>
+                    {view.roll !== 0 && !steering && (
+                      <button className="inline-flex items-center gap-1 hover:text-foreground" onClick={() => tilt(0)}>
                         <RotateCcw className="w-3 h-3" /> Straighten
                       </button>
                     )}
@@ -881,10 +1108,71 @@ export function AimDialog({
                     max={180}
                     step={1}
                     value={view.roll}
-                    onChange={(e) => setView((v) => ({ ...v, roll: Number(e.target.value) }))}
+                    disabled={following.stage === "following"}
+                    onChange={(e) => tilt(Number(e.target.value))}
                   />
                 </div>
-                <p className="text-fine text-faint">The view holds still on the camera for the whole moment, as aimed here.</p>
+                {canFollow && moment !== "unavailable" ? (
+                  <div className="space-y-2 border-t border-border pt-3 text-fine text-muted">
+                    {following.stage === "following" ? (
+                      <>
+                        <div className="flex items-center justify-between gap-2" role="status">
+                          <span className="inline-flex items-center gap-1.5">
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" /> Following {kindName(following.kind)} · {Math.round((100 * following.done) / Math.max(1, following.total))}%
+                          </span>
+                          <button className={btnSecondary} onClick={() => look.current.stop?.abort()}>
+                            Stop
+                          </button>
+                        </div>
+                        <div className="h-1 overflow-hidden rounded-full bg-surface-sunken" aria-hidden>
+                          <div className="h-full bg-primary" style={{ width: `${(100 * following.done) / Math.max(1, following.total)}%` }} />
+                        </div>
+                      </>
+                    ) : following.stage === "loading" ? (
+                      <p className="inline-flex items-center gap-1.5" role="status">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" /> Loading the detector, about 54 MB the first time…
+                      </p>
+                    ) : following.stage === "picking" ? (
+                      <div className="flex items-center justify-between gap-2" role="status">
+                        <span>{following.whole ? "Click who to follow on the view." : "Click them on the view to follow them again from here."}</span>
+                        <button className={btnSecondary} onClick={() => setFollowing({ stage: "idle" })}>
+                          Back
+                        </button>
+                      </div>
+                    ) : path ? (
+                      <>
+                        <p>
+                          The view follows {followed ? kindName(followed.kind) : "the path"} through the moment, here and in the render.
+                          {followed && followed.lost.length > 0 && (
+                            <>
+                              {" "}
+                              Lost {followed.lost.map((l) => `${clock(l.from)} to ${clock(l.to)}`).join(", ")}: the view held still there. Pause where they are clear again and follow them from there.
+                            </>
+                          )}
+                        </p>
+                        <div className="flex flex-wrap gap-2">
+                          <button className={btnSecondary} onClick={() => void startPicking(false)}>
+                            <Crosshair className="w-3.5 h-3.5" /> Follow again from here
+                          </button>
+                          <button className={btnSecondary} onClick={stopFollowing}>
+                            Hold still instead
+                          </button>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <p>The view holds still on the camera for the whole moment, as aimed here. Or it can follow someone.</p>
+                        <button className={btnSecondary} onClick={() => void startPicking(true)}>
+                          <Crosshair className="w-3.5 h-3.5" /> Follow someone
+                        </button>
+                      </>
+                    )}
+                    {pickNote && <p role="alert" className="text-danger">{pickNote}</p>}
+                    {following.stage === "failed" && <p role="alert" className="text-danger">{following.detail}</p>}
+                  </div>
+                ) : (
+                  <p className="text-fine text-faint">The view holds still on the camera for the whole moment, as aimed here.</p>
+                )}
               </div>
             </div>
           </div>

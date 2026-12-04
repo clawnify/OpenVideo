@@ -8,8 +8,11 @@
 // covers up to 2 minutes, so a longer clip is cut before it is rendered, and
 // each piece keeps the aim. Aiming again without rendering leaves the render
 // behind: the editor shows the new aim, and the export asks for a new render.
+// A clip may also follow someone (`path360`, shared/path360.ts): its view
+// turns along the path, and its render follows the same points.
 
 import type { View } from "./camera360";
+import { pathFor, pathKey, type PathPoint } from "./path360";
 
 /** Seconds rendered either side of the clip, so a trim can move a little without rendering again. */
 export const RENDER_HANDLE = 1;
@@ -55,6 +58,8 @@ export interface RenderedMoment {
   asset_id: string | null;
   /** The aim it was rendered with. */
   view?: View;
+  /** The fingerprint of the path it followed (shared/path360.ts), null when it held its aim. */
+  path_key?: string | null;
 }
 
 interface Clip {
@@ -65,6 +70,7 @@ interface Clip {
   duration?: number;
   render360?: { id: string };
   view360?: View;
+  path360?: PathPoint[];
 }
 
 /**
@@ -92,10 +98,12 @@ export function momentFor(trimStart: number, dur: number, previewDur?: number): 
 }
 
 /** Whether a render of the preview from `r.start` to `r.end` still holds a clip, or why not. */
-export function renderState(el: Pick<Clip, "trimStart" | "duration" | "view360">, r: RenderedMoment | undefined): "done" | NotRendered {
+export function renderState(el: Pick<Clip, "trimStart" | "duration" | "view360" | "path360">, r: RenderedMoment | undefined): "done" | NotRendered {
   if (!r) return "missing";
   // Clips rendered before they kept an aim of their own have the render's.
   if (el.view360 && r.view && !sameView(el.view360, r.view)) return "aimed";
+  // Followed since, followed again, or no longer followed: the points its render would be sent now aren't the ones it was.
+  if ((el.path360?.length ? pathKey(pathFor(el.path360, r)) : null) !== (r.path_key ?? null)) return "aimed";
   if (r.status === "failed") return "failed";
   // Measured against the clip as it is now: a trim past the render needs a new one.
   const from = el.trimStart ?? 0;
@@ -130,7 +138,7 @@ export function withRenders<E extends { main: { elements: Clip[] } }>(
       return el;
     }
     changed = true;
-    const { render360: _, trimEnd: __, view360: ___, ...rest } = el;
+    const { render360: _, trimEnd: __, view360: ___, path360: ____, ...rest } = el;
     return { ...rest, src: `asset:${r!.asset_id}`, trimStart: round(Math.max(0, (el.trimStart ?? 0) - r!.start)) };
   });
   return { edl: changed ? { ...edl, main: { ...edl.main, elements } } : edl, notRendered };
@@ -155,12 +163,12 @@ export function notRenderedLine(i: number, why: NotRendered): string {
   }
 }
 
-/** The cut without any clip's aim: once each 360 clip plays from its render, the aim is the editor's alone. */
+/** The cut without any clip's aim or path: once each 360 clip plays from its render, they are the editor's alone. */
 export function withoutAims<E extends { main: { elements: Clip[] } }>(edl: E): E {
-  if (!edl.main.elements.some((el) => el.view360)) return edl;
+  if (!edl.main.elements.some((el) => el.view360 || el.path360)) return edl;
   const elements = edl.main.elements.map((el) => {
-    if (!el.view360) return el;
-    const { view360: _, ...rest } = el;
+    if (!el.view360 && !el.path360) return el;
+    const { view360: _, path360: __, ...rest } = el;
     return rest;
   });
   return { ...edl, main: { ...edl.main, elements } };
