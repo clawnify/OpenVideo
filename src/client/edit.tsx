@@ -7739,7 +7739,8 @@ function TimelinePanel({
                     style={{ left: el.startTime * zoom, width: w }}
                     title={a?.name}
                   >
-                    {a && <Waveform url={assetUrl(a)} width={Math.round(w)} height={rowH - 8} />}
+                    {/* Not for footage on the media service: the waveform reads its whole file, which runs to gigabytes. */}
+                    {a && !a.media_uid && <Waveform url={assetUrl(a)} width={Math.round(w)} height={rowH - 8} />}
                     <FadeRamps fadeIn={el.fadeIn} fadeOut={el.fadeOut} heard={heardFor(el.startTime, dur, total)} zoom={zoom} height={rowH - 8} />
                     <div onPointerDown={floatDrag("aud", ti, i, "resize")} className="absolute right-0 top-0 bottom-0 w-2 cursor-ew-resize" />
                   </div>
