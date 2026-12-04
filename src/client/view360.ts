@@ -19,6 +19,12 @@ export interface Painter {
   density: number;
   /** What the last draw put on the canvas, RGBA, bottom row first. Read it before the page paints. */
   read?(): Uint8Array;
+  /**
+   * Whether the graphics card took the canvas's context back (its process
+   * restarted, or the browser needed the memory). It never comes back to the
+   * same canvas, and the browser paints the canvas as broken: draw on a new one.
+   */
+  lost?(): boolean;
 }
 
 // Each lens's picture fades into the other's over this many degrees either side of the seam.
@@ -160,8 +166,9 @@ export function glPainter(canvas: HTMLCanvasElement): Painter | null {
       return px;
     },
     destroy() {
-      gl.getExtension("WEBGL_lose_context")?.loseContext();
+      if (!gl.isContextLost()) gl.getExtension("WEBGL_lose_context")?.loseContext();
     },
+    lost: () => gl.isContextLost(),
   };
 }
 
