@@ -284,6 +284,12 @@ CREATE TABLE IF NOT EXISTS drive_imports (
 CREATE UNIQUE INDEX IF NOT EXISTS drive_imports_active_file ON drive_imports(file_id)
   WHERE state IN ('queued', 'uploading', 'processing', 'cancelling');
 CREATE INDEX IF NOT EXISTS drive_imports_due ON drive_imports(state, next_step_at);
+-- An import that brings a library video's file in again from Drive, in place
+-- (POST /api/assets/:id/reimport): `replaces` is the video it lands under,
+-- keeping that video's id so every timeline still finds it. `replaced_uid` is
+-- the file it took out, kept until the media service has deleted it.
+ALTER TABLE drive_imports ADD COLUMN replaces TEXT;
+ALTER TABLE drive_imports ADD COLUMN replaced_uid TEXT;
 
 -- Project footage can reference an existing library video without owning it.
 -- drive_file_id retains its legacy name: a real Drive ID for drive sources,

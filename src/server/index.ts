@@ -46,7 +46,7 @@ import {
   walkDriveFolder,
   withinFolder,
 } from "./drive";
-import { createImport, listImports, readImport, importView, cancelImport, retryImport, stepImport, ImportError } from "./drive-imports";
+import { asVideo, createImport, dropReplaced, listImports, readImport, importView, cancelImport, retryImport, stepImport, ImportError, type ImportRow } from "./drive-imports";
 import { CAMERA_ORIGINAL, isCameraOriginal, parseDriveLink, type FolderVideo } from "./drive-link";
 import { addFolderVideos, bookStep, readFolder, removeCopy, stepFootage, type DriveSource, type FolderVia, type StepOutcome } from "./footage";
 import { HIGHLIGHTS_NO_KEY, MAX_WANTED, highlightsPending, rankingDue, stepHighlights, type HighlightKind } from "./highlights";
@@ -219,6 +219,12 @@ const UPLOAD_EXPIRED_HOURS = 7;
  * still working on them.
  */
 async function sweepUploads(env: Bindings): Promise<void> {
+  // Files a library video's import again took out, which the media service
+  // didn't delete then (drive-imports.ts promoteInPlace).
+  const replaced = await query<{ id: string; replaced_uid: string }>(
+    "SELECT id, replaced_uid FROM drive_imports WHERE state = 'ready' AND replaced_uid IS NOT NULL LIMIT 5",
+  );
+  for (const r of replaced) await dropReplaced(env, r.id, r.replaced_uid).catch(() => {});
   const stale = await query<MediaUpload>(
     `SELECT * FROM media_uploads u WHERE created_at < datetime('now', ?)
      AND NOT EXISTS (SELECT 1 FROM drive_imports j WHERE j.upload_uid=u.uid)
@@ -425,7 +431,7 @@ app.post("/api/drive/import", async (c) => {
   }
 
   try {
-    const source = await driveImportSource(c.env, b.fileId);
+    const source = asVideo(await driveImportSource(c.env, b.fileId));
     if (isCameraOriginal(source.name)) return c.json({ error: "camera_original", detail: CAMERA_ORIGINAL }, 422);
     if (source.mimeType.startsWith("video/")) {
       return c.json({ import: await createImport(c.env, new URL(c.req.url).origin, source) }, 202);
@@ -699,6 +705,35 @@ app.patch("/api/assets/:id", async (c) => {
   const row = await get<Asset>("SELECT * FROM assets WHERE id = ?", [c.req.param("id")]);
   if (!row) return c.json({ error: "Not found" }, 404);
   return c.json(row);
+});
+
+// Bring a library video's file in again from the Drive file it came from,
+// under the same video: every timeline and project that names it plays the new
+// file. An Insta360 preview comes in with its picture's timing put right
+// (preview-timing.ts), so one imported before that is corrected this way.
+app.post("/api/assets/:id/reimport", async (c) => {
+  const id = c.req.param("id");
+  const asset = await get<Asset>("SELECT * FROM assets WHERE id = ? AND deleting = 0", [id]);
+  if (!asset) return c.json({ error: "not_found", detail: "This video isn't in the library." }, 404);
+  if (!asset.media_uid) return c.json({ error: "not_supported", detail: "Only a video on the video host can be imported again." }, 422);
+  const from = await get<Pick<ImportRow, "file_id" | "service" | "account">>(
+    `SELECT file_id, service, account FROM drive_imports WHERE asset_id = ? AND state = 'ready'
+     UNION ALL SELECT drive_file_id, NULL, NULL FROM project_footage WHERE asset_id = ? AND source_kind = 'drive' LIMIT 1`,
+    [id, id],
+  );
+  if (!from) return c.json({ error: "not_from_drive", detail: "This video didn't come from Google Drive, so there is nothing to import again." }, 422);
+  const limit = await driveFolder();
+  if (limit && !(await withinFolder(c.env, from.file_id, limit.id))) {
+    return c.json({ error: `that file is outside ${limit.name}` }, 403);
+  }
+  try {
+    const source = asVideo(await driveImportSource(c.env, from.file_id, from.service ? { service: from.service, account: from.account } : undefined));
+    if (!source.mimeType.startsWith("video/")) return c.json({ error: "not_supported", detail: "Its Drive file isn't a video." }, 422);
+    return c.json({ import: await createImport(c.env, new URL(c.req.url).origin, source, id) }, 202);
+  } catch (e) {
+    if (e instanceof ImportError) return c.json({ error: e.code, detail: e.message }, e.code === "queue_unavailable" ? 503 : 422);
+    return c.json({ error: "import_unavailable", detail: "Could not start the import. Check your Drive connection and try again." }, 503);
+  }
 });
 
 app.delete("/api/assets/:id", async (c) => {
