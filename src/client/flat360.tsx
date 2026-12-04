@@ -77,12 +77,24 @@ export function FlatView360({
   const stillAtRef = useRef(stillAt ?? 0);
   stillAtRef.current = stillAt ?? 0;
   const aspect = shape.width / shape.height;
+  // Bumped when the graphics card takes the canvas's context back: a new canvas is drawn on.
+  const [fresh, setFresh] = useState(0);
 
   useEffect(() => {
     const c = ref.current;
     if (!c) return;
     let dead = false;
     let painter = cardPainter(c);
+    const born = performance.now();
+    let renew = 0;
+    // A lost context never returns to its canvas, which the browser then paints
+    // as broken. Wait a moment before a new one when this one went at once, so a
+    // card that keeps failing isn't asked again on every frame.
+    const onLost = () => {
+      if (dead) return;
+      renew = window.setTimeout(() => setFresh((n) => n + 1), performance.now() - born < 2000 ? 2000 : 0);
+    };
+    c.addEventListener("webglcontextlost", onLost);
     const img = new Image();
     img.src = still;
     let videoOk = !!painter;
@@ -127,12 +139,14 @@ export function FlatView360({
     raf = requestAnimationFrame(tick);
     return () => {
       dead = true;
+      c.removeEventListener("webglcontextlost", onLost);
+      clearTimeout(renew);
       cancelAnimationFrame(raf);
       painter?.destroy();
     };
-  }, [still, aspect]);
+  }, [still, aspect, fresh]);
 
-  return <canvas ref={ref} {...canvas} />;
+  return <canvas key={fresh} ref={ref} {...canvas} />;
 }
 
 // One canvas on the graphics card for every thumbnail: a browser allows only
@@ -161,7 +175,8 @@ export function flatStill(src: string, view: View, portrait: boolean): Promise<s
     const layout = layoutOf(img.naturalWidth, img.naturalHeight);
     if (!layout) return src;
     const turn = line.then(async () => {
-      if (!shared) {
+      // A context the card took back stays lost: a new canvas for it.
+      if (!shared || shared.painter?.lost?.()) {
         const canvas = document.createElement("canvas");
         shared = { canvas, painter: cardPainter(canvas) };
       }
@@ -181,6 +196,11 @@ export function flatStill(src: string, view: View, portrait: boolean): Promise<s
       }
       // Read in the same task as the draw: the card's picture is cleared once it's shown.
       const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.85));
+      // Drawn as the context went: a blank picture, not to be kept. Asked again, it's drawn again.
+      if (painter?.lost?.()) {
+        if (made.get(key) === making) made.delete(key);
+        return null;
+      }
       return blob ? URL.createObjectURL(blob) : null;
     });
     line = turn.catch(() => undefined);

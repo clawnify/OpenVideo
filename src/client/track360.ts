@@ -79,16 +79,18 @@ export function loadFollower(): Promise<Follower> {
 }
 
 async function load(): Promise<Follower> {
-  const canvas = document.createElement("canvas");
-  canvas.width = canvas.height = SIZE;
-  let painter: Painter | null = null;
-  try {
-    painter = glPainter(canvas);
-  } catch {
-    painter = null;
-  }
-  if (!painter?.read) throw new Error("This browser can't draw the 360 view on the graphics card, which following needs.");
-  const draw = painter;
+  const onCard = () => {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = SIZE;
+    try {
+      return glPainter(canvas);
+    } catch {
+      return null;
+    }
+  };
+  const first = onCard();
+  if (!first?.read) throw new Error("This browser can't draw the 360 view on the graphics card, which following needs.");
+  let draw: Painter = first;
   const runtime = new URL(TRACK_FILES.runtime, location.href);
   // The bundle carries its own loader and finds its .wasm beside itself.
   const ort = (await import(/* @vite-ignore */ runtime.href)) as Ort;
@@ -111,6 +113,12 @@ async function load(): Promise<Follower> {
   return {
     runsOn,
     async look(video, layout, aim) {
+      // A context the card took back stays lost, and reads as black: a new canvas for it.
+      if (draw.lost?.()) {
+        const next = onCard();
+        if (!next?.read) throw new Error("The graphics card stopped drawing the 360 view, which following needs. Reload the page and try again.");
+        draw = next;
+      }
       if (!draw.draw(video, layout, { ...aim, fov: FOV })) throw new Error("This video's frames can't be read here, so it can't be followed.");
       const px = draw.read!();
       // Rows come bottom first; the detector wants them top first, each colour apart, normalised as it was trained.

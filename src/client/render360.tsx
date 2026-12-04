@@ -400,6 +400,8 @@ export function AimDialog({
   // Whether the graphics card draws the view. Without it the view is drawn
   // from one still frame, so the moment isn't loaded at all.
   const [onCard, setOnCard] = useState<boolean | null>(null);
+  // Bumped when the card takes the canvases' contexts back: both are drawn on anew.
+  const [fresh, setFresh] = useState(0);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
   // Following someone: the path once followed, what is happening now, and
@@ -579,6 +581,17 @@ export function AimDialog({
       return;
     }
     const [a, b] = [big, small];
+    // A lost context never returns to its canvas, which the browser then paints
+    // as broken: new canvases, after a moment when these went at once.
+    const born = performance.now();
+    let renew = 0, gone = false;
+    const onLost = () => {
+      if (gone) return;
+      gone = true;
+      renew = window.setTimeout(() => setFresh((n) => n + 1), performance.now() - born < 2000 ? 2000 : 0);
+    };
+    mc.addEventListener("webglcontextlost", onLost);
+    pc.addEventListener("webglcontextlost", onLost);
     const fit = (c: HTMLCanvasElement, density: number) => {
       const w = Math.max(1, Math.round(c.clientWidth * density)), ht = Math.max(1, Math.round(c.clientHeight * density));
       if (c.width === w && c.height === ht) return false;
@@ -630,13 +643,17 @@ export function AimDialog({
     };
     raf = requestAnimationFrame(tick);
     return () => {
+      gone = true;
+      mc.removeEventListener("webglcontextlost", onLost);
+      pc.removeEventListener("webglcontextlost", onLost);
+      clearTimeout(renew);
       cancelAnimationFrame(raf);
       a.destroy();
       b.destroy();
     };
     // shownAt reads refs only.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ready, end, begin, middle]);
+  }, [ready, end, begin, middle, fresh]);
 
   // Stop following when the dialog closes.
   useEffect(() => () => look.current.stop?.abort(), []);
@@ -671,7 +688,7 @@ export function AimDialog({
     };
     c.addEventListener("wheel", onWheel, { passive: false });
     return () => c.removeEventListener("wheel", onWheel);
-  }, [ready]);
+  }, [ready, fresh]);
 
   const onPress = (e: React.PointerEvent<HTMLCanvasElement>) => {
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -955,6 +972,7 @@ export function AimDialog({
             <div className={portrait ? "shrink-0" : ""}>
               <div className="relative">
                 <canvas
+                  key={fresh}
                   ref={main}
                   tabIndex={0}
                   aria-label={
@@ -1008,6 +1026,7 @@ export function AimDialog({
                 <p className="text-fine text-muted mb-1">{steering ? "All around the camera, with the path." : "All around the camera. Tap to aim."}</p>
                 <div className="relative">
                   <canvas
+                    key={fresh}
                     ref={map}
                     aria-label={steering ? "Map of everything around the camera, with the path the view follows" : "Map of everything around the camera, with the frame outlined: tap to aim"}
                     className={`block w-full rounded-sm bg-black ${steering ? "" : "cursor-crosshair"} touch-none`}
