@@ -107,7 +107,7 @@ assert.equal((await request('/api/drive/imports/'+id)).body.state,'processing');
 assert.equal((await callback(id)).status,200);
 assert.equal((await request('/api/drive/imports/'+id)).body.state,'ready');
 assert.equal((await callback(id)).status,200);
-const library=(await request('/api/assets')).body; assert.equal(library.length,1); assert.equal(library[0].size,total);
+const library=(await request('/api/assets')).body; assert.equal(library.length,1); assert.equal(library[0].size,total); assert.equal(library[0].duration,1506);
 assert.deepEqual(patches,[200*1024*1024,1024*1024]); assert.equal(actions,0);
 assert.ok(!JSON.stringify((await request('/api/drive/imports')).body).includes('upload.test'));
 assert.equal(db.prepare('SELECT count(*) n FROM media_uploads').get().n,0);
@@ -135,6 +135,7 @@ const lrv = (await request('/api/drive/import','POST',{fileId:'private_lrv_12345
 await settle(lrv);
 const lrvAsset = (await request('/api/assets')).body.find(a => a.name === driveName);
 corrected(lrvAsset.media_uid);
+assert.equal(lrvAsset.duration, 8, "the media service's length, not Drive's of the file as the camera wrote it");
 
 // One imported before that is put right in place: its file comes in again from
 // Drive under the same library video, which keeps its id, so timelines still
@@ -154,6 +155,7 @@ const swapped = db.prepare("SELECT * FROM assets WHERE id = 'old_lrv'").get();
 assert.notEqual(swapped.media_uid, 'old_uid');
 assert.equal(swapped.key, 'media/' + swapped.media_uid);
 corrected(swapped.media_uid);
+assert.equal(swapped.duration, 8, "the media service's length of the new file");
 assert.deepEqual([swapped.proxy_key, swapped.service_key, swapped.service_key_expires_at, swapped.transcript], [null, null, null, 'kept'], 'made again from the new file, its transcript kept');
 assert.ok(r2Deleted.includes('proxies/old.mp4'), 'the old analysis copy is deleted');
 assert.equal((await request('/api/drive/imports/'+again.body.import.id)).body.asset_id, 'old_lrv');

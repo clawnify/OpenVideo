@@ -195,16 +195,19 @@ async function cleanup(env: ImportEnv, row: ImportRow, lease: string) {
 }
 
 /** Idempotent promotion uses the same upload ownership record and unique asset
- * key as browser uploads. Its cancellation predicate is part of the INSERT. */
-async function promote(env: ImportEnv, row: ImportRow, lease: string) {
+ * key as browser uploads. Its cancellation predicate is part of the INSERT.
+ * The length is the media service's, measured on the file it holds: Drive's
+ * was read off the file as it is in Drive, which for a camera preview put
+ * right on the way in is seconds longer than its picture. */
+async function promote(env: ImportEnv, row: ImportRow, lease: string, duration: number | null) {
   await assertLease(row.id, lease);
-  if (row.replaces) return promoteInPlace(env, row, lease);
+  if (row.replaces) return promoteInPlace(env, row, lease, duration);
   await run(
     `INSERT INTO assets (key,name,content_type,size,duration,media_uid)
-     SELECT 'media/' || u.uid,u.name,u.content_type,u.size,u.duration,u.uid
+     SELECT 'media/' || u.uid,u.name,u.content_type,u.size,COALESCE(?,u.duration),u.uid
      FROM media_uploads u JOIN drive_imports j ON j.upload_uid=u.uid
      WHERE j.id=? AND j.lease_token=? AND j.cancel_requested=0 AND j.cleanup_pending=0 AND j.state='processing'
-     ON CONFLICT(key) DO NOTHING`, [row.id, lease],
+     ON CONFLICT(key) DO NOTHING`, [duration, row.id, lease],
   );
   const asset = await get<{ id: string }>("SELECT id FROM assets WHERE media_uid=?", [row.upload_uid]);
   if (!asset) return;
@@ -220,7 +223,7 @@ async function promote(env: ImportEnv, row: ImportRow, lease: string) {
  * and stay. The file it takes out is recorded before the swap and deleted
  * after; one the media service won't delete now goes on the library's sweep.
  */
-async function promoteInPlace(env: ImportEnv, row: ImportRow, lease: string) {
+async function promoteInPlace(env: ImportEnv, row: ImportRow, lease: string, duration: number | null) {
   const upload = await get<{ uid: string; content_type: string; size: number; duration: number | null }>(
     "SELECT uid, content_type, size, duration FROM media_uploads WHERE uid = ?", [row.upload_uid]);
   if (!upload) return;
@@ -230,11 +233,11 @@ async function promoteInPlace(env: ImportEnv, row: ImportRow, lease: string) {
   if (!replaced) throw new ImportError("video_removed");
   const old = await get<{ proxy_key: string | null }>("SELECT proxy_key FROM assets WHERE id = ?", [row.replaces]);
   const swapped = await run(
-    `UPDATE assets SET key = ?, media_uid = ?, content_type = ?, size = ?, duration = COALESCE(?, duration),
+    `UPDATE assets SET key = ?, media_uid = ?, content_type = ?, size = ?, duration = COALESCE(?, ?, duration),
        service_key = NULL, service_key_expires_at = NULL, proxy_key = NULL
      WHERE id = ? AND media_uid = ? AND deleting = 0 AND EXISTS (SELECT 1 FROM drive_imports
        WHERE id = ? AND lease_token = ? AND cancel_requested = 0 AND cleanup_pending = 0 AND state = 'processing')`,
-    [`media/${upload.uid}`, upload.uid, upload.content_type, upload.size, upload.duration, row.replaces, replaced, row.id, lease],
+    [`media/${upload.uid}`, upload.uid, upload.content_type, upload.size, duration, upload.duration, row.replaces, replaced, row.id, lease],
   );
   if (!swapped.changes) {
     const now = await get<{ media_uid: string | null; deleting: number }>("SELECT media_uid, deleting FROM assets WHERE id = ?", [row.replaces]);
@@ -292,7 +295,7 @@ export async function stepImport(env: ImportEnv, origin: string, id: string) {
           if (state.failure.error === "not_found") throw new ImportError("media_failed");
           throw new ImportError("transfer_failed");
         }
-        if (state.media.ready) await promote(env, row, lease);
+        if (state.media.ready) await promote(env, row, lease, state.media.duration ?? null);
         else if (state.media.state === "error" || state.media.error) throw new ImportError("media_failed");
         else if (Date.now() - Date.parse(row.created_at.replace(" ", "T") + "Z") > 24 * 3600_000) throw new ImportError("media_failed");
       } else {
