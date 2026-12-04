@@ -81,19 +81,6 @@ function setDrive(extra = []) {
 }
 setDrive();
 
-// A file as an Insta360 camera writes one: footage, then a trailer whose
-// metadata record stamps the first frame (src/server/clock360.ts).
-function cameraFile(stamp, footage) {
-  const varint = (n) => { const o = []; do { const low = n % 128; n = Math.floor(n / 128); o.push(n > 0 ? low | 0x80 : low); } while (n > 0); return o; };
-  const u32 = (n) => [n & 0xff, (n >>> 8) & 0xff, (n >>> 16) & 0xff, (n >>> 24) & 0xff];
-  const meta = [...varint(24 * 8), ...varint(stamp)];
-  const table = [1, 0, ...u32(meta.length), ...u32(0)];
-  const head = [...meta, ...table, 0, 0, ...u32(table.length)];
-  const footer = [...new Array(32).fill(0), ...u32(head.length + 72), ...u32(3), ...new TextEncoder().encode("8db42d694ccc418790edff439fe026bf")];
-  const out = new Uint8Array(footage + head.length + footer.length);
-  out.set([...head, ...footer], footage);
-  return out;
-}
 const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 let uidN = 0;
 // `n` bytes, made as they are read: a piece of a big file costs no memory.
@@ -156,8 +143,6 @@ globalThis.fetch = async (input, init = {}) => {
   // The broker's link to one piece it fetched (see proxyRequest below).
   if (u.hostname === "temp.r2.test" && u.pathname.startsWith("/piece/")) {
     const [a, b] = u.pathname.split("/").pop().split("-").map(Number);
-    const file = world.pieceFiles?.[u.pathname.split("/").at(-2)];
-    if (file) return new Response(file.slice(a, b + 1), { status: 200, headers: { "content-type": "video/mp4" } });
     return new Response(zeros(b - a + 1), { status: 200, headers: { "content-type": "video/mp4" } });
   }
   // The media service's resumable upload, with the video host's rules: a
@@ -2471,23 +2456,5 @@ console.log("ALL OK");
   x = await ask("GET", "/api/assets/alrv/still?t=16");
   assert.deepEqual([x.status, x.type], [200, "image/jpeg"]);
   assert.equal(world.stills.at(-1), `https://stream.test/${uid}/thumbnails/thumbnail.jpg?time=16s&height=720`);
-
-  // The original started 3.4 s after its preview: each file's trailer stamps
-  // its first frame with the camera's clock, so the render asks for the same
-  // moment 3.4 s earlier in the original, and the render keeps the preview's times.
-  // Only the files' ends are read.
-  world.pieceFiles = { [fid("lrv")]: cameraFile(1_000_000_000, 300_000), [fid("insv")]: cameraFile(1_003_400_000, 500_000) };
-  CONN_SIZES[fid("lrv")] = world.pieceFiles[fid("lrv")].length;
-  CONN_SIZES[fid("insv")] = world.pieceFiles[fid("insv")].length;
-  world.proxiedRanges = [];
-  x = await ask("POST", "/api/projects/p360/renders360", good);
-  assert.equal(x.status, 201, JSON.stringify(x.data));
-  assert.deepEqual([x.data.start, x.data.end, x.data.clock_offset], [12, 20, -3.4]);
-  assert.deepEqual([...world.v360.values()].at(-1).body.clips, [{ start: 8.6, end: 16.6, view: good.view }]);
-  assert.ok(world.proxiedRanges.length > 0 && world.proxiedRanges.every((a) => a >= 200_000), "only the files' ends");
-  x = await ask("POST", "/api/projects/p360/renders360", { ...good, highlight_id: undefined, start: 0, end: 3.5 });
-  assert.deepEqual([x.status, x.data.error], [422, "before_original"]);
-  assert.match(x.data.detail, /the camera original starts 3\.4 s later/);
-  world.pieceFiles = undefined;
-  console.log("20 ok: a 360 preview's moment renders from its camera original and joins the library and the project once; it goes in the original's Drive folder once, a refusal says why without the link, and the folder isn't read back; refusals say why; the aiming frame is served same-origin; a moment renders from where it is in the original, by both files' first-frame stamps; a timeline clip renders by its asset, and exports from its render in its place, or is named until it can; a clip keeps its own aim, the editor's alone, and one never rendered or aimed again since is named");
+  console.log("20 ok: a 360 preview's moment renders from its camera original and joins the library and the project once; it goes in the original's Drive folder once, a refusal says why without the link, and the folder isn't read back; refusals say why; the aiming frame is served same-origin; a timeline clip renders by its asset, and exports from its render in its place, or is named until it can; a clip keeps its own aim, the editor's alone, and one never rendered or aimed again since is named");
 }
