@@ -560,3 +560,7 @@ ALTER TABLE renders_360 ADD COLUMN drive_status TEXT;
 ALTER TABLE renders_360 ADD COLUMN drive_file_id TEXT;
 ALTER TABLE renders_360 ADD COLUMN drive_error TEXT;
 ALTER TABLE renders_360 ADD COLUMN drive_at INTEGER;
+-- clock_offset: seconds from the preview's time of the moment to the original's, read
+-- from both files' first-frame stamps (src/server/clock360.ts); NULL when unknown.
+-- src_in and src_out stay in the preview's time, as the editor shows them.
+ALTER TABLE renders_360 ADD COLUMN clock_offset REAL;

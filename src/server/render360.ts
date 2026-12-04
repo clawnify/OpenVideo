@@ -3,7 +3,8 @@ import type { ConnectionsEnv } from "@clawnify/connections";
 import { enqueueJob, verifyDelivery, type QueueEnv } from "@clawnify/queue";
 import { ClawnifyServicesError, getVideo360Reframe, startVideo360Reframe } from "@clawnify/services";
 import { get, query, run } from "./db";
-import { driveParent, driveUploadFromLink } from "./drive";
+import { clockOffset, type StampSource } from "./clock360";
+import { driveFilePiece, driveFileSize, driveParent, driveStatus, driveUploadFromLink } from "./drive";
 import { bookStep } from "./footage";
 import { importMedia } from "./media";
 import type { RenderedMoment } from "../shared/render360";
@@ -37,6 +38,7 @@ type Row = {
   job_id: string | null; stage: string | null; error: string | null; asset_id: string | null; created_at: string; updated_at: number;
   drive_status: "waiting" | "uploading" | "done" | "failed" | null; drive_file_id: string | null; drive_error: string | null; drive_at: number | null;
   asset_name?: string | null;
+  clock_offset: number | null;
 };
 
 const sdk = (e: Env) => ({ CLAWNIFY_TOKEN: e.CLAWNIFY_TOKEN!, CLAWNIFY_SERVICES_URL: e.SERVICES_URL });
@@ -44,7 +46,7 @@ const out = (r: Row) => ({
   id: r.id, footage_id: r.footage_id, highlight_id: r.highlight_id, start: r.src_in, end: r.src_out,
   view: JSON.parse(r.view), size: `${r.width}x${r.height}`, status: r.status, stage: r.stage, error: r.error,
   asset_id: r.asset_id, asset_name: r.asset_name ?? null, created_at: r.created_at,
-  drive_status: r.drive_status, drive_error: r.drive_error,
+  drive_status: r.drive_status, drive_error: r.drive_error, clock_offset: r.clock_offset ?? null,
   drive_url: r.drive_file_id ? `https://drive.google.com/file/d/${encodeURIComponent(r.drive_file_id)}/view` : null,
 });
 const mmss = (t: number) => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, "0")}`;
@@ -59,13 +61,13 @@ export function takeOf(name: string): string | null {
   return m ? `${m[1]}_${m[2]}` : null;
 }
 
-type Original = { preview: { id: string; name: string }; original: { drive_file_id: string; name: string } };
+type Original = { preview: { id: string; name: string; drive_file_id: string }; original: { drive_file_id: string; name: string } };
 type Refusal = { code: 404 | 422; body: { error: string; detail: string } };
 
 /** The camera original beside a preview clip of the project: same folder, same take. */
 async function cameraOriginal(projectId: string, footageId: string): Promise<Original | Refusal> {
-  const clip = await get<{ id: string; name: string; folder: string; source_kind: string }>(
-    "SELECT id, name, folder, source_kind FROM project_footage WHERE id = ? AND project_id = ? AND status != 'removed'",
+  const clip = await get<{ id: string; name: string; folder: string; source_kind: string; drive_file_id: string }>(
+    "SELECT id, name, folder, source_kind, drive_file_id FROM project_footage WHERE id = ? AND project_id = ? AND status != 'removed'",
     [footageId, projectId],
   );
   if (!clip) return { code: 404, body: { error: "not_found", detail: "This clip is no longer in the project." } };
@@ -82,7 +84,41 @@ async function cameraOriginal(projectId: string, footageId: string): Promise<Ori
   if (!original) {
     return { code: 404, body: { error: "no_camera_original", detail: `The camera original of ${clip.name} (a VID_…${take.slice(-3)}.insv file) isn't in the same Drive folder.` } };
   }
-  return { preview: { id: clip.id, name: clip.name }, original };
+  return { preview: { id: clip.id, name: clip.name, drive_file_id: clip.drive_file_id }, original };
+}
+
+/**
+ * Seconds from a time in the preview to the same moment in the original
+ * (src/server/clock360.ts), read from the end of both files in Drive. Null when
+ * either file carries no stamp or Drive didn't answer: then the render goes by
+ * the preview's numbers, as renders did before.
+ */
+async function originalOffset(env: Env, previewFileId: string, originalFileId: string): Promise<number | null> {
+  const status = await driveStatus(env).catch(() => null);
+  if (!status?.service) return null;
+  const service = status.service;
+  const signal = AbortSignal.timeout(30_000);
+  const source = async (fileId: string): Promise<StampSource | null> => {
+    const size = await driveFileSize(env, service, fileId);
+    return size ? {
+      size,
+      read: async (start, end) => {
+        const res = await driveFilePiece(env, service, fileId, start, end, signal);
+        // Anything but the range asked for (a whole 40 GB file, say) is left unread.
+        if (res?.status !== 206) {
+          await res?.body?.cancel().catch(() => {});
+          return null;
+        }
+        return new Uint8Array(await res.arrayBuffer());
+      },
+    } : null;
+  };
+  try {
+    const [preview, original] = await Promise.all([source(previewFileId), source(originalFileId)]);
+    return preview && original ? await clockOffset(preview, original) : null;
+  } catch {
+    return null;
+  }
 }
 
 /** A number within [lo, hi], or undefined. */
@@ -150,18 +186,24 @@ renders360.post("/api/projects/:id/renders360", async (c) => {
   if (typeof b.highlight_id === "string" && !(await get("SELECT 1 FROM footage_highlights WHERE id = ? AND project_id = ? AND footage_id = ?", [b.highlight_id, id, b.footage_id]))) {
     return c.json({ error: "not_found", detail: "This highlight is no longer in the clip." }, 404);
   }
+  // The original starts a few seconds off its preview: render the moment picked, not the same numbers.
+  const offset = await originalOffset(c.env, found.preview.drive_file_id, found.original.drive_file_id);
+  const from = Math.max(0, start + (offset ?? 0)), to = end + (offset ?? 0);
+  if (to - from < 0.5) {
+    return c.json({ error: "before_original", detail: `This moment is only in the preview: the camera original starts ${Math.abs(offset ?? 0).toFixed(1)} s later.` }, 422);
+  }
   const [width, height] = size.split("x").map(Number);
   const rid = crypto.randomUUID(), attempt = crypto.randomUUID();
   await run(
-    `INSERT INTO renders_360 (id, project_id, footage_id, highlight_id, camera_file_id, src_in, src_out, view, width, height, status, attempt, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'starting', ?, ?)`,
-    [rid, id, b.footage_id, (b.highlight_id as string | undefined) ?? null, found.original.drive_file_id, start, end, JSON.stringify(view), width, height, attempt, Date.now()],
+    `INSERT INTO renders_360 (id, project_id, footage_id, highlight_id, camera_file_id, src_in, src_out, view, width, height, status, attempt, updated_at, clock_offset)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'starting', ?, ?, ?)`,
+    [rid, id, b.footage_id, (b.highlight_id as string | undefined) ?? null, found.original.drive_file_id, start, end, JSON.stringify(view), width, height, attempt, Date.now(), offset],
   );
   try {
     const job = await startVideo360Reframe(sdk(c.env), {
       source: { drive: { fileId: found.original.drive_file_id } },
       size,
-      clips: [{ start, end, view: view as { yaw: number; pitch: number; roll: number; fov: number } }],
+      clips: [{ start: from, end: to, view: view as { yaw: number; pitch: number; roll: number; fov: number } }],
     });
     await run("UPDATE renders_360 SET status = 'running', job_id = ?, stage = 'Waiting for a render server', updated_at = ? WHERE id = ? AND attempt = ?", [job.job_id, Date.now(), rid, attempt]);
   } catch (e) {
