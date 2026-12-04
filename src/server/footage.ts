@@ -32,6 +32,8 @@ import {
   sharedLinkReader,
   type PieceReader,
 } from "./relay";
+import { fixedReader, previewFix, readThrough, UNREADABLE, type PreviewFix } from "./preview-timing";
+import { isInsta360Preview } from "../shared/render360";
 
 const DEFAULT_SERVICES_URL = "https://services.clawnify.com";
 
@@ -825,10 +827,11 @@ async function openRelay(
   cfg: MediaConfig,
   r: WorkRow,
   via: Via,
+  fixedSize?: number,
 ): Promise<true | { orgWide: boolean; detail: string } | null> {
   const drive = via.drive;
-  let size: number | null = null;
-  if (via.link(r)) {
+  let size: number | null = fixedSize ?? null;
+  if (size === null && via.link(r)) {
     size = await rangedSize(r.drive_file_id);
     if (size === null) await via.hold();
   }
@@ -856,24 +859,21 @@ async function openRelay(
  */
 async function relayClip(cfg: MediaConfig, r: WorkRow, until: number, via: Via): Promise<void> {
   const uid = r.upload_uid!;
-  const drive = via.drive;
   const expiring = r.upload_expires !== null && Date.parse(r.upload_expires) - Date.now() < RELAY_EXPIRY_MARGIN_MS;
-  const readers: PieceReader[] = [];
+  // A preview put right on the way is read for its fix again: the same file
+  // gives the same one. When Drive doesn't answer, the next delivery asks
+  // again; an upload that runs out first starts again, waiting on Drive.
+  const preview = expiring ? null : await previewFixOf(r, via);
+  if (preview === UNREADABLE) return;
+  const fix = preview?.fix ?? null;
+  // The file changed in Drive since its upload was opened: it starts again.
+  const changed = !!preview && (fix ? fix.size : preview.size) !== r.upload_size;
   let linkRefused = false;
-  if (via.link(r)) {
-    const viaLink = sharedLinkReader(r.drive_file_id);
-    readers.push(async (start, end, signal) => {
-      const res = await viaLink(start, end, signal);
-      if (res && pieceVerdict(res.status, res.headers.get("content-type"), res.headers.get("content-range"), { start, end }, r.upload_size!) === "refused") {
-        linkRefused = true;
-      }
-      return res;
-    });
-  }
-  if (drive?.piece) readers.push((start, end, signal) => drive.piece!(r.drive_file_id, start, end, signal));
+  const fromDrive = pieceReaders(r, via, preview?.size ?? r.upload_size!, () => (linkRefused = true));
+  const readers = fix && preview ? fromDrive.map((read) => fixedReader(read, fix, preview.size)) : fromDrive;
   // Picked in Drive, with the connection gone: it keeps its upload and waits.
   if (readers.length === 0) return;
-  const result = expiring
+  const result = expiring || changed
     ? ({ state: "gone" } as const)
     : await relayPieces({ url: r.upload_url!, size: r.upload_size! }, readers, until, async (received) => {
         await setRow(r.id, { upload_done: received });
@@ -904,6 +904,40 @@ async function relayClip(cfg: MediaConfig, r: WorkRow, until: number, via: Via):
     await setRow(r.id, { status: "waiting", drive_tries: tries });
     Object.assign(r, { status: "waiting", drive_tries: tries });
   }
+}
+
+/**
+ * Where a clip's pieces come from: its shared link when it may use it, then
+ * the org's Drive connection. `refused` hears the link turn a piece of the
+ * `size`-byte file down.
+ */
+function pieceReaders(r: WorkRow, via: Via, size: number, refused: () => void): PieceReader[] {
+  const readers: PieceReader[] = [];
+  if (via.link(r)) {
+    const viaLink = sharedLinkReader(r.drive_file_id);
+    readers.push(async (start, end, signal) => {
+      const res = await viaLink(start, end, signal);
+      if (res && pieceVerdict(res.status, res.headers.get("content-type"), res.headers.get("content-range"), { start, end }, size) === "refused") refused();
+      return res;
+    });
+  }
+  const drive = via.drive;
+  if (drive?.piece) readers.push((start, end, signal) => drive.piece!(r.drive_file_id, start, end, signal));
+  return readers;
+}
+
+/**
+ * An Insta360 preview's fix (src/server/preview-timing.ts) and the file's size
+ * in Drive, read through the clip's own readers. Null for any other clip.
+ * UNREADABLE when Drive didn't give the preview's size or the bytes the fix
+ * reads: whether it needs the fix is unknown, so it isn't imported as it is.
+ */
+async function previewFixOf(r: WorkRow, via: Via): Promise<{ fix: PreviewFix | null; size: number } | typeof UNREADABLE | null> {
+  if (!isInsta360Preview(r.name)) return null;
+  const size = (via.link(r) ? await rangedSize(r.drive_file_id) : null) ?? (via.drive?.size ? await via.drive.size(r.drive_file_id) : null);
+  if (!size) return UNREADABLE;
+  const fix = await previewFix({ size, read: readThrough(pieceReaders(r, via, size, () => {}), size) });
+  return fix === UNREADABLE ? fix : { fix, size };
 }
 
 /** The last piece is in: the upload is the clip's video, imported like any other. */
@@ -941,6 +975,11 @@ async function startImport(
   // Already coming in a piece at a time, back from a wait on Drive: it
   // carries on from where its upload got to, on the next delivery.
   if (r.upload_uid) return true;
+  // An Insta360 preview whose picture runs behind its sound comes in a piece
+  // at a time, its index put right on the way, whatever its size.
+  const preview = await previewFixOf(r, via);
+  if (preview === UNREADABLE) return { orgWide: false, detail: DRIVE_QUOTA, driveLimit: true };
+  if (preview?.fix) return (await openRelay(cfg, r, via, preview.fix.size)) ?? { orgWide: false, detail: DRIVE_QUOTA, driveLimit: true };
   // Through the org's connection first. A file it can't hand over (over the
   // 250 MB one answer through it carries) comes by the original's shared link,
   // with its waits. Not by a copy in the connected account: Drive answers a

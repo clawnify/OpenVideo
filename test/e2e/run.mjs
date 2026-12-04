@@ -6,6 +6,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
+import { cameraFile, pictureRuns, stamps } from "../camera-file.mjs";
 
 const [bundlePath, schemaPath] = process.argv.slice(2);
 let n = 0;
@@ -114,6 +115,16 @@ globalThis.fetch = async (input, init = {}) => {
     const range = new Headers(init.headers ?? {}).get("range");
     const ranged = range !== null;
     const id = u.searchParams.get("id");
+    // A camera's file, served byte for byte; Drive refuses pieces from `refuseFrom` on.
+    const cam = world.camera?.[id];
+    if (cam) {
+      if (!ranged) return new Response("x".repeat(64), { status: 200, headers: { "content-type": "video/mp4", "content-length": String(cam.bytes.length) } });
+      const [, a, b] = /^bytes=(\d+)-(\d+)$/.exec(range);
+      const start = Number(a);
+      const end = Math.min(Number(b), cam.bytes.length - 1);
+      if (cam.refuseFrom !== undefined && end >= cam.refuseFrom) return quotaPage();
+      return new Response(cam.bytes.slice(start, end + 1), { status: 206, headers: { "content-type": "video/mp4", "content-range": `bytes ${start}-${end}/${cam.bytes.length}` } });
+    }
     // Over Drive's daily download limit: the whole file gets the quota page,
     // a piece its bytes, unless Drive is refusing pieces from some point on.
     const big = world.big[id];
@@ -163,7 +174,11 @@ globalThis.fetch = async (input, init = {}) => {
       if (Number(h.get("upload-offset")) !== up.at) return new Response(null, { status: 409 });
       if (h.get("content-type") !== "application/offset+octet-stream") return new Response(null, { status: 415 });
       let n = 0;
-      for await (const chunk of init.body) n += chunk.byteLength;
+      for await (const chunk of init.body) {
+        n += chunk.byteLength;
+        // What a camera's preview brings in is kept, to be checked byte for byte.
+        if (/\.lrv$/i.test(up.name)) (up.data ??= []).push(Uint8Array.from(chunk));
+      }
       const last = up.at + n === up.size;
       if (n > 200 * 2 ** 20 || up.at + n > up.size || (!last && (n < 5 * 2 ** 20 || n % (256 * 1024) !== 0))) {
         return new Response("bad chunk", { status: 400 });
@@ -728,6 +743,60 @@ world.quotaLifted = true;
   r = await call("DELETE", `/api/projects/${p8}`);
   assert.equal(r.status, 200, JSON.stringify(r.data));
   console.log("7f ok: a file over the video host's 30 GB limit fails at once with the reason, never pulled");
+}
+
+// 7g. An Insta360 preview whose picture runs behind its sound comes in with
+// its index put right: a piece at a time whatever its size, the file as it is
+// in Drive up to its index, then the corrected index, without the camera's
+// trailer. One in step comes in whole, as any file. One whose end Drive won't
+// serve waits on Drive rather than coming in as it is.
+{
+  const late = cameraFile({ frames: 200, stampsMs: stamps(205, 10), soundS: 7.8, footage: 3_000_000 });
+  const inStep = cameraFile({ frames: 200, stampsMs: stamps(200, 0), soundS: 8 });
+  const shut = cameraFile({ frames: 200, stampsMs: stamps(205, 10), soundS: 7.8 });
+  world.camera = {
+    [fid("lrv1")]: { bytes: late.bytes },
+    [fid("lrv2")]: { bytes: inStep.bytes },
+    [fid("lrv3")]: { bytes: shut.bytes, refuseFrom: shut.keep },
+  };
+  const names = { late: "LRV_20261202_170726_01_011.lrv", inStep: "LRV_20261202_170726_01_012.lrv", shut: "LRV_20261202_170726_01_013.lrv" };
+  world.drive[fid("day9")] = page("Day 9", [fileEntry(fid("lrv1"), names.late), fileEntry(fid("lrv2"), names.inStep), fileEntry(fid("lrv3"), names.shut)]);
+  r = await call("POST", "/api/projects", { folder: `https://drive.google.com/drive/folders/${fid("day9")}` });
+  assert.equal(r.status, 201, JSON.stringify(r.data));
+  const p9 = r.data.id;
+  const items9 = async () => Object.fromEntries((await call("GET", `/api/projects/${p9}/footage?logs=0`)).data.items.map((i) => [i.name, i]));
+  const imported = () => (world.importUrls ?? []).length;
+  const before = imported();
+
+  let it = await items9();
+  const up1 = db.prepare("SELECT upload_uid, upload_size FROM project_footage WHERE project_id = ? AND name = ?").get(p9, names.late);
+  assert.equal(it[names.late].status, "importing", JSON.stringify(it[names.late]));
+  assert.ok(up1.upload_uid, "the late preview comes in a piece at a time, small as it is");
+  assert.ok(up1.upload_size < late.bytes.length, "its upload is the corrected file's size, without the camera's trailer");
+  assert.equal(it[names.inStep].status, "importing", JSON.stringify(it[names.inStep]));
+  assert.ok(world.importUrls.slice(before).includes(`https://drive.usercontent.google.com/download?id=${fid("lrv2")}&export=download&confirm=t`), "the preview in step comes in whole");
+  assert.equal(imported(), before + 1, "and only it");
+  assert.equal(it[names.shut].status, "waiting", JSON.stringify(it[names.shut]));
+  assert.ok(it[names.shut].retry_at, "the one Drive won't read the end of waits on Drive");
+  assert.ok(![...world.uploads.values()].some((x) => x.name === names.shut), "with no upload");
+
+  const body = JSON.stringify({ project_id: p9 });
+  const res = await app.request("https://open-video.apps.clawnify.com/api/footage/step", { method: "POST", headers: { "content-type": "application/json", ...(await signed(body)) }, body }, env, ctx);
+  assert.equal(res.status, 200, await res.text());
+  const got = Buffer.concat(world.uploads.get(up1.upload_uid).data);
+  assert.equal(got.length, up1.upload_size, "every byte of the corrected file");
+  assert.ok(got.subarray(0, late.keep).equals(Buffer.from(late.bytes.subarray(0, late.keep))), "the footage as it is in Drive");
+  const index = got.subarray(late.keep);
+  assert.equal(index.subarray(4, 8).toString(), "moov");
+  assert.equal(index.readUInt32BE(0), index.length, "then the corrected index, and nothing after it");
+  assert.deepEqual(pictureRuns(index), [[4, 100], [10, 50], [186, 100]], "its frames at the times the camera took them");
+  for (let i = 0; i < 10 && it[names.late].status !== "ready"; i++) it = await items9();
+  assert.equal(it[names.late].status, "ready", JSON.stringify(it[names.late]));
+  assert.equal(it[names.late].asset?.media_uid, up1.upload_uid, "the upload is its video");
+  r = await call("DELETE", `/api/projects/${p9}`);
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  world.camera = {};
+  console.log("7g ok: an Insta360 preview whose picture runs behind its sound comes in with its index put right; one in step comes in whole; one whose end Drive won't serve waits");
 }
 
 // 8. Retry puts failures back in line.
