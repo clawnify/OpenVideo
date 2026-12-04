@@ -5,17 +5,25 @@ import { ClawnifyServicesError, getVideo360Reframe, startVideo360Reframe } from 
 import { get, query, run } from "./db";
 import { driveParent, driveUploadFromLink } from "./drive";
 import { bookStep } from "./footage";
-import { importMedia } from "./media";
+import { deleteMedia, importMedia } from "./media";
+import { deleteUpload } from "./uploads";
 import type { RenderedMoment } from "../shared/render360";
 
 // A moment found in an Insta360 camera's preview (the small .lrv it records
 // beside each .insv), rendered as a flat video from the camera original in the
 // same Drive folder. The aim is chosen on the preview (src/shared/camera360.ts);
-// the 360 service renders it on a server of its own, which takes minutes. The
-// result joins the library as a video of its own and the project as a clip in
-// the original's folder, then is put in that folder in Drive too. The clip
-// carries the Drive file's id, so looking in the folder again knows the file
-// and never brings it in a second time.
+// the 360 service renders it on a server of its own, which takes minutes.
+//
+// A render a pick card asked for joins the library as a video of its own and
+// the project as a clip in the original's folder, then is put in that folder in
+// Drive too. The clip carries the Drive file's id, so looking in the folder
+// again knows the file and never brings it in a second time.
+//
+// A render a timeline clip asked for is that clip's own: it plays in the clip's
+// place and exports with it, and is listed in no library, project footage or
+// Drive folder, so aiming a clip again and again leaves no files to manage.
+// Its video is kept on the media service while a saved cut names it, and
+// deleted a day after none does (sweepClipRenders), or with its project.
 
 export type Render360Env = ConnectionsEnv & QueueEnv & { CLAWNIFY_TOKEN?: string; SERVICES_URL?: string };
 type Env = Render360Env;
@@ -36,6 +44,7 @@ type Row = {
   src_in: number; src_out: number; view: string; width: number; height: number; status: string; attempt: string;
   job_id: string | null; stage: string | null; error: string | null; asset_id: string | null; created_at: string; updated_at: number;
   drive_status: "waiting" | "uploading" | "done" | "failed" | null; drive_file_id: string | null; drive_error: string | null; drive_at: number | null;
+  for_clip: number; unused_since: number | null; checked_at: number | null;
   asset_name?: string | null;
 };
 
@@ -43,7 +52,7 @@ const sdk = (e: Env) => ({ CLAWNIFY_TOKEN: e.CLAWNIFY_TOKEN!, CLAWNIFY_SERVICES_
 const out = (r: Row) => ({
   id: r.id, footage_id: r.footage_id, highlight_id: r.highlight_id, start: r.src_in, end: r.src_out,
   view: JSON.parse(r.view), size: `${r.width}x${r.height}`, status: r.status, stage: r.stage, error: r.error,
-  asset_id: r.asset_id, asset_name: r.asset_name ?? null, created_at: r.created_at,
+  asset_id: r.asset_id, asset_name: r.asset_name ?? null, created_at: r.created_at, for_clip: !!r.for_clip,
   drive_status: r.drive_status, drive_error: r.drive_error,
   drive_url: r.drive_file_id ? `https://drive.google.com/file/d/${encodeURIComponent(r.drive_file_id)}/view` : null,
 });
@@ -97,12 +106,18 @@ renders360.get("/api/projects/:id/footage/:fid/camera-original", async (c) => {
   return c.json({ name: found.original.name });
 });
 
-// The project's newest renders, or with ?ids= the ones a cut names, however old.
+// The project's newest renders, or with ?ids= the ones a cut names, however
+// old. A finished one carries its video, which a clip's render is the only
+// way to reach: it is in no library list.
 renders360.get("/api/projects/:id/renders360", async (c) => {
   const id = c.req.param("id");
   const ids = (c.req.query("ids") ?? "").split(",").filter(Boolean).slice(0, MAX_IDS);
   const rows = await settled(c.env, new URL(c.req.url).origin, id, c.req.query("ids") === undefined ? null : ids);
-  return c.json({ items: rows.map(out) });
+  const made = rows.flatMap((r) => (r.status === "done" && r.asset_id ? [r.asset_id] : []));
+  const videos = made.length
+    ? new Map((await query<{ id: string }>(`SELECT * FROM assets WHERE id IN (${made.map(() => "?").join(", ")}) AND deleting = 0`, made)).map((a) => [a.id, a]))
+    : new Map();
+  return c.json({ items: rows.map((r) => ({ ...out(r), video: (r.asset_id && videos.get(r.asset_id)) ?? null })) });
 });
 
 const MAX_IDS = 50;
@@ -133,8 +148,10 @@ renders360.post("/api/projects/:id/renders360", async (c) => {
   const id = c.req.param("id");
   if (!c.env.CLAWNIFY_TOKEN) return c.json({ error: "not_configured", detail: "Rendering from 360 originals is not configured." }, 503);
   const b = await c.req.json<Record<string, unknown>>().catch(() => null);
-  // From the editor a clip names its preview by its asset; the pick card names the footage.
-  if (b && typeof b.footage_id !== "string" && typeof b.asset_id === "string") {
+  // From the editor a clip names its preview by its asset; the pick card names
+  // the footage. A clip's render is the clip's own (see the top of this file).
+  const forClip = !!b && typeof b.footage_id !== "string" && typeof b.asset_id === "string";
+  if (b && forClip) {
     const clip = await get<{ id: string }>("SELECT id FROM project_footage WHERE project_id = ? AND asset_id = ? AND status != 'removed'", [id, b.asset_id]);
     if (!clip) return c.json({ error: "not_found", detail: "This clip isn't one of the project's footage, so its 360 original can't be found." }, 404);
     b.footage_id = clip.id;
@@ -155,9 +172,9 @@ renders360.post("/api/projects/:id/renders360", async (c) => {
   const [width, height] = size.split("x").map(Number);
   const rid = crypto.randomUUID(), attempt = crypto.randomUUID();
   await run(
-    `INSERT INTO renders_360 (id, project_id, footage_id, highlight_id, camera_file_id, src_in, src_out, view, width, height, status, attempt, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'starting', ?, ?)`,
-    [rid, id, b.footage_id, (b.highlight_id as string | undefined) ?? null, found.original.drive_file_id, start, end, JSON.stringify(view), width, height, attempt, Date.now()],
+    `INSERT INTO renders_360 (id, project_id, footage_id, highlight_id, camera_file_id, src_in, src_out, view, width, height, status, attempt, updated_at, for_clip)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'starting', ?, ?, ?)`,
+    [rid, id, b.footage_id, (b.highlight_id as string | undefined) ?? null, found.original.drive_file_id, start, end, JSON.stringify(view), width, height, attempt, Date.now(), forClip ? 1 : 0],
   );
   try {
     const job = await startVideo360Reframe(sdk(c.env), {
@@ -179,6 +196,7 @@ renders360.post("/api/projects/:id/renders360", async (c) => {
 renders360.post("/api/projects/:id/renders360/:rid/drive", async (c) => {
   const r = await get<Row>("SELECT * FROM renders_360 WHERE id = ? AND project_id = ?", [c.req.param("rid"), c.req.param("id")]);
   if (!r) return c.json({ error: "not_found", detail: "This render is no longer in the project." }, 404);
+  if (r.for_clip) return c.json({ error: "not_supported", detail: "A clip's render plays in its clip and isn't put in Drive. Export the video to keep a file of it." }, 422);
   if (r.status !== "done" || !r.asset_id) return c.json({ error: "not_ready", detail: "The render isn't finished yet." }, 409);
   if (r.drive_status === "done" || ((r.drive_status === "waiting" || r.drive_status === "uploading") && !driveStale(r))) {
     return c.json(out(r));
@@ -357,9 +375,95 @@ async function settle(env: Env, origin: string, r: Row) {
   const asset = await get<{ id: string }>("SELECT id FROM assets WHERE key = ?", [`media/${uid}`]);
   const done = await run("UPDATE renders_360 SET status = 'done', stage = NULL, asset_id = ?, updated_at = ? WHERE id = ? AND status = 'importing'", [asset!.id, Date.now(), r.id]);
   if (!done.changes) return;
+  // A clip's render plays in that clip; the clip is already read and logged.
+  if (r.for_clip) return;
   await joinProject(r, asset!.id);
   // The new clip is read like any other.
   const step = await get<{ footage_step_at: string | null }>("SELECT footage_step_at FROM edit_projects WHERE id = ?", [r.project_id]);
   await bookStep(env, origin, r.project_id, { after: "read", bookedAt: step?.footage_step_at ?? null });
   await askDrive(env, origin, r.id);
+}
+
+// ── A clip's render: deleted once no saved cut names it ─────────────────────
+
+/** Leaves out a library video that is a clip's render (`alias` names the assets table). */
+export const notClipRender = (alias: string) =>
+  `NOT EXISTS (SELECT 1 FROM renders_360 cr WHERE cr.asset_id = ${alias}.id AND cr.for_clip = 1)`;
+
+// A day, so undoing back to an earlier aim, or reverting an Ask edit, finds its render still there.
+const UNUSED_MS = 24 * 3600_000;
+const CHECK_BATCH = 20;
+
+/**
+ * Whether a saved cut names render `r`: its project's, one of that project's
+ * videos (they cut from its footage), an Ask edit under way, or the cut an
+ * applied Ask edit would revert to. Render ids are random, so the quoted id
+ * matches nothing else.
+ */
+const NAMED = `EXISTS (SELECT 1 FROM edit_projects p WHERE (p.id = r.project_id OR p.parent_id = r.project_id)
+  AND (p.edl LIKE '%"' || r.id || '"%' OR EXISTS (SELECT 1 FROM ask_jobs j WHERE j.project_id = p.id AND (
+    (j.status IN ('proposed', 'queued', 'running') AND (j.base_edl LIKE '%"' || r.id || '"%' OR j.result_edl LIKE '%"' || r.id || '"%'))
+    OR (j.status = 'applied' AND j.reverted_at IS NULL AND j.result_edl = p.edl AND j.base_edl LIKE '%"' || r.id || '"%')))))`;
+
+/**
+ * Look at a few clips' renders, the longest unlooked-at first: one a saved cut
+ * names is kept; one none names is marked, and deleted once a day has passed
+ * with none naming it. Runs with the library's sweep.
+ */
+export async function sweepClipRenders(env: Env): Promise<void> {
+  const now = Date.now();
+  const rows = await query<Row & { named: number }>(
+    `SELECT r.*, ${NAMED} AS named FROM renders_360 r
+      WHERE r.for_clip = 1 AND r.status = 'done' AND r.asset_id IS NOT NULL
+      ORDER BY COALESCE(r.checked_at, 0), r.rowid LIMIT ?`,
+    [CHECK_BATCH],
+  );
+  for (const r of rows) {
+    if (!r.named && r.unused_since && now - r.unused_since > UNUSED_MS && (await dropClipRender(env, r)) === "dropped") continue;
+    const since = r.named ? null : (r.unused_since ?? now);
+    await run("UPDATE renders_360 SET unused_since = ?, checked_at = ? WHERE id = ?", [since, now, r.id]);
+  }
+}
+
+/**
+ * Delete a clip's render and its video. "in_use" when its video is used as a
+ * library video after all (a cut or a project names it): kept. "failed" when
+ * the media service didn't delete it: kept, and tried again later.
+ */
+async function dropClipRender(env: Env, r: Pick<Row, "id" | "asset_id">): Promise<"dropped" | "in_use" | "failed"> {
+  const a = r.asset_id
+    ? await get<{ id: string; key: string; media_uid: string | null; proxy_key: string | null }>("SELECT id, key, media_uid, proxy_key FROM assets WHERE id = ?", [r.asset_id])
+    : null;
+  if (a) {
+    const claim = await run(
+      `UPDATE assets SET deleting = 1 WHERE id = ?
+        AND NOT EXISTS (SELECT 1 FROM library_highlights h WHERE h.asset_id = assets.id AND h.deleted_at IS NULL)
+        AND NOT EXISTS (SELECT 1 FROM project_footage f WHERE f.asset_id = assets.id AND f.status != 'removed')
+        AND NOT EXISTS (SELECT 1 FROM edit_projects WHERE edl LIKE ?)`,
+      [a.id, `%"asset:${a.id}"%`],
+    );
+    if (!claim.changes) return "in_use";
+    try {
+      if (a.media_uid) await deleteMedia({ servicesUrl: env.SERVICES_URL, token: env.CLAWNIFY_TOKEN }, a.media_uid);
+      else await deleteUpload(a.key);
+    } catch {
+      return "failed";
+    }
+    if (a.proxy_key) await deleteUpload(a.proxy_key).catch(() => {});
+    await run("DELETE FROM assets WHERE id = ?", [a.id]);
+  }
+  await run("DELETE FROM renders_360 WHERE id = ?", [r.id]);
+  return "dropped";
+}
+
+/**
+ * Delete a project's clip renders with it. How many the media service kept,
+ * to try again. One used as a library video stays one: without its render
+ * row it is listed like any other.
+ */
+export async function dropProjectClipRenders(env: Env, projectId: string): Promise<number> {
+  const rows = await query<Pick<Row, "id" | "asset_id">>("SELECT id, asset_id FROM renders_360 WHERE project_id = ? AND for_clip = 1 AND asset_id IS NOT NULL", [projectId]);
+  let left = 0;
+  for (const r of rows) if ((await dropClipRender(env, r)) === "failed") left++;
+  return left;
 }

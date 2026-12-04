@@ -1,5 +1,5 @@
 import { reframing, readFraming, requestFraming } from "./reframe";
-import { renderedMoments, renders360 } from "./render360";
+import { dropProjectClipRenders, notClipRender, renderedMoments, renders360, sweepClipRenders } from "./render360";
 import { isInsta360Preview, notRenderedLine, renderIds, withRenders, withoutAims } from "../shared/render360";
 import type { ClipDeps } from "./clips";
 import { parseVtt, toVtt, transcriptText } from "../shared/transcript";
@@ -131,12 +131,14 @@ function highlightRanges(json: string | null): [number, number][] {
 
 app.get("/api/assets", async (c) => {
   // Footage a project took from a Drive folder is that project's own: it is
-  // listed only with ?project=<its id>, never in the library at large.
+  // listed only with ?project=<its id>, never in the library at large. A
+  // clip's 360 render is its clip's: listed nowhere (render360.ts).
   const rows = await query<Asset & { highlights: string | null }>(
     `SELECT a.*, ${HIGHLIGHT_RANGES} FROM assets a
-      WHERE NOT EXISTS (SELECT 1 FROM project_footage f WHERE f.asset_id = a.id AND f.source_kind = 'drive' AND f.project_id IS NOT ?)
+      WHERE (NOT EXISTS (SELECT 1 FROM project_footage f WHERE f.asset_id = a.id AND f.source_kind = 'drive' AND f.project_id IS NOT ?)
          OR EXISTS (SELECT 1 FROM library_highlights h WHERE h.asset_id = a.id AND h.deleted_at IS NULL)
-         OR EXISTS (SELECT 1 FROM edit_projects p, json_tree(p.edl) j WHERE p.id = ? AND j.key = 'src' AND j.value = 'asset:' || a.id)
+         OR EXISTS (SELECT 1 FROM edit_projects p, json_tree(p.edl) j WHERE p.id = ? AND j.key = 'src' AND j.value = 'asset:' || a.id))
+        AND ${notClipRender("a")}
       ORDER BY created_at DESC`,
     [c.req.query("project") ?? null, c.req.query("project") ?? null],
   );
@@ -219,6 +221,8 @@ const UPLOAD_EXPIRED_HOURS = 7;
  * still working on them.
  */
 async function sweepUploads(env: Bindings): Promise<void> {
+  // Clips' 360 renders no saved cut has named for a day.
+  await sweepClipRenders(env).catch((err) => console.error("clip render sweep:", String(err)));
   // Files a library video's import again took out, which the media service
   // didn't delete then (drive-imports.ts promoteInPlace).
   const replaced = await query<{ id: string; replaced_uid: string }>(
@@ -1090,7 +1094,7 @@ async function instructVideos(projectId: string): Promise<InstructVideo[]> {
     `SELECT a.id, a.name, a.duration,
             EXISTS (SELECT 1 FROM project_footage f WHERE f.project_id = COALESCE((SELECT parent_id FROM edit_projects WHERE id = ?), ?) AND f.asset_id = a.id AND f.status = 'ready') AS in_project
        FROM assets a
-      WHERE a.content_type LIKE 'video/%' AND a.deleting = 0
+      WHERE a.content_type LIKE 'video/%' AND a.deleting = 0 AND ${notClipRender("a")}
       ORDER BY in_project DESC, a.created_at DESC, a.id
       LIMIT ?`,
     [projectId, projectId, MAX_LISTED_VIDEOS],
@@ -1577,6 +1581,9 @@ app.delete("/api/projects/:id", async (c) => {
   await run("DELETE FROM footage_highlights WHERE project_id = ?", [id]);
   await run("DELETE FROM search_clips WHERE project_id = ?", [id]);
   await run("DELETE FROM highlight_searches WHERE project_id = ?", [id]);
+  // Its clips' 360 renders are its own, listed nowhere else: they go with it.
+  const rendersLeft = await dropProjectClipRenders(c.env, id);
+  if (rendersLeft > 0) return c.json({ ok: false, remaining: rendersLeft }, 202);
   await run("DELETE FROM renders_360 WHERE project_id = ?", [id]);
   await deleteVideoRows(id);
   return c.json({ ok: true });
@@ -1902,7 +1909,7 @@ app.get("/api/projects/:id/library-videos", async (c) => {
   const rows = await query<Asset & { attached: number }>(
     `SELECT a.id, a.name, a.duration, a.size, a.media_uid, a.deleting,
             EXISTS (SELECT 1 FROM project_footage f WHERE f.project_id = ? AND f.asset_id = a.id AND f.source_kind = 'library' AND f.status != 'removed') AS attached
-       FROM assets a WHERE a.content_type LIKE 'video/%'
+       FROM assets a WHERE a.content_type LIKE 'video/%' AND ${notClipRender("a")}
         AND (? = '' OR instr(lower(a.name), lower(?)) > 0)
         AND (NOT EXISTS (SELECT 1 FROM project_footage f WHERE f.asset_id = a.id AND f.source_kind = 'drive')
       OR EXISTS (SELECT 1 FROM library_highlights h WHERE h.asset_id = a.id AND h.deleted_at IS NULL))
@@ -1917,7 +1924,7 @@ app.post("/api/projects/:id/footage/assets", async (c) => {
   const b = await c.req.json<{ asset_id?: unknown; language?: unknown }>().catch(() => ({} as { asset_id?: unknown; language?: unknown }));
   if (!b || Array.isArray(b) || typeof b.asset_id !== "string" || b.asset_id.length > 100 || (b.language !== undefined && (typeof b.language !== "string" || !LANGUAGE.test(b.language))))
     return c.json({ error: "invalid_request", detail: "Choose a library video and a two-letter speech language." }, 400);
-  const asset = await get<Asset>(`SELECT a.* FROM assets a WHERE a.id = ? AND a.deleting = 0
+  const asset = await get<Asset>(`SELECT a.* FROM assets a WHERE a.id = ? AND a.deleting = 0 AND ${notClipRender("a")}
     AND (NOT EXISTS (SELECT 1 FROM project_footage f WHERE f.asset_id = a.id AND f.source_kind = 'drive')
       OR EXISTS (SELECT 1 FROM library_highlights h WHERE h.asset_id = a.id AND h.deleted_at IS NULL))`, [b.asset_id]);
   if (!asset) return c.json({ error: "not_found", detail: "This video is not in the shared library." }, 404);

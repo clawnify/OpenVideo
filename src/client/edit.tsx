@@ -1253,7 +1253,17 @@ export function EditEditor({
   // and whether the clock is holding for it.
   const mediaReady = useRef<(() => boolean) | null>(null);
   const [waiting, setWaiting] = useState(false);
-  const { srcDur, resolveAsset } = useSourceDurations(edl, assets);
+  // 360 clips' renders (shared/render360.ts). A finished one brings its video,
+  // which plays in its clip's place: a clip's render is in no library list,
+  // so it sits beside the library's videos here, never in the panels.
+  const named360 = useMemo(() => renderIds(edl), [edl]);
+  const { renders, gone } = useRenders360(projectId, named360);
+  const playable = useMemo(() => {
+    const own = new Set(assets.map((a) => a.id));
+    const videos = [...renders.values()].flatMap((r) => (r.status === "done" && r.video && !own.has(r.video.id) ? [r.video] : []));
+    return videos.length ? [...assets, ...videos] : assets;
+  }, [assets, renders]);
+  const { srcDur, resolveAsset } = useSourceDurations(edl, playable);
 
   // ── persistence (debounced) ───────────────────────────────────────────────
   const dirty = useRef(false);
@@ -1427,8 +1437,6 @@ export function EditEditor({
   // 360 clips: once its render is done, a clip plays from it, as the export
   // will (shared/render360.ts). The timeline and the inspector edit the cut
   // itself, in the preview's own time; the player is given the cut as played.
-  const named360 = useMemo(() => renderIds(edl), [edl]);
-  const { renders, gone } = useRenders360(projectId, named360);
   const played = useMemo(() => withRenders(view, renders).edl, [view, renders]);
   const playSegments = useMemo(() => (played === view ? segments : mainSegments(played, srcDur)), [played, view, segments, srcDur]);
   // A preview is 360 when it is a camera's preview file in the 2:1 shape of two lenses side by side.
@@ -1484,23 +1492,6 @@ export function EditEditor({
     });
     return said;
   }, [view, renders, gone, is360]);
-  // A render's video joins the library once done: bring it in here, once, to play it.
-  const askedFor = useRef(new Set<string>());
-  useEffect(() => {
-    const wanted = [...renders.values()].flatMap((r) =>
-      r.status === "done" && r.asset_id && !askedFor.current.has(r.asset_id) && !assets.some((a) => a.id === r.asset_id) ? [r.asset_id] : [],
-    );
-    if (!wanted.length) return;
-    for (const id of wanted) askedFor.current.add(id);
-    void api
-      .get<Asset[]>("/api/assets")
-      .then((all) => {
-        const add = all.filter((a) => wanted.includes(a.id));
-        if (add.length) setAssets((prev) => [...add.filter((a) => !prev.some((x) => x.id === a.id)), ...prev]);
-      })
-      .catch(() => {});
-  }, [renders, assets]);
-
   // Captions: the transcripts of the videos on the timeline, and the caption
   // lines they give once laid onto it. Worked out, never stored.
   const captionIds = useMemo(
