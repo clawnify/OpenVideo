@@ -2491,9 +2491,28 @@ console.log("ALL OK");
   const edits = world.renders ?? 0;
   x = await ask("POST", "/api/projects/v360/export", { quality: "draft" });
   assert.deepEqual([x.status, x.data.error, x.data.detail], [422, "render_360_not_ready", "Clip 2 is still rendering from its 360 original. Export once it's done."]);
+  const queuedBefore = world.lastEnqueue;
   for (let i = 0; i < 3; i++) await ask("GET", `/api/projects/p360/renders360?ids=${r360}`);
   const made = p.db.prepare("SELECT asset_id FROM renders_360 WHERE id = ?").get(r360).asset_id;
   assert.ok(made, "the render is done");
+
+  // A clip's render is the clip's own: in no library list, project footage or
+  // picker, never read, never put in Drive. Its video comes with the render.
+  const clipRender = (await ask("GET", `/api/projects/p360/renders360?ids=${r360}`)).data.items[0];
+  assert.deepEqual([clipRender.for_clip, clipRender.video?.id, clipRender.video?.media_uid], [true, made, p.db.prepare("SELECT media_uid FROM assets WHERE id = ?").get(made).media_uid], "the render brings its video");
+  const pickRender = (await ask("GET", `/api/projects/p360/renders360?ids=${rid}`)).data.items[0];
+  assert.deepEqual([pickRender.for_clip, pickRender.video?.id], [false, renderAsset]);
+  const listed = async (path) => (await ask("GET", path)).data.map((a) => a.id);
+  assert.ok(!(await listed("/api/assets")).includes(made), "not in the library");
+  assert.ok(!(await listed("/api/assets?project=p360")).includes(made), "nor among the project's own videos");
+  assert.ok((await listed("/api/assets")).includes(renderAsset), "a pick's render is in the library");
+  assert.equal(p.db.prepare("SELECT COUNT(*) AS n FROM project_footage WHERE asset_id = ?").get(made).n, 0, "not a clip of the project");
+  assert.ok(!(await ask("GET", "/api/projects/p360/library-videos")).data.items.some((a) => a.id === made), "not offered to add to a project");
+  x = await ask("POST", "/api/projects/p360/footage/assets", { asset_id: made });
+  assert.deepEqual([x.status, x.data.error], [404, "not_found"]);
+  x = await ask("POST", `/api/projects/p360/renders360/${r360}/drive`);
+  assert.deepEqual([x.status, x.data.error], [422, "not_supported"]);
+  assert.equal(world.lastEnqueue, queuedBefore, "nothing queued for it: no reading it, no copy to Drive");
   x = await ask("POST", "/api/projects/v360/export", { quality: "draft" });
   assert.equal(x.status, 201, JSON.stringify(x.data));
   assert.equal(world.renders, edits + 1, "one render asked for, once the clip's was done");
@@ -2538,5 +2557,46 @@ console.log("ALL OK");
   x = await ask("GET", "/api/assets/alrv/still?t=16");
   assert.deepEqual([x.status, x.type], [200, "image/jpeg"]);
   assert.equal(world.stills.at(-1), `https://stream.test/${uid}/thumbnails/thumbnail.jpg?time=16s&height=720`);
-  console.log("20 ok: a 360 preview's moment renders from its camera original and joins the library and the project once; it goes in the original's Drive folder once, a refusal says why without the link, and the folder isn't read back; refusals say why; the aiming frame is served same-origin; a timeline clip renders by its asset, and exports from its render in its place, or is named until it can; a clip keeps its own aim, the editor's alone, and one never rendered or aimed again since is named; a render whose video was deleted is gone with it");
+
+  // A clip's render no saved cut names is deleted a day after the sweep first
+  // finds it so, with its video; named again before that, it stays.
+  const sweep = async () => {
+    const held = [];
+    ctx.waitUntil = (q) => held.push(q);
+    await ask("GET", "/api/assets");
+    ctx.waitUntil = () => {};
+    await Promise.all(held);
+  };
+  const madeUid = p.db.prepare("SELECT media_uid FROM assets WHERE id = ?").get(made).media_uid;
+  const unused = () => p.db.prepare("SELECT unused_since FROM renders_360 WHERE id = ?").get(r360)?.unused_since;
+  await sweep();
+  assert.ok(unused() > 0, "the cut no longer names it: marked");
+  x = await ask("PUT", "/api/projects/v360", { edl: cut360({ trimStart: 12, duration: 6 }) });
+  await sweep();
+  assert.equal(unused(), null, "named again (an undo): kept");
+  x = await ask("PUT", "/api/projects/v360", { edl: unrendered({ trimStart: 3, duration: 5 }) });
+  await sweep();
+  p.db.prepare("UPDATE renders_360 SET unused_since = unused_since - 23 * 3600000 WHERE id = ?").run(r360);
+  await sweep();
+  assert.ok(p.db.prepare("SELECT 1 FROM assets WHERE id = ?").get(made), "within the day: kept");
+  p.db.prepare("UPDATE renders_360 SET unused_since = unused_since - 2 * 3600000 WHERE id = ?").run(r360);
+  world.refuseMediaDeletes = 1;
+  await sweep();
+  assert.ok(p.db.prepare("SELECT 1 FROM renders_360 WHERE id = ?").get(r360), "the media service refused: kept for the next sweep");
+  await sweep();
+  assert.deepEqual([p.db.prepare("SELECT 1 FROM renders_360 WHERE id = ?").get(r360), p.db.prepare("SELECT 1 FROM assets WHERE id = ?").get(made), world.media.get(madeUid).deleted],
+    [undefined, undefined, true], "a day unnamed: the render and its video are deleted");
+  assert.deepEqual((await ask("GET", `/api/projects/p360/renders360?ids=${r360}`)).data.items, [], "the editor finds it gone");
+
+  // A project's clip renders go with it; a pick's render stays in the library.
+  x = await ask("POST", "/api/projects/p360/renders360", { ...aim, asset_id: "alrv" });
+  const last = x.data.id;
+  for (let i = 0; i < 3; i++) await ask("GET", `/api/projects/p360/renders360?ids=${last}`);
+  const lastAsset = p.db.prepare("SELECT asset_id FROM renders_360 WHERE id = ?").get(last).asset_id;
+  const lastUid = p.db.prepare("SELECT media_uid FROM assets WHERE id = ?").get(lastAsset).media_uid;
+  x = await ask("DELETE", "/api/projects/p360");
+  assert.equal(x.status, 200, JSON.stringify(x.data));
+  assert.deepEqual([p.db.prepare("SELECT 1 FROM assets WHERE id = ?").get(lastAsset), world.media.get(lastUid).deleted], [undefined, true], "the clip's render is deleted with its project");
+  assert.ok((await listed("/api/assets")).includes(renderAsset), "the pick's render stays in the library");
+  console.log("20 ok: a 360 preview's moment renders from its camera original and joins the library and the project once; it goes in the original's Drive folder once, a refusal says why without the link, and the folder isn't read back; refusals say why; the aiming frame is served same-origin; a timeline clip renders by its asset, and exports from its render in its place, or is named until it can; its render is in no library list, footage or Drive, comes with its video, is deleted a day after no saved cut names it or with its project; a clip keeps its own aim, the editor's alone, and one never rendered or aimed again since is named; a render whose video was deleted is gone with it");
 }

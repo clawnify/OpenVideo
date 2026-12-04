@@ -3,8 +3,9 @@
 // here, on the preview's moment playing in the shape of the render: a drag
 // looks around, a click turns to a spot, scrolling zooms, and the map of
 // everything around the camera shows where the frame is.
-// The render runs on the server (src/server/render360.ts); the result joins
-// the library and the project, then goes in the original's folder in Drive.
+// The render runs on the server (src/server/render360.ts). A pick's render
+// joins the library and the project, then goes in the original's folder in
+// Drive; a timeline clip's render is that clip's own, listed nowhere else.
 
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Loader2, Orbit, Pause, Play, RotateCcw } from "lucide-react";
@@ -12,6 +13,7 @@ import { Dialog, Segmented, btnPrimary, btnSecondary } from "./ui";
 import { frameOutline, layoutOf, panoramaAngles, viewAngles, type Layout, type Pixels, type View } from "../shared/camera360";
 import { glPainter, stillPainter, type Painter } from "./view360";
 import { DEFAULT_VIEW, RENDER_MAX_SECONDS, momentFor, renderState, roundView } from "../shared/render360";
+import type { Asset } from "./edit";
 
 export { isPreview360 } from "../shared/render360";
 
@@ -37,6 +39,10 @@ export interface Render {
   drive_status: "waiting" | "uploading" | "done" | "failed" | null;
   drive_error: string | null;
   drive_url: string | null;
+  /** Asked for by a timeline clip: it plays in that clip and is in no library list. */
+  for_clip?: boolean;
+  /** The finished render's video, for the editor to play: a clip's render is in no library list. */
+  video?: Asset | null;
 }
 
 const BUSY = ["starting", "running", "importing"];
@@ -253,7 +259,7 @@ export function Clip360({
               ? "Aimed again since its render, so it shows the new aim here from the preview. Render it again to export it."
               : state === "outside"
                 ? "Trimmed past its render, so it plays from the preview. Render it again to export it."
-                : "Its render is no longer in this project. Render it again to export it.";
+                : "Its render was deleted. Render it again to export it.";
   return (
     <div className="mb-3">
       <p className={`text-fine ${state === "failed" ? "text-danger" : "text-muted"}`} role="status">
@@ -697,7 +703,7 @@ export function AimDialog({
       onClose={onClose}
       description={
         onAimed
-          ? `Aim on the preview. The clip shows this way in the editor, the whole clip long; rendering makes it at full quality from ${original ?? "the camera original"} for the export.`
+          ? `Aim on the preview. The clip shows this way in the editor, the whole clip long; rendering makes it at full quality from ${original ?? "the camera original"} for the export. The render plays in the clip's place and stays with it, outside the library and Drive.`
           : `Aim on the preview, then ${clock(begin)} to ${clock(end)} is rendered at full quality from ${original ?? "the camera original"}. It takes a few minutes, then joins the project and the library, and goes in Drive next to the original.`
       }
       footer={

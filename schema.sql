@@ -566,3 +566,12 @@ ALTER TABLE renders_360 ADD COLUMN drive_status TEXT;
 ALTER TABLE renders_360 ADD COLUMN drive_file_id TEXT;
 ALTER TABLE renders_360 ADD COLUMN drive_error TEXT;
 ALTER TABLE renders_360 ADD COLUMN drive_at INTEGER;
+-- A render a timeline clip asked for is that clip's own: it plays in the
+-- clip's place and is listed in no library, project footage or Drive folder.
+-- One no saved cut has named for a day is deleted (render360.ts
+-- sweepClipRenders): unused_since is when the sweep first found it unnamed,
+-- checked_at when it last looked, in ms.
+ALTER TABLE renders_360 ADD COLUMN for_clip INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE renders_360 ADD COLUMN unused_since INTEGER;
+ALTER TABLE renders_360 ADD COLUMN checked_at INTEGER;
+CREATE INDEX IF NOT EXISTS idx_renders_360_clip_asset ON renders_360(asset_id) WHERE for_clip = 1;
