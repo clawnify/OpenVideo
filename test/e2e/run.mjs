@@ -406,6 +406,11 @@ globalThis.fetch = async (input, init = {}) => {
     world.lastEnqueue = body;
     return json(201, { id: `qjob_${world.calls.length}`, job_id: `qjob_${world.calls.length}`, status: "pending", run_at: body.run_at });
   }
+  // Where the follow detector and its runtime are published: whatever the test serves.
+  if (u.hostname === "huggingface.co" || u.hostname === "cdn.jsdelivr.net") {
+    world.trackFetches = [...(world.trackFetches ?? []), { url, headers: Object.fromEntries(new Headers(init.headers ?? {})) }];
+    return world.trackFile ? new Response(world.trackFile, { status: 200 }) : new Response("down", { status: 503 });
+  }
   throw new Error(`unexpected fetch ${method} ${url}`);
 };
 
@@ -2536,6 +2541,69 @@ console.log("ALL OK");
   x = await ask("PUT", "/api/projects/v360", { edl: cut360({ trimStart: 12, duration: 6, view360: { ...good.view, fov: 200 } }) });
   assert.equal(x.status, 422, "an aim out of range is refused");
 
+  // A clip that follows someone keeps its path in the cut and sends the
+  // points within its moment to the service; a render held still no longer
+  // fits it, and a path that isn't in time order is refused.
+  // Five points a second from 10.5 s, turning through the back of the camera.
+  const path = Array.from({ length: 51 }, (_, i) => {
+    const yaw = 170 + i * 0.6;
+    return { t: Math.round((10.5 + i * 0.2) * 10) / 10, yaw: Math.round((yaw > 180 ? yaw - 360 : yaw) * 10) / 10, pitch: -5, roll: 5 };
+  });
+  x = await ask("PUT", "/api/projects/v360", { edl: cut360({ trimStart: 12, duration: 6, view360: good.view, path360: path }) });
+  assert.equal(x.status, 200, JSON.stringify(x.data));
+  x = await ask("POST", "/api/projects/v360/export", { quality: "draft" });
+  assert.deepEqual([x.status, x.data.detail], [422, "Clip 2 was aimed again since its 360 render. Render it again, then export."], "rendered held still, now following");
+  x = await ask("PUT", "/api/projects/v360", { edl: cut360({ trimStart: 12, duration: 6, view360: good.view, path360: [path[1], path[0], ...path.slice(2)] }) });
+  assert.equal(x.status, 422, "a path out of time order is refused");
+  const within = path.filter((q) => q.t >= 10.5 && q.t <= 19.5);
+  x = await ask("POST", "/api/projects/p360/renders360", { ...aim, asset_id: "alrv", path: within });
+  assert.equal(x.status, 201, JSON.stringify(x.data));
+  const followed = x.data.id;
+  assert.deepEqual([...world.v360.values()].at(-1).body.clips, [{ start: 11, end: 19, view: good.view, path: within }], "the service is sent the path");
+  for (let i = 0; i < 3; i++) await ask("GET", `/api/projects/p360/renders360?ids=${followed}`);
+  const followedRender = (await ask("GET", `/api/projects/p360/renders360?ids=${followed}`)).data.items[0];
+  assert.match(followedRender.path_key, /^\d+-[0-9a-z]+$/, "the render keeps a fingerprint of its path");
+  const followedCut = (clip) => ({ ...cut360({}), main: { elements: [cut360({}).main.elements[0], { id: "a", type: "video", src: "asset:alrv", render360: { id: followed }, trimStart: 12, duration: 6, view360: good.view, ...clip }] } });
+  x = await ask("PUT", "/api/projects/v360", { edl: followedCut({ path360: path }) });
+  x = await ask("POST", "/api/projects/v360/export", { quality: "draft" });
+  assert.equal(x.status, 201, `the render follows the same path: ${JSON.stringify(x.data)}`);
+  assert.equal("path360" in world.lastEdit.edl.main.elements[1], false, "the path isn't sent to the edit service");
+  x = await ask("PUT", "/api/projects/v360", { edl: followedCut({ path360: path.map((q) => (q.t === 15.1 ? { ...q, pitch: q.pitch - 20 } : q)) }) });
+  assert.equal(x.status, 200, JSON.stringify(x.data));
+  x = await ask("POST", "/api/projects/v360/export", { quality: "draft" });
+  assert.deepEqual([x.status, x.data.detail], [422, "Clip 2 was aimed again since its 360 render. Render it again, then export."], "followed again since");
+  x = await ask("PUT", "/api/projects/v360", { edl: followedCut({}) });
+  assert.equal(x.status, 200, JSON.stringify(x.data));
+  x = await ask("POST", "/api/projects/v360/export", { quality: "draft" });
+  assert.equal(x.status, 422, "held still again since");
+  for (const [bad, why] of [
+    [{ ...aim, asset_id: "alrv", path: [within[0]] }, "one point"],
+    [{ ...aim, asset_id: "alrv", path: [{ t: 5, yaw: 0, pitch: 0 }, ...within] }, "a point outside the moment"],
+    [{ ...aim, asset_id: "alrv", path: [within[0], { ...within[1], yaw: 200 }] }, "a yaw out of range"],
+    [{ ...aim, asset_id: "alrv", path: [within[0], { t: within[1].t, yaw: 0, pitch: 0 }] }, "a point without its roll"],
+    [{ ...good, path: within }, "a pick, not a timeline clip"],
+  ]) {
+    x = await ask("POST", "/api/projects/p360/renders360", bad);
+    assert.deepEqual([x.status, x.data.error], [400, "invalid_request"], why);
+  }
+
+  // The detector and its runtime come from this app's address, fetched where
+  // they are published at the pinned version with nothing of the request, and
+  // refused unless their bytes are the pinned ones.
+  x = await ask("GET", "/api/track360/other.onnx");
+  assert.deepEqual([x.status, x.data.error], [404, "not_found"]);
+  assert.equal(world.trackFetches, undefined, "an unknown name fetches nothing");
+  x = await ask("GET", "/api/track360/rfdetr-nano-q4-eae21ce.onnx");
+  assert.deepEqual([x.status, x.data.error], [502, "unavailable"]);
+  world.trackFile = new Uint8Array([1, 2, 3]);
+  x = await ask("GET", "/api/track360/ort-1.31.1/ort-wasm-simd-threaded.asyncify.wasm");
+  assert.deepEqual([x.status, x.data.error], [502, "mismatch"], "other bytes than the pinned ones are refused");
+  assert.deepEqual(world.trackFetches.map((f) => [f.url, Object.keys(f.headers).length]), [
+    ["https://huggingface.co/onnx-community/rfdetr_nano-ONNX/resolve/eae21cee0687a91bcf9fa071605c48d7705d2d91/onnx/model_q4.onnx", 0],
+    ["https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort-wasm-simd-threaded.asyncify.wasm", 0],
+  ]);
+  world.trackFile = undefined;
+
   // A 360 clip that names no render, aimed or not, is named rather than
   // exported as the camera's two lenses, however long it is.
   const unrendered = (clip) => ({ ...cut360({}), main: { elements: [cut360({}).main.elements[0], { id: "a", type: "video", src: "asset:alrv", ...clip }] } });
@@ -2598,5 +2666,5 @@ console.log("ALL OK");
   assert.equal(x.status, 200, JSON.stringify(x.data));
   assert.deepEqual([p.db.prepare("SELECT 1 FROM assets WHERE id = ?").get(lastAsset), world.media.get(lastUid).deleted], [undefined, true], "the clip's render is deleted with its project");
   assert.ok((await listed("/api/assets")).includes(renderAsset), "the pick's render stays in the library");
-  console.log("20 ok: a 360 preview's moment renders from its camera original and joins the library and the project once; it goes in the original's Drive folder once, a refusal says why without the link, and the folder isn't read back; refusals say why; the aiming frame is served same-origin; a timeline clip renders by its asset, and exports from its render in its place, or is named until it can; its render is in no library list, footage or Drive, comes with its video, is deleted a day after no saved cut names it or with its project; a clip keeps its own aim, the editor's alone, and one never rendered or aimed again since is named; a render whose video was deleted is gone with it");
+  console.log("20 ok: a 360 preview's moment renders from its camera original and joins the library and the project once; it goes in the original's Drive folder once, a refusal says why without the link, and the folder isn't read back; refusals say why; the aiming frame is served same-origin; a timeline clip renders by its asset, and exports from its render in its place, or is named until it can; its render is in no library list, footage or Drive, comes with its video, is deleted a day after no saved cut names it or with its project; a clip keeps its own aim, the editor's alone, and one never rendered or aimed again since is named; a clip that follows someone sends the points of its moment, and one followed again or held still since is named; the follow detector comes from the app's address, at its pinned bytes only; a render whose video was deleted is gone with it");
 }

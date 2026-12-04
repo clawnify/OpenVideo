@@ -17,6 +17,7 @@ import { embedded, openChat, useChatCommands, useChatContext, useHostChanges } f
 import { SharedHighlights, highlightAsset } from "./library-highlights";
 import { Clip360, isPreview360, useRenders360, type Render } from "./render360";
 import { DEFAULT_VIEW, isInsta360Preview, renderIds, renderShape, renderState, withRenders } from "../shared/render360";
+import { withPath, type Aim, type PathPoint } from "../shared/path360";
 import { layoutOf, type View } from "../shared/camera360";
 import { FlatView360, Still360, stillUrl } from "./flat360";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
@@ -240,6 +241,8 @@ interface MainVideo {
   render360?: { id: string };
   /** Where a clip of a 360 preview looks: the editor shows it flat this way, and its render frames it so. */
   view360?: View;
+  /** Where its view turns over time when it follows someone (shared/path360.ts). */
+  path360?: PathPoint[];
 }
 /** How a main clip sits in one format's frame. */
 type Framing = Pick<MainVideo, "fit" | "anchor" | "crop" | "split">;
@@ -752,7 +755,7 @@ function FilmStrip({ url, from, to, zoom, end, width, height }: {
 function FrameStrip({ asset, from, to, zoom, height, end, aim, portrait = false }: {
   asset: Asset; from: number; to: number; zoom: number; height: number; end?: number;
   /** Set for a 360 clip: each frame is drawn flat through it, in the render's shape. */
-  aim?: View | null;
+  aim?: Aim | null;
   portrait?: boolean;
 }) {
   const cell = stripTile(height);
@@ -1458,9 +1461,9 @@ export function EditEditor({
   // Where each 360 clip the player shows unrendered looks: its own aim, the
   // render's for a clip rendered before clips kept one, or the front lens.
   const aim360 = useCallback(
-    (el: { type: string; src: string; view360?: View; render360?: { id: string } }) => {
+    (el: { type: string; src: string; view360?: View; render360?: { id: string }; path360?: PathPoint[] }) => {
       if (el.type !== "video" || !is360(el.src)) return null;
-      return el.view360 ?? (el.render360 && renders.get(el.render360.id)?.view) ?? DEFAULT_VIEW;
+      return withPath(el.view360 ?? (el.render360 && renders.get(el.render360.id)?.view) ?? DEFAULT_VIEW, el.path360);
     },
     [is360, renders],
   );
@@ -4142,7 +4145,7 @@ function Player({
   playing: boolean;
   resolveAsset: (src: string) => Asset | undefined;
   /** How a clip of a 360 preview is aimed, drawn flat; null for any other clip (render360.tsx). */
-  aim360: (el: { type: string; src: string; view360?: View; render360?: { id: string } }) => View | null;
+  aim360: (el: { type: string; src: string; view360?: View; render360?: { id: string }; path360?: PathPoint[] }) => Aim | null;
   sel: Sel;
   setSel: (s: Sel) => void;
   /** `coalesce` folds this edit into the previous undo step (one drag, one step). */
@@ -4551,7 +4554,7 @@ function Player({
                         {a.media_uid
                           ? <MediaVideo asset={a} drawable elementRef={keep(videoRefs.current,key)} startAt={Math.max(0,(seg.el.trimStart??0)-seg.before)} preload="auto" playsInline {...common} style={{...common.style,opacity:0}}/>
                           : <video ref={keep(videoRefs.current,key)} src={assetUrl(a)} crossOrigin="anonymous" preload="auto" playsInline {...common} style={{...common.style,opacity:0}}/>}
-                        <FlatView360 media={() => videoRefs.current.get(key) as HTMLVideoElement | undefined} view={aim} still={stillUrl(a.id, seg.el.trimStart ?? 0)} shape={renderShape(edl.output)} className={common.className} style={common.style} data-clip={seg.el.id}/>
+                        <FlatView360 media={() => videoRefs.current.get(key) as HTMLVideoElement | undefined} view={aim} still={stillUrl(a.id, seg.el.trimStart ?? 0)} stillAt={seg.el.trimStart ?? 0} shape={renderShape(edl.output)} className={common.className} style={common.style} data-clip={seg.el.id}/>
                       </>
                     ) : seg.el.type === "video" ? (a.media_uid ? <MediaVideo asset={a} elementRef={keep(videoRefs.current,key)} startAt={Math.max(0,(seg.el.trimStart??0)-seg.before)} poster={frameUrl(a,seg.el.trimStart??0)} preload="auto" playsInline {...common}/> : <video ref={keep(videoRefs.current,key)} src={assetUrl(a)} preload="auto" playsInline {...common}/>) : <img src={assetUrl(a)} {...common}/>}
                   </div>
@@ -5143,7 +5146,7 @@ function ClipFraming({
   crop: Crop | undefined;
   frame: Edl["output"];
   /** Set for a 360 clip: its picture is the flat view, in its render's shape. */
-  aim?: View | null;
+  aim?: Aim | null;
   onChange: (anchor: Anchor) => void;
 }) {
   const shapes = useShapes(asset ? [asset] : []);
@@ -5234,7 +5237,7 @@ function CropField({
   crop: Crop | undefined;
   frame: Edl["output"];
   /** Set for a 360 clip: it is cropped in its flat view, as its render will be. */
-  aim?: View | null;
+  aim?: Aim | null;
   /** The part of a video the clip plays, in source seconds, for the scrubber. */
   window?: { from: number; to: number };
   /** Where the scrubber starts: the source second under the playhead. */
@@ -5290,7 +5293,7 @@ function CropDialog({
   asset: Asset;
   initial: Crop | undefined;
   frame: Edl["output"];
-  aim?: View | null;
+  aim?: Aim | null;
   window?: { from: number; to: number };
   startAt: number;
   hint: string;
@@ -5493,7 +5496,7 @@ function FrameMedia({
   videoRef: React.MutableRefObject<HTMLVideoElement | null>;
   onSize: (e: React.SyntheticEvent<HTMLVideoElement | HTMLImageElement>) => void;
   /** Set for a 360 clip: the frame is drawn flat through it, the video under it unseen. */
-  aim?: View | null;
+  aim?: Aim | null;
   /** The render's shape, with aim. */
   shape?: Shape | null;
 }) {
@@ -5515,7 +5518,7 @@ function FrameMedia({
         ) : (
           <video ref={videoRef} src={assetUrl(asset)} crossOrigin="anonymous" onLoadedMetadata={loaded} muted playsInline preload="auto" {...hidden} />
         )}
-        <FlatView360 media={() => videoRef.current} view={aim} still={stillUrl(asset.id, t)} shape={shape} className={media.className} />
+        <FlatView360 media={() => videoRef.current} view={aim} still={stillUrl(asset.id, t)} stillAt={t} shape={shape} className={media.className} />
       </>
     );
   }
@@ -5560,7 +5563,7 @@ function StackField({
   split: Stack | undefined;
   frame: Edl["output"];
   /** Set for a 360 clip: both views are parts of its flat view, as its render will be. */
-  aim?: View | null;
+  aim?: Aim | null;
   window?: { from: number; to: number };
   startAt: () => number;
   onChange: (split: Stack | undefined) => void;
@@ -5630,7 +5633,7 @@ function StackDialog({
   asset: Asset;
   initial: Stack;
   frame: Edl["output"];
-  aim?: View | null;
+  aim?: Aim | null;
   window?: { from: number; to: number };
   startAt: number;
   onClose: () => void;
@@ -6212,7 +6215,7 @@ function Inspector({
       const seg = segments.find((x) => x.i === sel.i);
       // A 360 clip is framed in its flat view, the picture its render will be.
       const aim =
-        el.type === "video" && is360(el.src) ? (el.view360 ?? (el.render360 && renders.get(el.render360.id)?.view) ?? DEFAULT_VIEW) : null;
+        el.type === "video" && is360(el.src) ? withPath(el.view360 ?? (el.render360 && renders.get(el.render360.id)?.view) ?? DEFAULT_VIEW, el.path360) : null;
       const mainCrop = (clip: MainElement) => {
         const from = clip.type === "video" ? (clip.trimStart ?? 0) : 0;
         return (
@@ -6280,10 +6283,12 @@ function Inspector({
                   // The clip keeps its aim. Rendered, it names its render, and its
                   // play window is fixed in the form the render is measured against
                   // (shared/render360.ts).
-                  onAim={({ view: aimed, render }) =>
+                  onAim={({ view: aimed, path, render }) =>
                     set((x) => {
                       const v = x as MainVideo;
                       v.view360 = aimed;
+                      if (path) v.path360 = path;
+                      else delete v.path360;
                       if (!render) return;
                       v.render360 = { id: render };
                       v.trimStart = el.trimStart ?? 0;
@@ -7216,7 +7221,7 @@ function TimelinePanel({
   /** What each 360 clip is playing or waiting for, by its place on the main track. */
   clip360: Map<number, string>;
   /** How a 360 clip not playing from a render is aimed: its strip shows it flat that way. */
-  aim360: (el: { type: string; src: string; view360?: View; render360?: { id: string } }) => View | null;
+  aim360: (el: { type: string; src: string; view360?: View; render360?: { id: string }; path360?: PathPoint[] }) => Aim | null;
   segments: ReturnType<typeof mainSegments>;
   total: number;
   playhead: number;
