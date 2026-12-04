@@ -9,6 +9,7 @@ import { deleteMedia, mediaState, openMediaUpload, type MediaConfig } from "./me
 import { relayPieces, type PieceReader } from "./relay";
 import { fixedReader, previewFix, readThrough, UNREADABLE } from "./preview-timing";
 import { isInsta360Preview } from "../shared/render360";
+import { deleteUpload } from "./uploads";
 
 export type ImportEnv = ConnectionsEnv & QueueEnv & { SERVICES_URL?: string };
 type State = "queued" | "uploading" | "processing" | "ready" | "failed" | "cancelling" | "cancelled";
@@ -19,6 +20,7 @@ export interface ImportRow {
   upload_expires_at: string | null; attempts: number; failures: number; cancel_requested: number;
   cleanup_pending: number;
   error_code: string | null; asset_id: string | null; next_step_at: number;
+  replaces: string | null; replaced_uid: string | null;
   lease_token: string | null; lease_until: number; created_at: string; updated_at: string;
 }
 
@@ -40,6 +42,8 @@ const ERROR_TEXT: Record<string, string> = {
   transfer_failed: "The transfer could not finish after repeated attempts. Retry to resume it.",
   too_many_imports: "Four video imports are already running. Wait for one to finish or cancel it.",
   queue_unavailable: "Background imports are temporarily unavailable. Retry in a moment.",
+  already_importing: "This file is already being imported. Wait for that import to finish, then try again.",
+  video_removed: "The library video was removed before its file came in again.",
 };
 export class ImportError extends Error {
   constructor(public code: string) { super(ERROR_TEXT[code] ?? ERROR_TEXT.transfer_failed); }
@@ -82,18 +86,26 @@ async function schedule(env: ImportEnv, origin: string, row: ImportRow) {
   }
 }
 
-export async function createImport(env: ImportEnv, origin: string, source: DriveImportSource) {
+/** Drive may not call an Insta360 preview a video (drive-link.ts): it is an MP4, imported as one. */
+export function asVideo(source: DriveImportSource): DriveImportSource {
+  return isInsta360Preview(source.name) && !source.mimeType.startsWith("video/") ? { ...source, mimeType: "video/mp4" } : source;
+}
+
+/** `replaces`: the library video whose file this one becomes (see promoteInPlace). */
+export async function createImport(env: ImportEnv, origin: string, source: DriveImportSource, replaces: string | null = null) {
   validate(source);
   // At most four active imports per app; an atomic INSERT handles concurrent clicks.
   await run(
-    `INSERT INTO drive_imports (id,file_id,service,account,source_version,name,content_type,size,duration,next_step_at)
-     SELECT ?,?,?,?,?,?,?,?,?,? WHERE (SELECT count(*) FROM drive_imports WHERE state IN (${ACTIVE})) < 4
+    `INSERT INTO drive_imports (id,file_id,service,account,source_version,name,content_type,size,duration,next_step_at,replaces)
+     SELECT ?,?,?,?,?,?,?,?,?,?,? WHERE (SELECT count(*) FROM drive_imports WHERE state IN (${ACTIVE})) < 4
      ON CONFLICT DO NOTHING`,
     [crypto.randomUUID(), source.fileId, source.service, source.account, source.version, source.name.slice(0, 200),
-      source.mimeType, source.size, source.duration, Date.now()],
+      source.mimeType, source.size, source.duration, Date.now(), replaces],
   );
   const row = await get<ImportRow>(`SELECT * FROM drive_imports WHERE file_id = ? AND state IN (${ACTIVE})`, [source.fileId]);
   if (!row) throw new ImportError("too_many_imports");
+  // The file is already coming in for something else: a new library video, or another one's file.
+  if (row.replaces !== replaces) throw new ImportError("already_importing");
   // Keep the row even if enqueue fails. A repeat click or the status view repairs it.
   await schedule(env, origin, row);
   return importView(row);
@@ -184,8 +196,9 @@ async function cleanup(env: ImportEnv, row: ImportRow, lease: string) {
 
 /** Idempotent promotion uses the same upload ownership record and unique asset
  * key as browser uploads. Its cancellation predicate is part of the INSERT. */
-async function promote(row: ImportRow, lease: string) {
+async function promote(env: ImportEnv, row: ImportRow, lease: string) {
   await assertLease(row.id, lease);
+  if (row.replaces) return promoteInPlace(env, row, lease);
   await run(
     `INSERT INTO assets (key,name,content_type,size,duration,media_uid)
      SELECT 'media/' || u.uid,u.name,u.content_type,u.size,u.duration,u.uid
@@ -197,6 +210,53 @@ async function promote(row: ImportRow, lease: string) {
   if (!asset) return;
   await run("DELETE FROM media_uploads WHERE uid=?", [row.upload_uid]);
   await run("UPDATE drive_imports SET state='ready', asset_id=?, received=size, error_code=NULL WHERE id=? AND lease_token=?", [asset.id, row.id, lease]);
+}
+
+/**
+ * Put the import's file under the library video it replaces. The video keeps
+ * its id, so every timeline and project that names it plays the new file, and
+ * what was made from the old file (its staged copy, its analysis copy) is
+ * made again when next needed; its log and transcript are of the same sound
+ * and stay. The file it takes out is recorded before the swap and deleted
+ * after; one the media service won't delete now goes on the library's sweep.
+ */
+async function promoteInPlace(env: ImportEnv, row: ImportRow, lease: string) {
+  const upload = await get<{ uid: string; content_type: string; size: number; duration: number | null }>(
+    "SELECT uid, content_type, size, duration FROM media_uploads WHERE uid = ?", [row.upload_uid]);
+  if (!upload) return;
+  await run(`UPDATE drive_imports SET replaced_uid = (SELECT media_uid FROM assets WHERE id = ? AND deleting = 0)
+    WHERE id = ? AND lease_token = ? AND replaced_uid IS NULL`, [row.replaces, row.id, lease]);
+  const replaced = (await readImport(row.id))!.replaced_uid;
+  if (!replaced) throw new ImportError("video_removed");
+  const old = await get<{ proxy_key: string | null }>("SELECT proxy_key FROM assets WHERE id = ?", [row.replaces]);
+  const swapped = await run(
+    `UPDATE assets SET key = ?, media_uid = ?, content_type = ?, size = ?, duration = COALESCE(?, duration),
+       service_key = NULL, service_key_expires_at = NULL, proxy_key = NULL
+     WHERE id = ? AND media_uid = ? AND deleting = 0 AND EXISTS (SELECT 1 FROM drive_imports
+       WHERE id = ? AND lease_token = ? AND cancel_requested = 0 AND cleanup_pending = 0 AND state = 'processing')`,
+    [`media/${upload.uid}`, upload.uid, upload.content_type, upload.size, upload.duration, row.replaces, replaced, row.id, lease],
+  );
+  if (!swapped.changes) {
+    const now = await get<{ media_uid: string | null; deleting: number }>("SELECT media_uid, deleting FROM assets WHERE id = ?", [row.replaces]);
+    // Removed, or given another file meanwhile: this upload is deleted, never put in its place.
+    if (!now || now.deleting || now.media_uid !== replaced) throw new ImportError("video_removed");
+    // Cancelled, or the lease moved on: the next step settles it.
+    return;
+  }
+  await run("DELETE FROM media_uploads WHERE uid=?", [upload.uid]);
+  await run("UPDATE drive_imports SET state='ready', asset_id=?, received=size, error_code=NULL WHERE id=? AND lease_token=?", [row.replaces, row.id, lease]);
+  if (old?.proxy_key) await deleteUpload(old.proxy_key).catch(() => {});
+  await dropReplaced(env, row.id, replaced).catch(() => {});
+}
+
+/**
+ * Delete the file a replace took out, then forget it. One a library video
+ * still names is only forgotten. Throws when the media service won't delete
+ * it: the import keeps it for the library's sweep (index.ts) to try again.
+ */
+export async function dropReplaced(env: ImportEnv, id: string, uid: string) {
+  if (!(await get("SELECT 1 FROM assets WHERE media_uid = ?", [uid]))) await bounded(deleteMedia(cfg(env), uid));
+  await run("UPDATE drive_imports SET replaced_uid = NULL WHERE id = ? AND replaced_uid = ?", [id, uid]);
 }
 
 /** Only signed callbacks call this. One piece, two active transfers per app,
@@ -232,7 +292,7 @@ export async function stepImport(env: ImportEnv, origin: string, id: string) {
           if (state.failure.error === "not_found") throw new ImportError("media_failed");
           throw new ImportError("transfer_failed");
         }
-        if (state.media.ready) await promote(row, lease);
+        if (state.media.ready) await promote(env, row, lease);
         else if (state.media.state === "error" || state.media.error) throw new ImportError("media_failed");
         else if (Date.now() - Date.parse(row.created_at.replace(" ", "T") + "Z") > 24 * 3600_000) throw new ImportError("media_failed");
       } else {
@@ -294,7 +354,7 @@ export async function stepImport(env: ImportEnv, origin: string, id: string) {
   } catch (e) {
     row = (await readImport(id))!;
     const code = e instanceof ImportError ? e.code : "transfer_failed";
-    const fatal = ["source_changed", "download_disabled", "storage_full", "upload_expired", "media_failed"].includes(code);
+    const fatal = ["source_changed", "download_disabled", "storage_full", "upload_expired", "media_failed", "video_removed"].includes(code);
     const failures = row.failures + 1;
     retryAfter = Math.min(15 * 60_000, 30_000 * 2 ** Math.min(failures, 5));
     await run(

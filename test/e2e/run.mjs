@@ -2455,6 +2455,19 @@ console.log("ALL OK");
   world.v360Refusal = null;
   assert.deepEqual([x.status, x.data.status, x.data.error], [201, "failed", "Couldn't start the render: This workspace has used its 360 minutes this month."]);
 
+  // A render whose library video is being deleted, or was, is listed nowhere and named by no lookup.
+  const renderAsset = p.db.prepare("SELECT asset_id FROM renders_360 WHERE id = ?").get(rid).asset_id;
+  const shown = async () => [(await ask("GET", "/api/projects/p360/renders360")).data.items.some((r) => r.id === rid),
+    (await ask("GET", `/api/projects/p360/renders360?ids=${rid}`)).data.items.length];
+  assert.deepEqual(await shown(), [true, 1]);
+  p.db.prepare("UPDATE assets SET deleting = 1 WHERE id = ?").run(renderAsset);
+  assert.deepEqual(await shown(), [false, 0], "its video being deleted");
+  p.db.prepare("UPDATE assets SET deleting = 0 WHERE id = ?").run(renderAsset);
+  p.db.prepare("UPDATE renders_360 SET asset_id = 'deleted' WHERE id = ?").run(rid);
+  assert.deepEqual(await shown(), [false, 0], "its video deleted");
+  p.db.prepare("UPDATE renders_360 SET asset_id = ? WHERE id = ?").run(renderAsset, rid);
+  assert.deepEqual(await shown(), [true, 1]);
+
   // From the editor: a timeline clip of the preview asks for its render by
   // its asset. The cut names the render; its export plays the render in the
   // clip's place, at the same moment, or says which clip isn't ready.
@@ -2525,5 +2538,5 @@ console.log("ALL OK");
   x = await ask("GET", "/api/assets/alrv/still?t=16");
   assert.deepEqual([x.status, x.type], [200, "image/jpeg"]);
   assert.equal(world.stills.at(-1), `https://stream.test/${uid}/thumbnails/thumbnail.jpg?time=16s&height=720`);
-  console.log("20 ok: a 360 preview's moment renders from its camera original and joins the library and the project once; it goes in the original's Drive folder once, a refusal says why without the link, and the folder isn't read back; refusals say why; the aiming frame is served same-origin; a timeline clip renders by its asset, and exports from its render in its place, or is named until it can; a clip keeps its own aim, the editor's alone, and one never rendered or aimed again since is named");
+  console.log("20 ok: a 360 preview's moment renders from its camera original and joins the library and the project once; it goes in the original's Drive folder once, a refusal says why without the link, and the folder isn't read back; refusals say why; the aiming frame is served same-origin; a timeline clip renders by its asset, and exports from its render in its place, or is named until it can; a clip keeps its own aim, the editor's alone, and one never rendered or aimed again since is named; a render whose video was deleted is gone with it");
 }

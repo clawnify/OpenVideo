@@ -113,8 +113,10 @@ async function settled(env: Env, origin: string, projectId: string, ids: string[
   const which = ids ? `AND r.id IN (${ids.map(() => "?").join(", ")})` : "";
   const read = () =>
     query<Row>(
+      // A render whose library video was deleted is gone with it: listed nowhere, swapped in by no export.
       `SELECT r.*, a.name AS asset_name FROM renders_360 r LEFT JOIN assets a ON a.id = r.asset_id
-        WHERE r.project_id = ? ${which} ORDER BY r.created_at DESC, r.rowid DESC LIMIT 100`,
+        WHERE r.project_id = ? ${which} AND (r.asset_id IS NULL OR a.deleting = 0)
+        ORDER BY r.created_at DESC, r.rowid DESC LIMIT 100`,
       [projectId, ...(ids ?? [])],
     );
   for (const r of await read()) await settle(env, origin, r);
