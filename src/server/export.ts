@@ -29,6 +29,7 @@ export interface ExportConfig {
   token: string;
   /** The org's OpenRouter key (injected at deploy) — powers footage analysis. */
   openrouterKey?: string;
+  openrouterBaseUrl?: string;
 }
 
 interface AssetRow {
@@ -532,7 +533,7 @@ export async function analyzeAsset(
   const cutToWindow = media.cut;
 
   const mode = ["cuts", "captions", "both"].includes(opts.mode ?? "") ? opts.mode! : "both";
-  const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+  const res = await fetch((cfg.openrouterBaseUrl ?? "https://openrouter.ai/api/v1") + "/chat/completions", {
     method: "POST",
     headers: { Authorization: `Bearer ${cfg.openrouterKey}`, "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -845,7 +846,7 @@ export async function autocutAssets(
     `unless the brief demands otherwise. ` +
     (brief ? `The video's purpose: ${brief}` : `No brief was given — aim for a tight, watchable cut.`);
 
-  const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+  const res = await fetch((cfg.openrouterBaseUrl ?? "https://openrouter.ai/api/v1") + "/chat/completions", {
     method: "POST",
     headers: { Authorization: `Bearer ${cfg.openrouterKey}`, "Content-Type": "application/json" },
     body: JSON.stringify({

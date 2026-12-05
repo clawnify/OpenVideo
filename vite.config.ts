@@ -7,8 +7,10 @@ export default defineConfig({
   plugins: [react(), tailwindcss(), {
     name: "standalone-music-map",
     async generateBundle() {
-      const cli = await build({ entryPoints: ["scripts/music-map.mjs"], bundle: true, platform: "node", format: "esm", write: false });
-      this.emitFile({ type: "asset", fileName: "music-map.mjs", source: cli.outputFiles[0].contents });
+      for (const name of ["music-map", "song-map"]) {
+        const cli = await build({ entryPoints: [`scripts/${name}.mjs`], bundle: true, platform: "node", format: "esm", write: false });
+        this.emitFile({ type: "asset", fileName: name + ".mjs", source: cli.outputFiles[0].contents });
+      }
     },
   }],
   build: { outDir: "dist", emptyOutDir: true },

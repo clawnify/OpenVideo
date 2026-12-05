@@ -443,6 +443,10 @@ const call = async (method, path, body) => {
   assert.deepEqual((await call("PUT", path, { ...map, bpm: 121 })).data, { map });
   assert.deepEqual((await call("GET", path)).data, { map });
   assert.equal((await call("PUT", "/api/assets/missing/music-map", map)).status, 404);
+  const labeled = { ...map, version: 2, segments: [{ start: 0, end: 0.5, label: "intro" }, { start: 0.5, end: 2, label: "chorus" }] };
+  assert.equal((await call("PUT", path, { ...labeled, segments: [{start: 1, end: 2, label: "verse"}] })).status, 422);
+  assert.deepEqual((await call("PUT", path, labeled)).data.map, labeled);
+  assert.deepEqual((await call("PUT", path, map)).data.map, labeled, "a late beat-only result cannot erase song sections");
   db.prepare("DELETE FROM assets WHERE id = 'map-song'").run();
   assert.equal((await call("GET", path)).status, 404);
 }
@@ -1784,6 +1788,40 @@ assert.equal((await call("GET", `/api/projects/${pc}/comments`)).data.comments.l
 await call("DELETE", `/api/projects/${pc}`);
 assert.equal(db.prepare("SELECT COUNT(*) AS n FROM review_comments WHERE project_id = ?").get(pc).n, 0, "deleting the project deletes its comments");
 console.log("14 ok: review comments off by default, on per link, pinned to an export, resolved, rate-limited, deleted with the project");
+// A plain instruction receives only this cut's audible, placed soundtrack.
+{
+  const pid = (await call("POST", "/api/projects", { name: "Scored cut" })).data.id;
+  db.prepare("INSERT INTO assets (id,key,name,content_type) VALUES ('ask-music','score.mp3','Score','audio/mpeg')").run();
+  const map = {
+    version: 2, timebase: "source_seconds", duration: 10, bpm: 120,
+    beats: [1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5], cues: [],
+    sections: [{ start: 0, end: 10, energy: "high" }],
+    segments: [{ start: 0, end: 4, label: "intro" }, { start: 4, end: 10, label: "chorus" }],
+  };
+  assert.equal((await call("PUT", "/api/assets/ask-music/music-map", map)).status, 200);
+  const clip = (await call("GET", "/api/assets")).data.find(a => a.content_type.startsWith("video/"));
+  const doc = {
+    version: 1, output: { width: 1280, height: 720, fps: 30 },
+    main: { elements: [{ id: "picture", type: "video", src: "asset:" + clip.id, duration: 12 }] },
+    audio: [{ id: "music", elements: [{ id: "excerpt", type: "audio", src: "asset:ask-music", startTime: 3, trimStart: 1, duration: 6 }] }],
+  };
+  const path = `/api/projects/${pid}`;
+  assert.equal((await call("PUT", path, { edl: doc })).status, 200);
+  async function ask() {
+    world.askBodies = [];
+    world.askReplies = [{ content: "Done." }];
+    assert.equal((await call("POST", path + "/instruct", { instruction: "Suggest a cut for the reveal" })).status, 200);
+    return world.askBodies[0].messages.at(-1).content;
+  }
+  const prompt = await ask();
+  assert.ok(prompt.includes('{"start":6,"end":9,"label":"chorus"}'), prompt);
+  assert.ok(prompt.includes('"beats":[3,3.5,4,4.5,5,5.5,6,6.5,7]'), prompt);
+  doc.audio[0].muted = true;
+  await call("PUT", path, { edl: doc });
+  assert.ok(!(await ask()).includes("Soundtrack on the output"));
+  await call("DELETE", path);
+  db.prepare("DELETE FROM assets WHERE id = 'ask-music'").run();
+}
 // Ask is a conversation: a question back changes nothing, a follow-up reads
 // what came before, a failed exchange is shown but not read, and starting over
 // or deleting the project clears it.

@@ -225,6 +225,7 @@ export async function runJobStep(
       ctx.highlights,
       await deps.history(job.project_id, job.created_at),
       await deps.videos(job.project_id),
+      ctx.soundtrack,
     );
     await run("UPDATE ask_jobs SET base_edl = ? WHERE id = ?", [project.edl, job.id]);
     job.base_edl = project.edl;

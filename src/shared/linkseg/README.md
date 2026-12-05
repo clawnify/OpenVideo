@@ -1,0 +1,3 @@
+The feature extraction and decoder in this directory come from the MIT-licensed [LinkSeg-web port](https://github.com/elicwhite/LinkSeg-web/tree/694d27356082712dc82a3e06dbf9c7d543c9e399/src). The files are copied at that revision so the browser and the local analyzer use identical preprocessing.
+
+The LinkSeg architecture and weights are by M. Buisson, B. McFee and S. Essid, “Using Pairwise Link Prediction and Graph Attention Networks for Music Structure Analysis,” ISMIR 2024. The [ONNX conversion](https://huggingface.co/elicwhite/linkseg-7c-onnx) retains the original weights under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). OpenVideo runs the model on the recording and merges adjacent segments with the same label.
