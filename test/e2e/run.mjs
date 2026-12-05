@@ -1815,6 +1815,9 @@ console.log("14 ok: review comments off by default, on per link, pinned to an ex
     return world.askBodies[0].messages.at(-1).content;
   }
   const prompt = await ask();
+  assert.ok(prompt.includes('"sourceIn":1,"sourceOut":7'), prompt);
+  assert.ok(prompt.includes('"timebase":"source_seconds","duration":10'), prompt);
+  assert.ok(prompt.includes('{"start":4,"end":10,"label":"chorus"}'), prompt);
   assert.ok(prompt.includes('{"start":6,"end":9,"label":"chorus"}'), prompt);
   assert.ok(prompt.includes('"beats":[3,3.5,4,4.5,5,5.5,6,6.5,7]'), prompt);
   assert.ok(prompt.includes('"cues":[{"at":3.5,"kind":"pulse_enters"}]'), prompt);
