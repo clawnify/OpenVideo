@@ -1,3 +1,4 @@
+import { savedSoundtracks, soundtrackBrief } from "./soundtrack";
 import { reframing, readFraming, requestFraming } from "./reframe";
 import { dropProjectClipRenders, notClipRender, renderedMoments, renders360, sweepClipRenders } from "./render360";
 import { track360 } from "./track360";
@@ -74,6 +75,7 @@ type Bindings = {
   // The org's OpenRouter key (declared in clawnify.json `env`, injected at
   // deploy) — powers footage analysis; usage bills the org's own metering.
   OPENROUTER_API_KEY?: string;
+  OPENROUTER_BASE_URL?: string;
   // Injected because clawnify.json lists `credentials`: the org's connected
   // integrations (Google Drive import) and which org this app serves.
   CREDENTIALS?: ConnectionsEnv["CREDENTIALS"];
@@ -830,6 +832,7 @@ app.post("/api/assets/:id/analyze", async (c) => {
       servicesUrl: c.env.SERVICES_URL,
       token: c.env.CLAWNIFY_TOKEN,
       openrouterKey: c.env.OPENROUTER_API_KEY,
+      openrouterBaseUrl: c.env.OPENROUTER_BASE_URL,
     },
   );
   if ("failure" in res) return c.json(res.failure, 422);
@@ -1115,6 +1118,7 @@ function assembler(env: Bindings, projectBrief: string | null): Assembler | unde
       servicesUrl: env.SERVICES_URL,
       token: env.CLAWNIFY_TOKEN!,
       openrouterKey: env.OPENROUTER_API_KEY,
+      openrouterBaseUrl: env.OPENROUTER_BASE_URL,
     });
     if ("failure" in cut) return { error: cut.failure.detail ?? cut.failure.error };
     return { edl: (current) => autocutEdl(current, clips.map((x) => x.id), cut.result), notes: cut.result.notes };
@@ -1185,10 +1189,13 @@ async function instructContext(env: Bindings, projectId: string): Promise<Instru
     assetNames.set(`asset:${row.id}`, row.name);
     if (row.duration) sourceSeconds.set(`asset:${row.id}`, row.duration);
   }
-  const analysisCfg = { servicesUrl: env.SERVICES_URL, token: env.CLAWNIFY_TOKEN ?? "", openrouterKey: env.OPENROUTER_API_KEY };
-  const brief = (await get<{ brief: string | null }>("SELECT brief FROM edit_projects WHERE id = ?", [projectId]))?.brief ?? null;
+  const analysisCfg = { servicesUrl: env.SERVICES_URL, token: env.CLAWNIFY_TOKEN ?? "", openrouterKey: env.OPENROUTER_API_KEY, openrouterBaseUrl: env.OPENROUTER_BASE_URL };
+  const project = await get<{ brief: string | null; edl: string }>("SELECT brief, edl FROM edit_projects WHERE id = ?", [projectId]);
+  const brief = project?.brief ?? null;
+  const current = project && JSON.parse(project.edl) as Edl;
+  const soundtrack = current ? soundtrackBrief(current, await savedSoundtracks(current)) : "";
   return {
-    cfg: { openrouterKey: env.OPENROUTER_API_KEY, servicesUrl: env.SERVICES_URL },
+    cfg: { openrouterKey: env.OPENROUTER_API_KEY, openrouterBaseUrl: env.OPENROUTER_BASE_URL, servicesUrl: env.SERVICES_URL },
     assetNames,
     sourceSeconds,
     // What the model uses to act on what is in the footage.
@@ -1203,7 +1210,8 @@ async function instructContext(env: Bindings, projectId: string): Promise<Instru
         notes: r.result.notes,
       };
     },
-    assemble: assembler(env, brief),
+    soundtrack,
+    assemble: assembler(env, [brief, soundtrack].filter(Boolean).join("\n")),
     // Clips become videos of the project this one belongs to.
     clips: env.CLAWNIFY_TOKEN ? clipDeps(env, (await projectOf(projectId)) ?? projectId) : undefined,
   };
@@ -1222,7 +1230,7 @@ function clipDeps(env: Bindings, project: string): ClipDeps {
       if (t.status === "preparing" || t.status === "transcribing") return { wait: t.status };
       return { cues: t.status === "ready" ? parseVtt(t.vtt) : [], lang };
     },
-    ask: (prompt, schema) => modelJson(env.OPENROUTER_API_KEY, prompt, schema),
+    ask: (prompt, schema) => modelJson(env, prompt, schema),
     async createProject(id, name, edl, brief) {
       const checked = validateEdl(edl);
       if ("invalid" in checked) throw new Error(checked.invalid.detail);
@@ -1253,9 +1261,10 @@ function clipDeps(env: Bindings, project: string): ClipDeps {
 }
 
 /** One model call that answers in JSON of `schema`, on the org's own key. */
-async function modelJson(key: string | undefined, prompt: string, schema: object): Promise<{ json: unknown } | { error: string }> {
+async function modelJson(env: Bindings, prompt: string, schema: object): Promise<{ json: unknown } | { error: string }> {
+  const key = env.OPENROUTER_API_KEY;
   if (!key) return { error: "no OpenRouter key available to this app — add one in the dashboard's API Keys settings" };
-  const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+  const res = await fetch((env.OPENROUTER_BASE_URL ?? "https://openrouter.ai/api/v1") + "/chat/completions", {
     method: "POST",
     headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -1344,7 +1353,7 @@ app.post("/api/projects/:id/instruct", async (c) => {
     ctx.analyze,
     await instructHighlights(project.id),
     await askHistory(project.id),
-    { videos: await instructVideos(project.id), assemble: ctx.assemble, clips: ctx.clips, watchBudget: QUICK_WATCH_SECONDS },
+    { soundtrack: ctx.soundtrack, videos: await instructVideos(project.id), assemble: ctx.assemble, clips: ctx.clips, watchBudget: QUICK_WATCH_SECONDS },
   );
   // A failed exchange stays on screen but out of what the model reads next.
   await userSays("failure" in out);
@@ -1487,15 +1496,17 @@ app.post("/api/projects/:id/autocut", async (c) => {
     clips.push({ id: a.id, name: a.name });
   }
 
-  const brief = [project.brief, b.prompt].filter((s) => s?.trim()).join(" — ");
+  const current = JSON.parse(project.edl) as Edl;
+  const brief = [project.brief, b.prompt, soundtrackBrief(current, await savedSoundtracks(current))].filter((s) => s?.trim()).join("\n");
   const cut = await autocutAssets(clips, brief, {
     servicesUrl: c.env.SERVICES_URL,
     token: c.env.CLAWNIFY_TOKEN,
     openrouterKey: c.env.OPENROUTER_API_KEY,
+    openrouterBaseUrl: c.env.OPENROUTER_BASE_URL,
   });
   if ("failure" in cut) return c.json(cut.failure, 422);
 
-  const edl = autocutEdl(JSON.parse(project.edl) as Edl, clips.map((x) => x.id), cut.result);
+  const edl = autocutEdl(current, clips.map((x) => x.id), cut.result);
 
   const v = validateEdl(edl);
   if ("invalid" in v) return c.json(v.invalid, 422);

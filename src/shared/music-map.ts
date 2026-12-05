@@ -1,7 +1,13 @@
+import { fftRadix2InPlace } from "./linkseg/fft-radix2";
+
 // Source seconds throughout. An excerpt's offset belongs to its placement on
 // the timeline; moving or trimming it must never move the recording's map.
+export interface SongSegment { start: number; end: number; label: string }
+
 export interface MusicMap {
-  version: 1;
+  version: 1 | 2;
+  /** Functional sections inferred from the recording. Absent on legacy beat maps. */
+  segments?: SongSegment[];
   timebase: "source_seconds";
   duration: number;
   bpm: number | null;
@@ -132,6 +138,41 @@ function pulse(attacks: number[]) {
   return { bpm: Math.round(60 / quantile(gaps, 0.5)), beats };
 }
 
+// A compressed mix can have steady overall loudness even when snares and
+// cymbals mark the pulse. Measure the positive change at each frequency,
+// then require the same locally repeating, audible attacks as for bass.
+function spectralAttacks(samples: Float32Array, sampleRate: number): number[] {
+  const size = 1024;
+  const frame = new Float32Array(size * 2);
+  const window = Float32Array.from({ length: size }, (_, i) => 0.5 - 0.5 * Math.cos(2 * Math.PI * i / size));
+  const previous = new Float32Array(size / 2);
+  const attacks: number[] = [];
+  for (let bin = 0; Math.round(bin * sampleRate * HOP) < samples.length; bin++) {
+    const start = Math.round(bin * sampleRate * HOP) - size / 2;
+    frame.fill(0);
+    for (let i = 0; i < size; i++) frame[2 * i] = (samples[start + i] ?? 0) * window[i];
+    fftRadix2InPlace(frame, size);
+    let change = 0;
+    for (let k = 1; k < previous.length; k++) {
+      const level = Math.log1p(Math.hypot(frame[2 * k], frame[2 * k + 1]));
+      change += Math.max(0, level - previous[k]);
+      previous[k] = level;
+    }
+    attacks.push(change / previous.length);
+  }
+  // Level the onset envelope over one second. A loud stretch of voice or
+  // wind otherwise correlates with itself across a wide range of tempos.
+  const sums = [0];
+  for (const onset of attacks) sums.push(sums[sums.length - 1] + onset);
+  const leveled = attacks.map((onset, i) => {
+    const start = Math.max(0, i - 50), end = Math.min(attacks.length, i + 51);
+    const average = (sums[end] - sums[start]) / (end - start);
+    return (onset - average) / (average + 0.01);
+  });
+  const mean = leveled.reduce((sum, onset) => sum + onset, 0) / leveled.length;
+  return pulsePeriod(leveled.map(onset => onset - mean)) ? attacks : [];
+}
+
 export function analyzeMusic(samples: Float32Array, sampleRate: number): MusicMap {
   const duration = samples.length / sampleRate;
   if (!Number.isFinite(duration) || sampleRate < 1000 || duration <= 0 || duration > MAX_MUSIC_SECONDS) throw new Error("Choose an audio recording up to 10 minutes long.");
@@ -155,7 +196,8 @@ export function analyzeMusic(samples: Float32Array, sampleRate: number): MusicMa
     lastBass = bassLevel;
     lastFull = fullLevel;
   }
-  const rhythm = pulse(attacks);
+  let rhythm = pulse(attacks);
+  if (rhythm.bpm === null && power.some(value => value > 0.0001)) rhythm = pulse(spectralAttacks(samples, sampleRate));
   const cues: MusicMap["cues"] = [];
   if (rhythm.bpm !== null) {
     const gap = 3 * 60 / rhythm.bpm;

@@ -21,6 +21,20 @@ describe("recording-relative music structure", () => {
       }
     });
   }
+  it("finds rhythmic changes of timbre in a level mix", () => {
+    const pcm = new Float32Array(14 * rate);
+    let phase = 0;
+    for (let i = 0; i < pcm.length; i++) {
+      const t = i / rate;
+      // The note's loudness is fixed. The attack changes its frequency content.
+      const frequency = t % 0.5 < 0.08 ? 2700 : 1100;
+      phase += 2 * Math.PI * frequency / rate;
+      pcm[i] = 0.6 * Math.sin(phase);
+    }
+    const result = analyzeMusic(pcm, rate);
+    expect(result.bpm).toBe(120);
+    expect(result.beats.length).toBeGreaterThan(20);
+  });
   it("keeps irregular room noise and silence unsnapped", () => {
     const pcm = new Float32Array(rate * 14);
     expect(analyzeMusic(pcm, rate)).toMatchObject({ bpm: null, beats: [], sections: [{ start: 0, end: 14, energy: "quiet" }] });

@@ -247,6 +247,7 @@ export function JobStatus({ ask }: { ask: Ask }) {
 }
 
 export function AssistantPanel({
+  prepareSoundtrack,
   projectId,
   ask,
   pane,
@@ -261,6 +262,7 @@ export function AssistantPanel({
   projectId: string;
   ask: Ask;
   pane: "library" | "canvas" | "inspector";
+  prepareSoundtrack: () => Promise<void>;
   /** A change is still on its way to the server: the request would read the cut before it. */
   saving: boolean;
   canReframe: boolean;
@@ -295,6 +297,7 @@ export function AssistantPanel({
     const mine: AskMessage = { id: `local-${Date.now()}`, role: "user", text: instruction, author: null, applied: [], asked: false, failed: false };
     setMessages((m) => [...(m ?? []), mine]);
     try {
+      await prepareSoundtrack();
       const out = await api.send<{ edl: Edl; said: string; applied: string[]; asked: boolean }>(
         "POST",
         `/api/projects/${projectId}/instruct`,
@@ -315,6 +318,7 @@ export function AssistantPanel({
     setActing(`${jobId}:${action}`);
     setActErr("");
     try {
+      if (action === "run") await prepareSoundtrack();
       await act(jobId, action);
     } catch (e) {
       setActErr(String((e as Error).message));

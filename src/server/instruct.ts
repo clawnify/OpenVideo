@@ -31,6 +31,7 @@ const MAX_ROUNDS = 6;
 
 export interface InstructConfig {
   openrouterKey?: string;
+  openrouterBaseUrl?: string;
   servicesUrl?: string;
 }
 
@@ -762,6 +763,7 @@ export interface InstructState {
 
 /** Everything a step needs from the app that is not part of the request itself. */
 export interface InstructContext {
+  soundtrack?: string;
   cfg: InstructConfig;
   assetNames: Map<string, string>;
   /** Source length in seconds by `asset:<id>`, to know where a clip's window ends. */
@@ -790,6 +792,7 @@ export function startInstruction(
   highlights: InstructHighlight[] = [],
   history: InstructTurn[] = [],
   videos: InstructVideo[] = [],
+  soundtrack = "",
 ): InstructState {
   return {
     messages: [
@@ -797,7 +800,7 @@ export function startInstruction(
       ...history.slice(-HISTORY_TURNS).map((t) => ({ role: t.role, content: t.text.slice(0, 2000) })),
       {
         role: "user",
-        content: `The cut right now:\n${describeEdl(edl, assetNames)}${describeHighlights(highlights)}${describeVideos(videos)}\n\nWhat to change: ${instruction}`,
+        content: `The cut right now:\n${describeEdl(edl, assetNames)}${describeHighlights(highlights)}${describeVideos(videos)}${soundtrack}\n\nWhat to change: ${instruction}`,
       },
     ],
     draft: structuredClone(edl),
@@ -953,7 +956,7 @@ export async function instructStep(
       (op.name !== "make_clips" || (videos.size > 0 && !!ctx.clips)) &&
       (op.name !== "reframe" || !!ctx.clips),
   );
-  const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+  const res = await fetch((ctx.cfg.openrouterBaseUrl ?? "https://openrouter.ai/api/v1") + "/chat/completions", {
     method: "POST",
     headers: { Authorization: `Bearer ${ctx.cfg.openrouterKey}`, "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -1075,7 +1078,7 @@ export async function instructEdit(
   /** Videos it may add, how to build a cut from several of them, and how much
    *  footage this run may watch: past it, it stops with `background` and
    *  changes nothing (omitted in a background job: no limit). */
-  more: { videos?: InstructVideo[]; assemble?: Assembler; clips?: ClipDeps; watchBudget?: number } = {},
+  more: { soundtrack?: string; videos?: InstructVideo[]; assemble?: Assembler; clips?: ClipDeps; watchBudget?: number } = {},
 ): Promise<InstructDone> {
   if (!cfg.openrouterKey) {
     return {
@@ -1086,7 +1089,7 @@ export async function instructEdit(
     };
   }
   const ctx: InstructContext = { cfg, assetNames, sourceSeconds, analyze, highlights, assemble: more.assemble, clips: more.clips, watchBudget: more.watchBudget };
-  let state = startInstruction(edl, instruction, assetNames, highlights, history, more.videos ?? []);
+  let state = startInstruction(edl, instruction, assetNames, highlights, history, more.videos ?? [], more.soundtrack);
   for (;;) {
     const out = await instructStep(state, ctx);
     if ("done" in out) return out.done;

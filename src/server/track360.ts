@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { SECTION_MODEL } from "../shared/section-model";
 import { TRACK_MODEL as MODEL, TRACK_RUNTIME as RUNTIME } from "../shared/track-files";
 
 // The files the editor follows someone through a 360 clip with
@@ -12,6 +13,7 @@ import { TRACK_MODEL as MODEL, TRACK_RUNTIME as RUNTIME } from "../shared/track-
 // refused, so a changed upstream can't put other code in the editor.
 
 const FILES: Record<string, { url: string; sha256: string; type: string }> = {
+  [SECTION_MODEL.file]: { url: SECTION_MODEL.url, sha256: SECTION_MODEL.sha256, type: "application/octet-stream" },
   [MODEL]: {
     url: "https://huggingface.co/onnx-community/rfdetr_nano-ONNX/resolve/eae21cee0687a91bcf9fa071605c48d7705d2d91/onnx/model_q4.onnx",
     sha256: "cfd630912e69c2f1ba83643a004035243bbe477d721f3b1894fdca68b55d9946",

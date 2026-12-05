@@ -24,7 +24,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { blockHeight, fitTop, lineStep, wrapLines } from "../shared/textLayout";
 import { keepEdgeFades, splitClip } from "../shared/split";
 import { edgeScroll } from "./edge-scroll";
-import { musicFor } from "./music-analysis";
+import { useSoundtrack } from "./use-soundtrack";
 import { nearBeat, placedBeats, type MusicMap } from "../shared/music-map";
 import { drawnStroke, maxStrokeWidth, outlineShadow } from "../shared/outline";
 import {
@@ -1438,34 +1438,15 @@ export function EditEditor({
   // ── derived timeline ──────────────────────────────────────────────────────
   const segments = useMemo(() => mainSegments(view, srcDur), [view, srcDur]);
   const total = cutEnd(segments);
-  const [musicId, setMusicId] = useState<string | null>(null);
-  const [analysis, setAnalysis] = useState<{ src: string; map?: MusicMap; error?: string } | null>(null);
-  const musicTrack = view.audio?.find(track => track.elements.some(e => e.id === musicId));
-  const musicClip = musicTrack?.elements.find(e => e.id === musicId);
-  const recording = musicClip && resolveAsset(musicClip.src);
-  const recordingId = recording?.id;
-  const recordingDuration = recording?.duration;
-  const recordingSize = recording?.size;
-  useEffect(() => {
-    if (!recordingId) return;
-    let active = true;
-    setAnalysis({ src: recordingId });
-    musicFor(recordingId, recordingDuration, recordingSize).then(
-      map => { if (active) setAnalysis({ src: recordingId, map }); },
-      err => { if (active) setAnalysis({ src: recordingId, error: err.message }); },
-    );
-    return () => { active = false; };
-  }, [recordingId, recordingDuration, recordingSize]);
-  const map = analysis?.src === recordingId ? analysis?.map : undefined;
-  const beats = useMemo(() => map && musicClip && !musicTrack?.muted && musicClip.volume !== 0
-    ? placedBeats(map, musicClip, total, view.output.fps) : [], [map, musicClip, musicTrack?.muted, total, view.output.fps]);
+  const { maps: musicMaps, sources: musicSources, prepare: prepareSoundtrack } = useSoundtrack(view.audio, assets);
+  const [snapMusic, setSnapMusic] = useState(false);
+  const beats = useMemo(() => {
+    if (!snapMusic) return [];
+    const marks = (view.audio ?? []).filter(t => !t.muted).flatMap(t => t.elements.flatMap(clip =>
+      clip.volume !== 0 && musicMaps[clip.src] ? placedBeats(musicMaps[clip.src], clip, total, view.output.fps) : []));
+    return [...new Set(marks)].sort((a, b) => a - b);
+  }, [view.audio, view.output.fps, musicMaps, snapMusic, total]);
   const chosenAudio = sel?.area === "aud" ? view.audio?.[sel.ti]?.elements[sel.i] : undefined;
-  const chosenAsset = chosenAudio && resolveAsset(chosenAudio.src);
-  const canMeasure = chosenAsset && isAudioAsset(chosenAsset) && !chosenAsset.media_uid;
-  const musicStatus = !recordingId ? "" : analysis?.src === recordingId && analysis.error ? analysis.error
-    : !map ? "Finding beats…" : musicTrack?.muted || musicClip?.volume === 0 ? "Beat track muted"
-    : map.bpm === null ? "No reliable beat" : !beats.length ? "No beats in this excerpt" : `${map.bpm} BPM`;
-
 
   // 360 clips: once its render is done, a clip plays from it, as the export
   // will (shared/render360.ts). The timeline and the inspector edit the cut
@@ -1857,6 +1838,7 @@ export function EditEditor({
       )}
       {autocutOpen && (
         <AutocutModal
+          prepareSoundtrack={prepareSoundtrack}
           projectId={initial.id}
           clips={timelineClips}
           brief={brief}
@@ -1931,6 +1913,7 @@ export function EditEditor({
         </div>
         {aiOpen ? (
           <AssistantPanel
+            prepareSoundtrack={prepareSoundtrack}
             projectId={initial.id}
             ask={ask}
             pane={pane}
@@ -1953,7 +1936,7 @@ export function EditEditor({
             pane={pane}
             edl={view}
             doc={edl}
-            musicMap={chosenAudio && chosenAudio.id === musicId ? map : undefined}
+            musicMap={chosenAudio && musicMaps[chosenAudio.src]}
             updateDoc={updateDoc}
             sel={sel}
             update={update}
@@ -1991,11 +1974,8 @@ export function EditEditor({
         srcDur={srcDur}
         resolveAsset={resolveAsset}
         beats={beats}
-        musicStatus={musicStatus}
-        beatControls={canMeasure && chosenAudio?.id !== musicId
-          ? <button className="shrink-0 flex items-center gap-1 text-fine text-foreground" title="Find beats in this recording" aria-label="Find beats in this recording" onClick={() => setMusicId(chosenAudio!.id)}><Music className="w-4 h-4" />Find beats</button>
-          : null}
-        hideBeats={() => setMusicId(null)}
+        beatControls={musicSources.some(a => musicMaps["asset:" + a.id]?.beats.length) ?
+          <button type="button" className="shrink-0 flex items-center gap-1 text-fine" aria-pressed={snapMusic} title="Snap manual edits to beats" onClick={() => setSnapMusic(v => !v)}><Music className="w-4 h-4" />Snap to beats</button> : null}
         splitAtPlayhead={splitAtPlayhead}
         splitAt={splitAt}
         deleteSelected={deleteSelected}
@@ -2012,6 +1992,7 @@ export function EditEditor({
 // ── auto-cut modal ──────────────────────────────────────────────────────────
 
 function AutocutModal({
+  prepareSoundtrack,
   projectId,
   clips,
   brief,
@@ -2021,6 +2002,7 @@ function AutocutModal({
 }: {
   projectId: string;
   clips: Asset[];
+  prepareSoundtrack: () => Promise<void>;
   brief: string;
   setBrief: (b: string) => void;
   onClose: () => void;
@@ -2033,6 +2015,7 @@ function AutocutModal({
     setRunning(true);
     setMsg("Watching all clips together — this takes a minute for long footage…");
     try {
+      await prepareSoundtrack();
       const res = await api.send<EditProject & { notes?: string }>("POST", `/api/projects/${projectId}/autocut`, {
         asset_ids: clips.map((c) => c.id),
       });
@@ -6600,6 +6583,9 @@ function Inspector({
         <Zone>Audio</Zone>
         {musicMap && <details className="text-fine text-muted">
           <summary className="cursor-pointer">Music structure · {musicMap.beats.length} beats</summary>
+          {musicMap.segments?.map(part => <div key={part.start} className="flex items-center justify-between gap-2">
+            <span className="tabular-nums">{part.start.toFixed(2)} – {part.end.toFixed(2)} s</span><span>{part.label}</span>
+          </div>)}
           {musicMap.cues.map(cue => <div key={cue.at} className="flex items-center justify-between gap-2">
             <span className="tabular-nums">{cue.at.toFixed(2)} s</span>
             <span>{cue.kind === "pulse_enters" ? "First measured beat" : "Beat returns"}</span>
@@ -7262,7 +7248,7 @@ function TimelinePanel({
   update,
   srcDur,
   resolveAsset,
-  beats, musicStatus, beatControls, hideBeats,
+  beats, beatControls,
   splitAtPlayhead,
   splitAt,
   deleteSelected,
@@ -7290,9 +7276,7 @@ function TimelinePanel({
   srcDur: (src: string) => number | undefined;
   resolveAsset: (src: string) => Asset | undefined;
   beats: number[];
-  musicStatus: string;
   beatControls: React.ReactNode;
-  hideBeats: () => void;
   splitAtPlayhead: () => void;
   /** Split the main-track clip under a timeline time (right-click "Split here"). */
   splitAt: (t: number) => void;
@@ -7494,7 +7478,6 @@ function TimelinePanel({
           <Scissors className="w-4 h-4" />
         </button>
         {beatControls}
-        {musicStatus && <button className="text-fine text-muted hover:text-foreground truncate" onClick={hideBeats} title="Turn off beat snapping" aria-label={`Turn off beat snapping. ${musicStatus}`}>{musicStatus} ×</button>}
         <button onClick={deleteSelected} disabled={!sel} className={btnIcon} aria-label="Delete selected" title="Delete selected">
           <Trash2 className="w-4 h-4" />
         </button>
