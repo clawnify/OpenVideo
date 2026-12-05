@@ -51,6 +51,7 @@ export interface MediaPlayback {
   hls: string;
   /** A frame at any second: put the seconds in place of `{time}`. */
   thumbnail: string;
+  download: string;
 }
 
 async function call<T>(
@@ -243,15 +244,6 @@ export async function mediaPlayback(
 ): Promise<{ playback: MediaPlayback } | { failure: MediaFailure }> {
   const res = await call<MediaPlayback>(cfg, `/${uid}/playback`, { method: "POST" });
   return "failure" in res ? res : { playback: res.data };
-}
-
-/**
- * The video's MP4, signed and short-lived, which serves the ranges a video
- * element asks for. Fails `not_ready` until `prepare` has made it.
- */
-export async function mediaDownload(cfg: MediaConfig, uid: string): Promise<{ url: string } | { failure: MediaFailure }> {
-  const res = await call<{ url: string }>(cfg, `/${uid}/download`, { method: "POST" });
-  return "failure" in res ? res : { url: res.data.url };
 }
 
 /** A frame at `seconds`, as a URL the browser can load directly. */

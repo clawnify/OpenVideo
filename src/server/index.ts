@@ -21,7 +21,6 @@ import {
   deleteMedia,
   frameUrl,
   importMedia,
-  mediaDownload,
   mediaPlayback,
   mediaState,
   mediaTranscript,
@@ -561,13 +560,10 @@ app.get("/api/assets/:id/source", async (c) => {
   if (!asset) return c.json({ error: "Not found" }, 404);
   if (!asset.media_uid) return c.redirect(`/api/uploads/${encodeURIComponent(asset.key)}`, 302);
 
-  // shortcut: each request signs a new link (a Stream API call on the service).
-  // Few things load a whole file (overlays, the length probe); cache the link
-  // per asset if that grows.
   const cfg = { servicesUrl: c.env.SERVICES_URL, token: c.env.CLAWNIFY_TOKEN };
-  const file = await mediaDownload(cfg, asset.media_uid);
-  if ("failure" in file) return c.json(file.failure, file.failure.error === "not_ready" ? 409 : 502);
-  return c.redirect(file.url, 302);
+  const play = await mediaPlayback(cfg, asset.media_uid);
+  if ("failure" in play) return c.json(play.failure, 502);
+  return c.redirect(play.playback.download, 302);
 });
 
 /**
