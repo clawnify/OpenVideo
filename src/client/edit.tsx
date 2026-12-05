@@ -25,7 +25,8 @@ import { blockHeight, fitTop, lineStep, wrapLines } from "../shared/textLayout";
 import { keepEdgeFades, splitClip } from "../shared/split";
 import { edgeScroll } from "./edge-scroll";
 import { useSoundtrack } from "./use-soundtrack";
-import { nearBeat, placedBeats, type MusicMap } from "../shared/music-map";
+import { moveMain } from "../shared/move-main";
+import { nearBeat, placedGuides, mergeGuides, visibleGuides, type MusicGuide, type MusicMap } from "../shared/music-map";
 import { drawnStroke, maxStrokeWidth, outlineShadow } from "../shared/outline";
 import {
   DEFAULT_CAPTIONS,
@@ -214,6 +215,7 @@ const readyFootage = (f: FootageList): Asset[] =>
   f.items.flatMap((i) => (i.status === "ready" && i.asset ? [i.asset] : []));
 
 interface MainVideo {
+  gapBefore?: number;
   id: string;
   type: "video";
   src: string;
@@ -251,6 +253,7 @@ type Framing = Pick<MainVideo, "fit" | "anchor" | "crop" | "split">;
 /** Where an overlay sits in one format's frame. */
 type Placement = { x: number; y: number; width?: number; fontSize?: number };
 interface MainImage {
+  gapBefore?: number;
   id: string;
   type: "image";
   src: string;
@@ -595,6 +598,7 @@ function mainSegments(edl: Edl, srcDur: (src: string) => number | undefined) {
     els.map((el) => mainDur(el, srcDur)),
     els.map((el) => el.transition),
     edl.output.fps,
+    els.map((el) => el.gapBefore),
   );
   return els.map((el, i) => ({ el, i, ...placed[i] }));
 }
@@ -1440,12 +1444,13 @@ export function EditEditor({
   const total = cutEnd(segments);
   const { maps: musicMaps, sources: musicSources, prepare: prepareSoundtrack } = useSoundtrack(view.audio, assets);
   const [snapMusic, setSnapMusic] = useState(false);
-  const beats = useMemo(() => {
+  const guides = useMemo(() => {
     if (!snapMusic) return [];
     const marks = (view.audio ?? []).filter(t => !t.muted).flatMap(t => t.elements.flatMap(clip =>
-      clip.volume !== 0 && musicMaps[clip.src] ? placedBeats(musicMaps[clip.src], clip, total, view.output.fps) : []));
-    return [...new Set(marks)].sort((a, b) => a - b);
+      clip.volume !== 0 && musicMaps[clip.src] ? placedGuides(musicMaps[clip.src], clip, total, view.output.fps) : []));
+    return mergeGuides(marks);
   }, [view.audio, view.output.fps, musicMaps, snapMusic, total]);
+  const beats = useMemo(() => guides.map(g => g.time), [guides]);
   const chosenAudio = sel?.area === "aud" ? view.audio?.[sel.ti]?.elements[sel.i] : undefined;
 
   // 360 clips: once its render is done, a clip plays from it, as the export
@@ -1973,9 +1978,10 @@ export function EditEditor({
         update={update}
         srcDur={srcDur}
         resolveAsset={resolveAsset}
+        guides={guides}
         beats={beats}
         beatControls={musicSources.some(a => musicMaps["asset:" + a.id]?.beats.length) ?
-          <button type="button" className="shrink-0 flex items-center gap-1 text-fine" aria-pressed={snapMusic} title="Snap manual edits to beats" onClick={() => setSnapMusic(v => !v)}><Music className="w-4 h-4" />Snap to beats</button> : null}
+          <button type="button" className="shrink-0 flex items-center gap-1 text-fine" aria-pressed={snapMusic} title="Show the music grid and snap edits. Thick lines mark section changes, thin lines mark bar starts, and dashed lines mark beats." onClick={() => setSnapMusic(v => !v)}><Music className="w-4 h-4" />Snap to beats</button> : null}
         splitAtPlayhead={splitAtPlayhead}
         splitAt={splitAt}
         deleteSelected={deleteSelected}
@@ -4217,8 +4223,8 @@ function Player({
     return () => ro.disconnect();
   }, [edl.output.width, edl.output.height]);
 
-  const active = segments.find((s) => playhead >= s.start && playhead < s.start + s.dur) ?? segments[segments.length - 1];
   const cutLength = cutEnd(segments);
+  const active = playhead >= cutLength ? segments.at(-1) : segments.find(s => playhead >= s.start && playhead < s.start + s.dur);
   // A transition under way, centred on its cut: both clips on screen from
   // `before` ahead of the cut to `after` past it. The clip under the playhead
   // stays `active`, the one the clock follows; the other plays alongside it,
@@ -7248,7 +7254,7 @@ function TimelinePanel({
   update,
   srcDur,
   resolveAsset,
-  beats, beatControls,
+  guides, beats, beatControls,
   splitAtPlayhead,
   splitAt,
   deleteSelected,
@@ -7275,6 +7281,7 @@ function TimelinePanel({
   update: (fn: (d: Edl) => void, coalesce?: boolean) => void;
   srcDur: (src: string) => number | undefined;
   resolveAsset: (src: string) => Asset | undefined;
+  guides: MusicGuide[];
   beats: number[];
   beatControls: React.ReactNode;
   splitAtPlayhead: () => void;
@@ -7287,6 +7294,7 @@ function TimelinePanel({
 }) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const [zoom, setZoom] = useState(40); // px per second
+  const guideLines = useMemo(() => visibleGuides(guides, zoom), [guides, zoom]);
   const [mainH, setMainH] = useStoredSize(TRACK_H);
   const wideHead = useMinWidth(640);
   const headW = wideHead ? HEAD_W.wide : HEAD_W.narrow;
@@ -7304,10 +7312,10 @@ function TimelinePanel({
     return () => ro.disconnect();
   }, []);
   const width = Math.max(300, (total || 10) * zoom + 60, viewW - headW);
-  const dragMain = useRef<{ from: number; over: number } | null>(null);
+  const [moving, setMoving] = useState<{ i: number; start: number } | null>(null);
   // Timeline seconds under the last right-click, for "Split here".
   const menuAt = useRef(0);
-  const [, bump] = useState(0);
+
 
   const timeAt = (clientX: number) => {
     const el = scrollRef.current!;
@@ -7332,8 +7340,53 @@ function TimelinePanel({
     window.addEventListener("pointerup", up);
   };
 
+  const moveClip = (i: number) => (e: React.PointerEvent) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    setSel({ area: "main", i });
+    const target = e.currentTarget as HTMLElement;
+    const scroller = scrollRef.current!;
+    const startX = e.clientX, scroll0 = scroller.scrollLeft;
+    const start = segments[i].start;
+    let desired = start, dragged = false;
+    const apply = (x: number) => {
+      const px = x - startX + scroller.scrollLeft - scroll0;
+      if (!dragged && Math.abs(px) < 4) return;
+      dragged = true;
+      desired = nearBeat(Math.max(0, start + px / zoom), beats, Math.min(0.075, SNAP_PX / zoom));
+      const placement = moveMain(edl.main.elements, segments, i, desired, edl.output.fps, SNAP_PX / zoom);
+      const preview = mainSegments({ ...edl, main: { elements: placement.clips } }, srcDur);
+      setMoving({ i, start: preview[placement.index].start });
+    };
+    const auto = edgeScroll(scroller, headW, apply);
+    const move = (ev: PointerEvent) => { apply(ev.clientX); if (dragged) auto.move(ev.clientX); };
+    const end = (ev: PointerEvent) => {
+      auto.stop();
+      if (dragged && ev.type === "pointerup") {
+        update(d => {
+          const index = d.main.elements.findIndex(el => el.id === segments[i].el.id);
+          if (index < 0) return;
+          const placement = moveMain(d.main.elements, mainSegments(d, srcDur), index, desired, d.output.fps, SNAP_PX / zoom);
+          d.main.elements = placement.clips;
+          setSel({ area: "main", i: placement.index });
+        });
+      }
+      setMoving(null);
+      target.removeEventListener("pointermove", move);
+      target.removeEventListener("pointerup", end);
+      target.removeEventListener("pointercancel", end);
+      target.removeEventListener("lostpointercapture", end);
+    };
+    target.setPointerCapture(e.pointerId);
+    target.addEventListener("pointermove", move);
+    target.addEventListener("pointerup", end);
+    target.addEventListener("pointercancel", end);
+    target.addEventListener("lostpointercapture", end);
+  };
+
   // Trim handles (main clips): pointer drag on the left/right 8px.
   const trimDrag = (i: number, side: "l" | "r") => (e: React.PointerEvent) => {
+    if (e.button !== 0) return;
     e.stopPropagation();
     e.preventDefault();
     setSel({ area: "main", i });
@@ -7357,43 +7410,41 @@ function TimelinePanel({
     // Where the trimmed edge now sits on the timeline: the clip's end for the
     // right handle, its start for the left (where the new in-point now plays).
     let cut: number | null = null;
+    let changed = false;
     // Seconds dragged: the pointer's travel plus however far the timeline scrolled under it.
     const apply = (clientX: number) => {
       let ds = (clientX - startX + scroller.scrollLeft - scroll0) / zoom;
-      const tail = segments[i].start + segments[i].dur;
-      const beat = side === "r" ? nearBeat(tail + ds, beats, Math.min(0.075, SNAP_PX / zoom)) : tail + ds;
-      if (side === "r" && beats.includes(beat)) ds = beat - segments[i].start - mainDur(orig, srcDur);
+      const { start, dur } = segments[i];
+      const edge = side === "l" ? start : start + dur;
+      const beat = nearBeat(edge + ds, beats, Math.min(0.075, SNAP_PX / zoom));
+      if (beats.includes(beat)) ds = beat - edge;
       else if (ranges.length) ds = snap(edge0 + ds) - edge0;
+      if (side === "l" && orig.duration === undefined && src === undefined) return;
       update((d) => {
         const t = d.main.elements[i];
-        if (t.type === "image") {
-          const o = orig as MainImage;
-          t.duration = Math.max(0.2, side === "r" ? o.duration + ds : o.duration - ds);
-        } else if ((orig as MainVideo).duration !== undefined) {
-          // Play-window form: left handle moves the in-point (window shrinks),
-          // right handle grows/shrinks the window; export clamps to the source.
-          const o = orig as MainVideo;
-          const tv = t as MainVideo;
-          if (side === "l") {
-            const shift = Math.max(-(o.trimStart ?? 0), Math.min(ds, o.duration! - 0.2));
-            tv.trimStart = Math.round(((o.trimStart ?? 0) + shift) * 100) / 100;
-            tv.duration = Math.round((o.duration! - shift) * 100) / 100;
-          } else {
-            tv.duration = Math.max(0.2, Math.round((o.duration! + ds) * 100) / 100);
-          }
-        } else if (src !== undefined) {
-          const o = orig as MainVideo;
-          if (side === "l") {
-            const ns = Math.max(0, Math.min((o.trimStart ?? 0) + ds, src - (o.trimEnd ?? 0) - 0.2));
-            (t as MainVideo).trimStart = Math.round(ns * 100) / 100;
-          } else {
-            const ne = Math.max(0, Math.min((o.trimEnd ?? 0) - ds, src - (o.trimStart ?? 0) - 0.2));
-            (t as MainVideo).trimEnd = Math.round(ne * 100) / 100;
-          }
+        if (!t || t.id !== orig.id) return;
+        if (side === "l") {
+          const fps = edl.output.fps;
+          const gap = Math.round((orig.gapBefore ?? 0) * fps);
+          const sourceRoom = orig.type === "video" ? Math.floor((orig.trimStart ?? 0) * fps + 1e-8) : gap;
+          const canShorten = Math.max(0, Math.round(dur * fps) - Math.ceil(0.2 * fps));
+          const frames = Math.min(canShorten,
+            Math.max(-Math.min(gap, sourceRoom), Math.round(ds * fps)));
+          const shift = frames / fps;
+          if (gap + frames) t.gapBefore = (gap + frames) / fps;
+          else delete t.gapBefore;
+          if (t.type === "video" && orig.type === "video") t.trimStart = Math.max(0, (orig.trimStart ?? 0) + shift);
+          if (orig.duration !== undefined) t.duration = orig.duration - shift;
+        } else if (orig.duration !== undefined) {
+          t.duration = Math.max(0.2, Math.round((orig.duration + ds) * 100) / 100);
+        } else if (src !== undefined && orig.type === "video" && t.type === "video") {
+          const end = Math.max(0, Math.min((orig.trimEnd ?? 0) - ds, src - (orig.trimStart ?? 0) - 0.2));
+          t.trimEnd = Math.round(end * 100) / 100;
         }
         const seg = mainSegments(d, srcDur)[i];
         if (seg) cut = side === "r" ? seg.start + seg.dur : seg.start;
-      }, true);
+      }, changed);
+      changed = true;
     };
     const auto = edgeScroll(scroller, headW, apply);
     const move = (ev: PointerEvent) => {
@@ -7520,7 +7571,7 @@ function TimelinePanel({
           if (t === e.currentTarget || t.dataset.empty !== undefined) setSel(null);
         }}
       >
-        <div style={{ width: width + headW }} className="relative" data-empty>
+        <div style={{ width: width + headW }} className="relative bg-surface-sunken/50" data-empty>
           {/* ruler */}
           <div className="sticky top-0 z-20 flex bg-surface" style={{ height: RULER_H }}>
             <div style={{ width: headW }} className="shrink-0 border-r border-b border-border bg-surface" />
@@ -7530,7 +7581,6 @@ function TimelinePanel({
                   {t % 1 === 0 ? fmtTime(t) : ""}
                 </div>
               ))}
-              {beats.map(t => <span key={t} aria-hidden="true" className="absolute bottom-0 h-1.5 border-l border-track-audio pointer-events-none" style={{ left: t * zoom }} />)}
               {commentMarks.map((c) => (
                 <button
                   key={c.id}
@@ -7547,6 +7597,14 @@ function TimelinePanel({
             </div>
           </div>
 
+          {/* Guides sit on the lane background. Clip faces and controls paint above them. */}
+          <div aria-hidden="true" data-music-grid className="absolute bottom-0 right-0 pointer-events-none overflow-hidden" style={{ top: RULER_H, left: headW }}>
+            {guideLines.map(g => <span key={g.time} data-music-guide={g.kind} className="absolute inset-y-0 border-track-audio" style={{
+              left: g.time * zoom, borderLeftWidth: g.kind === "section" ? 3 : 1,
+              borderLeftStyle: g.kind === "beat" ? "dashed" : "solid",
+              opacity: g.kind === "beat" ? 0.55 : g.kind === "downbeat" ? 0.8 : 1,
+            }} />)}
+          </div>
           {/* main track */}
           <TrackRow label="Video" icon={<Film className="w-3.5 h-3.5" />} wide={wideHead} height={mainH} group>
             {segments.map((seg) => {
@@ -7569,36 +7627,19 @@ function TimelinePanel({
                 <ContextMenu key={seg.el.id}>
                 <ContextMenuTrigger asChild>
                 <div
-                  draggable
+                  data-main-clip={seg.el.id}
+                  onDragStart={e => e.preventDefault()}
                   onContextMenu={(e) => {
                     // Where the right-click landed, in timeline seconds.
                     const box = e.currentTarget.getBoundingClientRect();
                     menuAt.current = seg.start + (e.clientX - box.left) / zoom;
                     setSel({ area: "main", i: seg.i });
                   }}
-                  onDragStart={() => (dragMain.current = { from: seg.i, over: seg.i })}
-                  onDragOver={(e) => {
-                    e.preventDefault();
-                    if (dragMain.current) dragMain.current.over = seg.i;
-                  }}
-                  onDragEnd={() => {
-                    const d = dragMain.current;
-                    dragMain.current = null;
-                    if (!d || d.from === d.over) return;
-                    update((doc) => {
-                      const [m] = doc.main.elements.splice(d.from, 1);
-                      doc.main.elements.splice(d.over, 0, m);
-                    });
-                    bump((n) => n + 1);
-                  }}
-                  onPointerDown={(e) => {
-                    e.stopPropagation();
-                    setSel({ area: "main", i: seg.i });
-                  }}
-                  className={`absolute top-1 bottom-1 rounded-xs overflow-hidden bg-black cursor-grab ${
+                  onPointerDown={moveClip(seg.i)}
+                  className={`absolute top-1 bottom-1 rounded-xs overflow-hidden bg-black cursor-grab touch-none select-none ${
                     selected && !onHighlight ? "ring-2 ring-foreground" : "shadow-edge"
                   }`}
-                  style={{ left: seg.start * zoom, width: w }}
+                  style={{ left: (moving?.i === seg.i ? moving.start : seg.start) * zoom, width: w, zIndex: moving?.i === seg.i ? 11 : undefined }}
                   title={onHighlight ? `${a?.name}, cut to a highlight` : a?.name}
                 >
                   {seg.el.type === "video" && stripAsset && seg.dur > 0 ? (
@@ -7652,7 +7693,7 @@ function TimelinePanel({
                       {clip360.get(seg.i)}
                     </div>
                   )}
-                  <div onPointerDown={trimDrag(seg.i, "l")} className="absolute left-0 top-0 bottom-0 w-2 cursor-ew-resize bg-white/0 hover:bg-white/30" />
+                  <div data-trim="left" onPointerDown={trimDrag(seg.i, "l")} className="absolute left-0 top-0 bottom-0 w-2 cursor-ew-resize bg-white/0 hover:bg-white/30" />
                   <div onPointerDown={trimDrag(seg.i, "r")} className="absolute right-0 top-0 bottom-0 w-2 cursor-ew-resize bg-white/0 hover:bg-white/30" />
                 </div>
                 </ContextMenuTrigger>
@@ -7675,15 +7716,14 @@ function TimelinePanel({
                 </ContextMenu>
               );
             })}
-            {/* Each cut between two clips carries a mark, centred in the gap: its
-                transition's icon, or (on hover) the way to add one. A transition
+            {/* The transition button sits inside the incoming clip, clear of the trim handle. A transition
                 also tints the stretch it plays, half each side of the cut, without
                 taking the pointer from the clips' trim handles under it. */}
-            {segments.slice(1).map((seg) => {
+            {segments.slice(1).filter(seg => !Math.round((seg.el.gapBefore ?? 0) * edl.output.fps)).map((seg) => {
               const t = seg.el.transition;
               const span = seg.before + seg.after;
               const chosen = sel?.area === "cut" && sel.i === seg.i;
-              const at = seg.start * zoom - CLIP_GAP / 2;
+              const at = seg.start * zoom + 8;
               return (
                 <div key={`cut-${seg.el.id}`}>
                   {t && span > 0 && (
@@ -7701,7 +7741,7 @@ function TimelinePanel({
                     className={`absolute z-[6] top-1/2 grid place-items-center w-5 h-5 rounded-xs bg-surface shadow-raised ${
                       t ? "text-foreground" : "text-muted opacity-0 group-hover/track:opacity-100 focus-visible:opacity-100"
                     } ${chosen ? "ring-2 ring-foreground opacity-100" : ""}`}
-                    style={{ left: at, transform: "translate(-50%, -50%)" }}
+                    style={{ left: at, transform: "translateY(-50%)" }}
                     title={t ? `${transitionName(t.type)}, ${span.toFixed(1)}s` : "Add transition"}
                     aria-label={t ? `${transitionName(t.type)} between clips ${seg.i} and ${seg.i + 1}` : `Add a transition between clips ${seg.i} and ${seg.i + 1}`}
                   >
@@ -7739,7 +7779,7 @@ function TimelinePanel({
                     onPointerDown={floatDrag("ovl", ti, i, "move")}
                     className={`absolute top-1 bottom-1 rounded-xs px-1.5 text-fine flex items-center gap-1 truncate cursor-grab ${
                       selected ? "ring-2 ring-foreground" : ""
-                    } ${el.type === "text" ? "bg-track-text-tint text-track-text" : "bg-track-image-tint text-track-image"} ${track.hidden ? "opacity-40" : ""}`}
+                    } ${el.type === "text" ? "bg-track-text-tint text-track-text" : "bg-track-image-tint text-track-image"} ${track.hidden ? "after:absolute after:inset-0 after:bg-surface/60 after:pointer-events-none" : ""}`}
                     style={{ left: el.startTime * zoom, width: Math.max(14, el.duration * zoom) }}
                   >
                     <FadeRamps fadeIn={el.fadeIn} fadeOut={el.fadeOut} heard={heardFor(el.startTime, el.duration, total)} zoom={zoom} height={rowH - 8} />
@@ -7783,7 +7823,7 @@ function TimelinePanel({
                     onPointerDown={floatDrag("aud", ti, i, "move")}
                     className={`absolute top-1 bottom-1 rounded-xs overflow-hidden bg-track-audio cursor-grab ${
                       selected ? "ring-2 ring-foreground" : ""
-                    } ${track.muted ? "opacity-40" : ""}`}
+                    } ${track.muted ? "after:absolute after:inset-0 after:bg-surface/60 after:pointer-events-none" : ""}`}
                     style={{ left: el.startTime * zoom, width: w }}
                     title={a?.name}
                   >
@@ -7848,7 +7888,7 @@ function TrackRow({
   return (
     <div className="flex" style={{ height }}>
       {wide ? (
-        <div style={{ width: HEAD_W.wide }} className="shrink-0 border-r border-b border-border px-2 flex items-center justify-between bg-surface sticky left-0 z-10">
+        <div style={{ width: HEAD_W.wide }} className="shrink-0 border-r border-b border-border px-2 flex items-center justify-between bg-surface sticky left-0 z-[15]">
           <span className="text-fine text-muted truncate">{label}</span>
           {action}
         </div>
@@ -7856,7 +7896,7 @@ function TrackRow({
         <div
           style={{ width: HEAD_W.narrow }}
           title={label}
-          className="shrink-0 border-r border-b border-border flex flex-col items-center justify-center gap-0.5 bg-surface sticky left-0 z-10 text-muted"
+          className="shrink-0 border-r border-b border-border flex flex-col items-center justify-center gap-0.5 bg-surface sticky left-0 z-[15] text-muted"
         >
           <span className="sr-only">{label}</span>
           <span aria-hidden className="flex items-center gap-px text-fine tabular-nums">
@@ -7866,7 +7906,7 @@ function TrackRow({
           {action}
         </div>
       )}
-      <div className={`relative flex-1 border-b border-border bg-surface-sunken/50 ${group ? "group/track" : ""}`} data-empty>
+      <div className={`relative flex-1 border-b border-border ${group ? "group/track" : ""}`} data-empty>
         {children}
       </div>
     </div>

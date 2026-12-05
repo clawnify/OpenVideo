@@ -1,4 +1,4 @@
-import { savedSoundtracks, soundtrackBrief } from "./soundtrack";
+import { soundtrackBrief } from "./soundtrack";
 import { reframing, readFraming, requestFraming } from "./reframe";
 import { dropProjectClipRenders, notClipRender, renderedMoments, renders360, sweepClipRenders } from "./render360";
 import { track360 } from "./track360";
@@ -1193,7 +1193,7 @@ async function instructContext(env: Bindings, projectId: string): Promise<Instru
   const project = await get<{ brief: string | null; edl: string }>("SELECT brief, edl FROM edit_projects WHERE id = ?", [projectId]);
   const brief = project?.brief ?? null;
   const current = project && JSON.parse(project.edl) as Edl;
-  const soundtrack = current ? soundtrackBrief(current, await savedSoundtracks(current)) : "";
+  const soundtrack = current ? await soundtrackBrief(current) : "";
   return {
     cfg: { openrouterKey: env.OPENROUTER_API_KEY, openrouterBaseUrl: env.OPENROUTER_BASE_URL, servicesUrl: env.SERVICES_URL },
     assetNames,
@@ -1497,7 +1497,7 @@ app.post("/api/projects/:id/autocut", async (c) => {
   }
 
   const current = JSON.parse(project.edl) as Edl;
-  const brief = [project.brief, b.prompt, soundtrackBrief(current, await savedSoundtracks(current))].filter((s) => s?.trim()).join("\n");
+  const brief = [project.brief, b.prompt, await soundtrackBrief(current)].filter((s) => s?.trim()).join("\n");
   const cut = await autocutAssets(clips, brief, {
     servicesUrl: c.env.SERVICES_URL,
     token: c.env.CLAWNIFY_TOKEN,

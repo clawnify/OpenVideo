@@ -6,15 +6,17 @@ import { MAX_MUSIC_SECONDS } from "../shared/music-map";
 
 const seconds = z.number().finite().min(0).max(MAX_MUSIC_SECONDS);
 const mapSchema = z.object({
-  version: z.union([z.literal(1), z.literal(2)]),
+  version: z.union([z.literal(1), z.literal(2), z.literal(3)]),
   segments: z.array(z.object({ start: seconds, end: seconds, label: z.enum(["start","end","silence","intro","verse","chorus","bridge","instrumental","outro","break","solo","unknown"]) })).max(600).optional(),
   timebase: z.literal("source_seconds"),
   duration: seconds.positive(),
   bpm: z.number().int().min(50).max(220).nullable(),
+  downbeats: z.array(seconds).max(MAX_MUSIC_SECONDS * 5).optional(),
   beats: z.array(seconds).max(MAX_MUSIC_SECONDS * 5),
   cues: z.array(z.object({ at: seconds, kind: z.enum(["pulse_enters", "pulse_returns"]) })).max(MAX_MUSIC_SECONDS),
   sections: z.array(z.object({ start: seconds, end: seconds, energy: z.enum(["quiet", "moderate", "high"]) })).min(1).max(MAX_MUSIC_SECONDS),
 }).refine(m => m.beats.every((t, i) => t < m.duration && (i === 0 || t > m.beats[i - 1]))
+  && (m.version === 3 ? m.downbeats !== undefined && m.downbeats.every((t,i) => m.beats.includes(t) && (!i || t > m.downbeats![i-1])) : m.downbeats === undefined)
   && (m.bpm === null ? m.beats.length === 0 : m.beats.length >= 4)
   && m.cues.every((c, i) => m.beats.includes(c.at) && (i === 0 || c.at > m.cues[i - 1].at))
   && m.sections.every((s, i) => s.start === (i ? m.sections[i - 1].end : 0) && s.end > s.start)

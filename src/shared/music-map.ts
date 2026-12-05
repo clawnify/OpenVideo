@@ -5,7 +5,9 @@ import { fftRadix2InPlace } from "./linkseg/fft-radix2";
 export interface SongSegment { start: number; end: number; label: string }
 
 export interface MusicMap {
-  version: 1 | 2;
+  version: 1 | 2 | 3;
+  /** Model-detected bar starts matched to audible beats. */
+  downbeats?: number[];
   /** Functional sections inferred from the recording. Absent on legacy beat maps. */
   segments?: SongSegment[];
   timebase: "source_seconds";
@@ -217,6 +219,32 @@ export function placedBeats(map: MusicMap, clip: { startTime: number; trimStart?
   const frames = map.beats.filter(b => b >= from && b < end)
     .map(b => Math.round((clip.startTime + b - from) * fps) / fps);
   return [...new Set(frames)].filter(t => t < total && t >= 0);
+}
+
+export interface MusicGuide { time: number; kind: "section" | "downbeat" | "beat" }
+type AudioPlacement = Parameters<typeof placedBeats>[1];
+
+export function placedGuides(map: MusicMap, clip: AudioPlacement, total: number, fps: number): MusicGuide[] {
+  const put = (times: number[], kind: MusicGuide["kind"]) => placedBeats({ ...map, beats: times }, clip, total, fps).map(time => ({time, kind}));
+  return [...put(map.beats, "beat"), ...put(map.downbeats ?? [], "downbeat"),
+    ...put((map.segments ?? []).slice(1).map(s => s.start), "section")];
+}
+
+export function mergeGuides(guides: MusicGuide[]): MusicGuide[] {
+  const priority = { section: 3, downbeat: 2, beat: 1 };
+  const at = new Map<number, MusicGuide>();
+  for (const guide of guides) {
+    const existing = at.get(guide.time);
+    if (!existing || priority[guide.kind] > priority[existing.kind]) at.set(guide.time, guide);
+  }
+  return [...at.values()].sort((a,b) => a.time-b.time);
+}
+
+// Keep strong boundaries readable at low zoom. Snapping and AI still use all times.
+export function visibleGuides(guides: MusicGuide[], pixelsPerSecond: number): MusicGuide[] {
+  const spacing = 6 / pixelsPerSecond;
+  return guides.filter((g, i) => g.kind !== "beat" ||
+    Math.min(g.time - (guides[i-1]?.time ?? -Infinity), (guides[i+1]?.time ?? Infinity) - g.time) >= spacing);
 }
 
 /** Snap only near the requested cut; the editor keeps a full trick on screen

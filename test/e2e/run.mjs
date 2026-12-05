@@ -447,6 +447,10 @@ const call = async (method, path, body) => {
   assert.equal((await call("PUT", path, { ...labeled, segments: [{start: 1, end: 2, label: "verse"}] })).status, 422);
   assert.deepEqual((await call("PUT", path, labeled)).data.map, labeled);
   assert.deepEqual((await call("PUT", path, map)).data.map, labeled, "a late beat-only result cannot erase song sections");
+  const bars = { ...labeled, version: 3, downbeats: [0.5] };
+  assert.equal((await call("PUT", path, { ...bars, downbeats: [0.51] })).status, 422);
+  assert.deepEqual((await call("PUT", path, bars)).data.map, bars);
+  assert.deepEqual((await call("PUT", path, labeled)).data.map, bars);
   db.prepare("DELETE FROM assets WHERE id = 'map-song'").run();
   assert.equal((await call("GET", path)).status, 404);
 }
@@ -1793,16 +1797,17 @@ console.log("14 ok: review comments off by default, on per link, pinned to an ex
   const pid = (await call("POST", "/api/projects", { name: "Scored cut" })).data.id;
   db.prepare("INSERT INTO assets (id,key,name,content_type) VALUES ('ask-music','score.mp3','Score','audio/mpeg')").run();
   const map = {
-    version: 2, timebase: "source_seconds", duration: 10, bpm: 120,
-    beats: [1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5], cues: [],
+    version: 3, downbeats: [1.5, 3.5], timebase: "source_seconds", duration: 10, bpm: 120,
+    beats: [1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5], cues: [{ at: 1.5, kind: "pulse_enters" }],
     sections: [{ start: 0, end: 10, energy: "high" }],
     segments: [{ start: 0, end: 4, label: "intro" }, { start: 4, end: 10, label: "chorus" }],
   };
   assert.equal((await call("PUT", "/api/assets/ask-music/music-map", map)).status, 200);
-  const clip = (await call("GET", "/api/assets")).data.find(a => a.content_type.startsWith("video/"));
+  db.prepare("INSERT INTO assets (id,key,name,content_type,duration,transcript) VALUES (?,?,?,?,?,?)")
+    .run("ask-talk", "talk.mp4", "Speaker", "video/mp4", 15, "WEBVTT\n\n00:00:02.500 --> 00:00:05.000\nHello\n");
   const doc = {
     version: 1, output: { width: 1280, height: 720, fps: 30 },
-    main: { elements: [{ id: "picture", type: "video", src: "asset:" + clip.id, duration: 12 }] },
+    main: { elements: [{ id: "picture", type: "video", src: "asset:ask-talk", trimStart: 2, duration: 12 }] },
     audio: [{ id: "music", elements: [{ id: "excerpt", type: "audio", src: "asset:ask-music", startTime: 3, trimStart: 1, duration: 6 }] }],
   };
   const path = `/api/projects/${pid}`;
@@ -1814,13 +1819,24 @@ console.log("14 ok: review comments off by default, on per link, pinned to an ex
     return world.askBodies[0].messages.at(-1).content;
   }
   const prompt = await ask();
+  assert.ok(prompt.includes('"sourceIn":1,"sourceOut":7'), prompt);
+  assert.ok(prompt.includes('"timebase":"source_seconds","duration":10'), prompt);
+  assert.ok(prompt.includes('{"start":4,"end":10,"label":"chorus"}'), prompt);
   assert.ok(prompt.includes('{"start":6,"end":9,"label":"chorus"}'), prompt);
   assert.ok(prompt.includes('"beats":[3,3.5,4,4.5,5,5.5,6,6.5,7]'), prompt);
+  assert.ok(prompt.includes('"downbeats":[3.5,5.5]'), prompt);
+  assert.ok(prompt.includes('"cues":[{"at":3.5,"kind":"pulse_enters"}]'), prompt);
+  assert.ok(prompt.includes('"energy":[{"start":3,"end":9,"level":"high"}]'), prompt);
+  assert.ok(prompt.includes('source audio at 100%'), prompt);
+  assert.ok(prompt.includes('"audibleSourceTranscriptRanges":[{"clip":0,"start":0.5,"end":3}]'), prompt);
+  doc.main.elements[0].sourceAudio = false;
+  await call("PUT", path, { edl: doc });
+  assert.ok(!(await ask()).includes("audibleSourceTranscriptRanges"));
   doc.audio[0].muted = true;
   await call("PUT", path, { edl: doc });
   assert.ok(!(await ask()).includes("Soundtrack on the output"));
   await call("DELETE", path);
-  db.prepare("DELETE FROM assets WHERE id = 'ask-music'").run();
+  db.prepare("DELETE FROM assets WHERE id IN ('ask-music','ask-talk')").run();
 }
 // Ask is a conversation: a question back changes nothing, a follow-up reads
 // what came before, a failed exchange is shown but not read, and starting over

@@ -8,7 +8,7 @@ async function readOrMeasure(id: string, duration?: number | null, size?: number
   const existing = await fetch(path + "/music-map");
   if (!existing.ok) throw new Error("Could not read the recording’s music map.");
   const saved = await existing.json() as Result;
-  if (saved.map?.version === 2) return saved.map;
+  if (saved.map?.version === 3) return saved.map;
   if ((duration ?? 0) > MAX_MUSIC_SECONDS) throw new Error("Choose an excerpt up to 10 minutes long.");
   // Browser decoders need the complete compressed file in memory. The CLI
   // streams larger or unrecognized recordings through FFmpeg instead.
