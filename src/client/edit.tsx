@@ -7571,7 +7571,7 @@ function TimelinePanel({
           if (t === e.currentTarget || t.dataset.empty !== undefined) setSel(null);
         }}
       >
-        <div style={{ width: width + headW }} className="relative" data-empty>
+        <div style={{ width: width + headW }} className="relative bg-surface-sunken/50" data-empty>
           {/* ruler */}
           <div className="sticky top-0 z-20 flex bg-surface" style={{ height: RULER_H }}>
             <div style={{ width: headW }} className="shrink-0 border-r border-b border-border bg-surface" />
@@ -7597,6 +7597,14 @@ function TimelinePanel({
             </div>
           </div>
 
+          {/* Guides sit on the lane background. Clip faces and controls paint above them. */}
+          <div aria-hidden="true" data-music-grid className="absolute bottom-0 right-0 pointer-events-none overflow-hidden" style={{ top: RULER_H, left: headW }}>
+            {guideLines.map(g => <span key={g.time} data-music-guide={g.kind} className="absolute inset-y-0 border-track-audio" style={{
+              left: g.time * zoom, borderLeftWidth: g.kind === "section" ? 3 : 1,
+              borderLeftStyle: g.kind === "beat" ? "dashed" : "solid",
+              opacity: g.kind === "beat" ? 0.55 : g.kind === "downbeat" ? 0.8 : 1,
+            }} />)}
+          </div>
           {/* main track */}
           <TrackRow label="Video" icon={<Film className="w-3.5 h-3.5" />} wide={wideHead} height={mainH} group>
             {segments.map((seg) => {
@@ -7771,7 +7779,7 @@ function TimelinePanel({
                     onPointerDown={floatDrag("ovl", ti, i, "move")}
                     className={`absolute top-1 bottom-1 rounded-xs px-1.5 text-fine flex items-center gap-1 truncate cursor-grab ${
                       selected ? "ring-2 ring-foreground" : ""
-                    } ${el.type === "text" ? "bg-track-text-tint text-track-text" : "bg-track-image-tint text-track-image"} ${track.hidden ? "opacity-40" : ""}`}
+                    } ${el.type === "text" ? "bg-track-text-tint text-track-text" : "bg-track-image-tint text-track-image"} ${track.hidden ? "after:absolute after:inset-0 after:bg-surface/60 after:pointer-events-none" : ""}`}
                     style={{ left: el.startTime * zoom, width: Math.max(14, el.duration * zoom) }}
                   >
                     <FadeRamps fadeIn={el.fadeIn} fadeOut={el.fadeOut} heard={heardFor(el.startTime, el.duration, total)} zoom={zoom} height={rowH - 8} />
@@ -7815,7 +7823,7 @@ function TimelinePanel({
                     onPointerDown={floatDrag("aud", ti, i, "move")}
                     className={`absolute top-1 bottom-1 rounded-xs overflow-hidden bg-track-audio cursor-grab ${
                       selected ? "ring-2 ring-foreground" : ""
-                    } ${track.muted ? "opacity-40" : ""}`}
+                    } ${track.muted ? "after:absolute after:inset-0 after:bg-surface/60 after:pointer-events-none" : ""}`}
                     style={{ left: el.startTime * zoom, width: w }}
                     title={a?.name}
                   >
@@ -7829,13 +7837,6 @@ function TimelinePanel({
             </TrackRow>
           ))}
 
-          <div aria-hidden="true" data-music-grid className="absolute bottom-0 right-0 pointer-events-none z-[12] overflow-hidden" style={{ top: RULER_H, left: headW }}>
-            {guideLines.map(g => <span key={g.time} data-music-guide={g.kind} className="absolute inset-y-0 border-track-audio" style={{
-              left: g.time * zoom, borderLeftWidth: g.kind === "section" ? 3 : 1,
-              borderLeftStyle: g.kind === "beat" ? "dashed" : "solid",
-              opacity: g.kind === "beat" ? 0.55 : g.kind === "downbeat" ? 0.8 : 1,
-            }} />)}
-          </div>
           {/* playhead */}
           <div className="absolute top-0 bottom-0 z-30 pointer-events-none" style={{ left: headW + playhead * zoom }}>
             <div className="w-px h-full bg-foreground" />
@@ -7905,7 +7906,7 @@ function TrackRow({
           {action}
         </div>
       )}
-      <div className={`relative flex-1 border-b border-border bg-surface-sunken/50 ${group ? "group/track" : ""}`} data-empty>
+      <div className={`relative flex-1 border-b border-border ${group ? "group/track" : ""}`} data-empty>
         {children}
       </div>
     </div>
