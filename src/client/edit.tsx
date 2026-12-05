@@ -2750,7 +2750,7 @@ function TileFace({
     <span
       onPointerMove={onPointerMove}
       onPointerLeave={onPointerLeave}
-      className={`relative block aspect-video rounded-sm overflow-hidden shadow-edge transition-shadow group-hover/tile:shadow-raised ${
+      className={`relative block aspect-video overflow-hidden rounded-sm border border-border transition-shadow group-hover/tile:shadow-raised ${
         blank ? "bg-surface text-fine text-muted" : audio ? "bg-track-audio-tint" : "bg-black"
       }`}
     >
