@@ -56,6 +56,7 @@ import { highlightsCsv, highlightsXml, rateOf } from "./nle";
 import { starterEdl, validateEdl, type Edl } from "./edl";
 import { findFormat, renderDoc } from "../shared/formats";
 import { isAbandonedExport, renderKey, renderKeyFor } from "../shared/renders";
+import { etagMatches } from "../shared/sync";
 import { HISTORY_TURNS, QUICK_WATCH_SECONDS, instructEdit, type Assembler, type InstructContext, type InstructHighlight, type InstructTurn, type InstructVideo } from "./instruct";
 import { applyKept, bookJob, createJob, dropProposals, jobView, listJobs, proposalText, recordQuick, revertJob, reviveJobs, runJobStep, unchanged, type AskJobRow, type JobDeps } from "./ask-jobs";
 import { caller, user } from "@clawnify/app";
@@ -846,6 +847,8 @@ app.get("/api/uploads/:key", async (c) => {
 // main track, with overlay and audio tracks. See agent.md for the format.
 
 interface EditProject {
+  revision: number;
+  parent_id: string | null;
   id: string;
   name: string;
   edl: string;
@@ -871,7 +874,7 @@ interface ExportJob {
 }
 
 /** Project row with the EDL parsed for the response. */
-function projectOut(row: EditProject) {
+function projectOut<T extends { edl: string }>(row: T) {
   return { ...row, edl: JSON.parse(row.edl) as Edl };
 }
 
@@ -901,7 +904,23 @@ app.get("/api/projects", async (c) => {
 });
 
 app.get("/api/projects/:id", async (c) => {
-  const row = await get<EditProject>("SELECT * FROM edit_projects WHERE id = ?", [c.req.param("id")]);
+  const id = c.req.param("id");
+  // The editor watches just the document. Job timestamps and other project
+  // metadata can change independently and belong to the full response.
+  if (c.req.query("view") === "document") {
+    const watch = await get<{ revision: number }>("SELECT revision FROM edit_projects WHERE id = ?", [id]);
+    if (!watch) return c.json({ error: "Not found" }, 404);
+    c.header("Cache-Control", "no-store");
+    if (etagMatches(c.req.header("If-None-Match"), `"${watch.revision}"`)) {
+      c.header("ETag", `"${watch.revision}"`);
+      return c.body(null, 304);
+    }
+    const row = await get<Pick<EditProject, "id" | "name" | "edl" | "brief" | "revision">>("SELECT id, name, edl, brief, revision FROM edit_projects WHERE id = ?", [id]);
+    if (!row) return c.json({ error: "Not found" }, 404);
+    c.header("ETag", `"${row.revision}"`);
+    return c.json(projectOut(row));
+  }
+  const row = await get<EditProject>("SELECT * FROM edit_projects WHERE id = ?", [id]);
   if (!row) return c.json({ error: "Not found" }, 404);
   return c.json(projectOut(row));
 });
@@ -1003,15 +1022,30 @@ app.post("/api/projects", async (c) => {
   return c.json({ ...projectOut(row!), ...(footage ? { footage } : {}) }, 201);
 });
 
+function revisionConflict(c: Context, revision: number) {
+  return c.json({ error: "conflict", revision, detail: "The project changed. Read the saved version and reapply your edit." }, 409);
+}
+
+async function projectChanged(c: Context, id: string) {
+  const row = await get<{ revision: number }>("SELECT revision FROM edit_projects WHERE id = ?", [id]);
+  return row ? revisionConflict(c, row.revision) : c.json({ error: "Not found" }, 404);
+}
+
+function revisionRequired(c: Context) {
+  return c.json({ error: "revision_required", detail: "Read the project and send its revision with your edit." }, 428);
+}
+
 app.put("/api/projects/:id", async (c) => {
   const id = c.req.param("id");
   const existing = await get<EditProject>("SELECT * FROM edit_projects WHERE id = ?", [id]);
   if (!existing) return c.json({ error: "Not found" }, 404);
 
-  const b = await c.req.json<{ name?: string; edl?: unknown; brief?: string; parent_id?: string }>();
+  const b = await c.req.json<{ name?: string; edl?: unknown; brief?: string; parent_id?: string; revision?: number }>();
+  if (b.revision === undefined && (b.name !== undefined || b.edl !== undefined || b.brief !== undefined)) return revisionRequired(c);
+  if (b.revision !== undefined && b.revision !== existing.revision) return revisionConflict(c, existing.revision);
   // Move a project in as a video of another one: only a project with no
   // footage and no videos of its own, into a project (never into a video).
-  if (b.parent_id !== undefined && b.parent_id !== (existing as { parent_id?: string | null }).parent_id) {
+  if (b.parent_id !== undefined && b.parent_id !== existing.parent_id) {
     const into = await get<{ id: string }>("SELECT id FROM edit_projects WHERE id = ? AND parent_id IS NULL AND id != ?", [b.parent_id, id]);
     const own = await get<{ n: number }>(
       "SELECT (SELECT COUNT(*) FROM edit_projects WHERE parent_id = ?) + (SELECT COUNT(*) FROM project_footage WHERE project_id = ?) AS n",
@@ -1019,7 +1053,6 @@ app.put("/api/projects/:id", async (c) => {
     );
     if (!into) return c.json({ error: "invalid_request", detail: "parent_id must be a project" }, 422);
     if (own && own.n > 0) return c.json({ error: "conflict", detail: "this project has footage or videos of its own" }, 409);
-    await run("UPDATE edit_projects SET parent_id = ? WHERE id = ?", [into.id, id]);
   }
   let edlJson = existing.edl;
   if (b.edl !== undefined) {
@@ -1027,12 +1060,13 @@ app.put("/api/projects/:id", async (c) => {
     if ("invalid" in v) return c.json(v.invalid, 422);
     edlJson = JSON.stringify(v.edl);
   }
-  await run(
-    "UPDATE edit_projects SET name = ?, edl = ?, brief = ?, updated_at = datetime('now') WHERE id = ?",
-    [b.name?.trim() || existing.name, edlJson, b.brief !== undefined ? b.brief.trim() : existing.brief, id],
+  const row = await get<EditProject>(
+    `UPDATE edit_projects SET name = ?, edl = ?, brief = ?, parent_id = ?, revision = revision + 1, updated_at = datetime('now')
+     WHERE id = ? AND revision = ? RETURNING *`,
+    [b.name?.trim() || existing.name, edlJson, b.brief !== undefined ? b.brief.trim() : existing.brief,
+      b.parent_id ?? existing.parent_id, id, existing.revision],
   );
-  const row = await get<EditProject>("SELECT * FROM edit_projects WHERE id = ?", [id]);
-  return c.json(projectOut(row!));
+  return row ? c.json(projectOut(row)) : projectChanged(c, id);
 });
 
 // Auto-cut: assemble the project's main track from several clips in ONE model
@@ -1239,7 +1273,7 @@ function clipDeps(env: Bindings, project: string): ClipDeps {
       if ("invalid" in was || "invalid" in next) return false;
       // Only over the cut as it was made: a person who already edited it keeps their edit.
       const written = await get<{ id: string }>(
-        "UPDATE edit_projects SET edl = ?, updated_at = datetime('now') WHERE id = ? AND edl = ? RETURNING id",
+        "UPDATE edit_projects SET edl = ?, revision = revision + 1, updated_at = datetime('now') WHERE id = ? AND edl = ? RETURNING id",
         [JSON.stringify(next.edl), projectId, JSON.stringify(was.edl)],
       );
       return !!written;
@@ -1299,11 +1333,12 @@ app.post("/api/projects/:id/instruct", async (c) => {
   if (!project) return c.json({ error: "Project not found" }, 404);
 
   const b = await c.req
-    .json<{ instruction?: string; background?: boolean }>()
-    .catch(() => ({}) as { instruction?: string; background?: boolean });
+    .json<{ instruction?: string; background?: boolean; revision?: number }>()
+    .catch(() => ({}) as { instruction?: string; background?: boolean; revision?: number });
   const instruction = b.instruction?.trim();
   if (!instruction) return c.json({ error: "invalid_request", detail: "instruction is required" }, 422);
 
+  if (b.revision !== undefined && b.revision !== project.revision) return revisionConflict(c, project.revision);
   const current = validateEdl(JSON.parse(project.edl));
   if ("invalid" in current) return c.json(current.invalid, 422);
 
@@ -1371,7 +1406,7 @@ app.post("/api/projects/:id/instruct", async (c) => {
   }
   // Written only over the cut it read, and kept with the cut before it, so it
   // can be put back later from anywhere.
-  const job = await recordQuick(project.id, instruction, author, project.edl, out);
+  const job = await recordQuick(project.id, instruction, author, project.edl, project.revision, out);
   const stale = job.status === "stale";
   const said = stale ? `${out.said} The cut changed while this ran, so it was kept aside instead of applied.` : out.said;
   await run("INSERT INTO ask_messages (project_id, role, text, applied, asked, job_id) VALUES (?, 'assistant', ?, ?, 0, ?)", [
@@ -1389,7 +1424,8 @@ app.post("/api/projects/:id/instruct", async (c) => {
 
 /** Put an AI change back: the cut before it returns, while the cut is still what the change made. */
 app.post("/api/projects/:id/ask/jobs/:job/revert", async (c) => {
-  const out = await revertJob(c.req.param("id"), c.req.param("job"));
+  const { revision } = await c.req.json<{ revision?: number }>().catch(() => ({} as { revision?: number }));
+  const out = await revertJob(c.req.param("id"), c.req.param("job"), revision);
   if ("refused" in out) {
     const detail =
       out.refused === "changed"
@@ -1434,7 +1470,10 @@ app.post("/api/projects/:id/ask/jobs/:job/cancel", async (c) => {
 
 /** Apply a result that was kept aside because the cut changed while it ran. */
 app.post("/api/projects/:id/ask/jobs/:job/apply", async (c) => {
-  const out = await applyKept(c.req.param("id"), c.req.param("job"));
+  const { revision } = await c.req.json<{ revision?: number }>().catch(() => ({} as { revision?: number }));
+  if (revision === undefined) return revisionRequired(c);
+  const out = await applyKept(c.req.param("id"), c.req.param("job"), revision);
+  if ("refused" in out && out.refused === "changed") return projectChanged(c, c.req.param("id"));
   if ("refused" in out) return c.json({ error: out.refused, detail: "There is no kept result to apply." }, out.refused === "not_found" ? 404 : 409);
   return c.json(jobView(out.job, true));
 });
@@ -1469,8 +1508,9 @@ app.post("/api/projects/:id/autocut", async (c) => {
   }
 
   const b = await c.req
-    .json<{ asset_ids?: string[]; prompt?: string }>()
-    .catch(() => ({}) as { asset_ids?: string[]; prompt?: string });
+    .json<{ asset_ids?: string[]; prompt?: string; revision?: number }>()
+    .catch(() => ({}) as { asset_ids?: string[]; prompt?: string; revision?: number });
+  if (b.revision !== undefined && b.revision !== project.revision) return revisionConflict(c, project.revision);
   const ids = Array.isArray(b.asset_ids) ? b.asset_ids : [];
   if (ids.length === 0) return c.json({ error: "autocut_failed", detail: "asset_ids is required" }, 422);
 
@@ -1496,12 +1536,11 @@ app.post("/api/projects/:id/autocut", async (c) => {
 
   const v = validateEdl(edl);
   if ("invalid" in v) return c.json(v.invalid, 422);
-  await run("UPDATE edit_projects SET edl = ?, updated_at = datetime('now') WHERE id = ?", [
-    JSON.stringify(v.edl),
-    project.id,
-  ]);
-  const row = await get<EditProject>("SELECT * FROM edit_projects WHERE id = ?", [project.id]);
-  return c.json({ ...projectOut(row!), notes: cut.result.notes });
+  const row = await get<EditProject>(
+    "UPDATE edit_projects SET edl = ?, revision = revision + 1, updated_at = datetime('now') WHERE id = ? AND revision = ? RETURNING *",
+    [JSON.stringify(v.edl), project.id, project.revision],
+  );
+  return row ? c.json({ ...projectOut(row), notes: cut.result.notes }) : projectChanged(c, project.id);
 });
 
 app.delete("/api/projects/:id", async (c) => {

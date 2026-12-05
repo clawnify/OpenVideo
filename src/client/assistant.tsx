@@ -82,7 +82,7 @@ export function canonical(v: unknown): string {
  * its result becomes an undo step when the cut on screen is the one it started
  * from, and otherwise waits for the person ("Apply anyway").
  */
-export function useAsk(projectId: string, getEdl: () => Edl, onApplied: (edl: Edl) => void) {
+export function useAsk(projectId: string, getEdl: () => Edl, onApplied: () => Promise<void>, beforeRequest: () => Promise<number>) {
   const [messages, setMessages] = useState<AskMessage[] | null>(null);
   const [jobs, setJobs] = useState<AskJob[]>([]);
   const [loadErr, setLoadErr] = useState("");
@@ -90,8 +90,8 @@ export function useAsk(projectId: string, getEdl: () => Edl, onApplied: (edl: Ed
   const [notTaken, setNotTaken] = useState<Set<string>>(new Set());
   const seenActive = useRef(new Set<string>());
   const handled = useRef(new Set<string>());
-  const latest = useRef({ getEdl, onApplied });
-  latest.current = { getEdl, onApplied };
+  const latest = useRef({ getEdl, onApplied, beforeRequest });
+  latest.current = { getEdl, onApplied, beforeRequest };
 
   const refresh = useCallback(async () => {
     try {
@@ -106,8 +106,8 @@ export function useAsk(projectId: string, getEdl: () => Edl, onApplied: (edl: Ed
           handled.current.add(j.id);
           const detail = await api.get<{ base_edl: Edl | null; result_edl: Edl | null }>(`/api/projects/${projectId}/ask/jobs/${j.id}`);
           if (detail.result_edl && detail.base_edl && canonical(latest.current.getEdl()) === canonical(detail.base_edl)) {
-            latest.current.onApplied(detail.result_edl);
-          } else if (detail.result_edl) {
+            await latest.current.onApplied();
+          } else if (detail.result_edl && canonical(latest.current.getEdl()) !== canonical(detail.result_edl)) {
             // An edit made here got to the server after the job wrote: it kept
             // the person's version. Offer the job's.
             setNotTaken((s) => new Set(s).add(j.id));
@@ -133,15 +133,16 @@ export function useAsk(projectId: string, getEdl: () => Edl, onApplied: (edl: Ed
 
   const act = useCallback(
     async (jobId: string, action: "run" | "cancel" | "apply" | "revert") => {
-      const out = await api.send<{ result_edl?: Edl | null; base_edl?: Edl | null }>("POST", `/api/projects/${projectId}/ask/jobs/${jobId}/${action}`);
+      const revision = action === "apply" || action === "revert" ? await latest.current.beforeRequest() : undefined;
+      const out = await api.send<{ result_edl?: Edl | null; base_edl?: Edl | null }>("POST", `/api/projects/${projectId}/ask/jobs/${jobId}/${action}`, revision === undefined ? undefined : { revision });
       // Put back: the cut before the change returns, as one undo step here too.
       if (action === "revert" && out.base_edl && canonical(latest.current.getEdl()) !== canonical(out.base_edl)) {
-        latest.current.onApplied(out.base_edl);
+        await latest.current.onApplied();
       }
       if (action === "run") seenActive.current.add(jobId);
       if (action === "apply" && out.result_edl) {
         handled.current.add(jobId);
-        latest.current.onApplied(out.result_edl);
+        await latest.current.onApplied();
         setNotTaken((s) => {
           const n = new Set(s);
           n.delete(jobId);
@@ -251,6 +252,7 @@ export function AssistantPanel({
   ask,
   pane,
   saving,
+  beforeRequest,
   canReframe,
   onApplied,
   onAutocut,
@@ -263,8 +265,9 @@ export function AssistantPanel({
   pane: "library" | "canvas" | "inspector";
   /** A change is still on its way to the server: the request would read the cut before it. */
   saving: boolean;
+  beforeRequest: () => Promise<number>;
   canReframe: boolean;
-  onApplied: (edl: Edl) => void;
+  onApplied: () => Promise<void>;
   onAutocut: () => void;
   onReframe: () => void;
   onClose: () => void;
@@ -298,12 +301,13 @@ export function AssistantPanel({
       const out = await api.send<{ edl: Edl; said: string; applied: string[]; asked: boolean }>(
         "POST",
         `/api/projects/${projectId}/instruct`,
-        { instruction },
+        { instruction, revision: await beforeRequest() },
       );
       // Only a request that changed something becomes an undo step.
-      if (out.applied.length > 0) onApplied(out.edl);
-    } catch {
-      /* the failure is in the conversation, read back below */
+      if (out.applied.length > 0) await onApplied();
+    } catch (e) {
+      setActErr(String((e as Error).message));
+      setDraft(instruction);
     } finally {
       await refresh();
       setRunning(false);

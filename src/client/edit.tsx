@@ -36,6 +36,7 @@ import {
 } from "../shared/captions";
 import { parseVtt, type Cue } from "../shared/transcript";
 import { fadeGain, heardFor } from "../shared/fade";
+import { onRemote, sameDoc } from "../shared/sync";
 import { sharedPrefix } from "../shared/names";
 import { isHighlight, marksIn, trimSnapper, type Range } from "../shared/highlight-marks";
 import { repeatPasses } from "../shared/passes";
@@ -119,6 +120,7 @@ import {
   EyeOff,
   Volume2,
   VolumeX,
+  TriangleAlert,
   ArrowUpDown,
   Rows2,
   Library,
@@ -353,6 +355,8 @@ export interface EditProject {
   edl: Edl;
   brief: string;
   updated_at: string;
+  /** Adds one on every save, wherever it comes from. See shared/sync.ts. */
+  revision: number;
 }
 
 interface ExportJob {
@@ -390,19 +394,29 @@ export const api = {
     }
     return r.json();
   },
-  async send<T>(method: string, url: string, body?: unknown): Promise<T> {
+  async send<T>(method: string, url: string, body?: unknown, keepalive = false): Promise<T> {
     const r = await fetch(url, {
       method,
       headers: body ? { "Content-Type": "application/json" } : undefined,
       body: body ? JSON.stringify(body) : undefined,
+      keepalive,
     });
     if (!r.ok) {
       const e = await errJson(r);
-      throw new Error(e.detail ? `${e.detail}${e.path ? ` (at ${e.path})` : ""}` : e.error || r.statusText);
+      throw new ApiError(r.status, e.detail ? `${e.detail}${e.path ? ` (at ${e.path})` : ""}` : e.error || r.statusText);
     }
     return r.json();
   },
 };
+
+class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
 
 // Defaults for text the user burns INTO the video. Document content, not app
 // chrome: white on footage and a translucent black box are the legible
@@ -1127,7 +1141,9 @@ type Sel =
   | { area: "aud"; ti: number; i: number }
   | null;
 
-export function EditRoute({ id, navigate }: { id: string; navigate: (to: string) => void }) {
+export type LeaveGuard = { current: (() => Promise<boolean>) | null };
+
+export function EditRoute({ id, navigate, leaveGuard }: { id: string; navigate: (to: string) => void; leaveGuard: LeaveGuard }) {
   const [project, setProject] = useState<EditProject | null>(null);
   const [assets, setAssets] = useState<Asset[] | null>(null);
   const [footage, setFootage] = useState<FootageList | null>(null);
@@ -1185,6 +1201,7 @@ export function EditRoute({ id, navigate }: { id: string; navigate: (to: string)
     <EditEditor
       // One editor per project: its state, undo and autosave belong to it alone.
       key={project.id}
+      leaveGuard={leaveGuard}
       initial={project}
       initialAssets={assets}
       initialFootage={footage}
@@ -1196,6 +1213,7 @@ export function EditRoute({ id, navigate }: { id: string; navigate: (to: string)
 }
 
 export function EditEditor({
+  leaveGuard,
   initial,
   initialAssets,
   initialFootage,
@@ -1203,6 +1221,7 @@ export function EditEditor({
   onOpenProject,
   projectId,
 }: {
+  leaveGuard: LeaveGuard;
   initial: EditProject;
   initialAssets: Asset[];
   initialFootage: FootageList;
@@ -1268,51 +1287,6 @@ export function EditEditor({
   }, [assets, renders]);
   const { srcDur, resolveAsset } = useSourceDurations(edl, playable);
 
-  // ── persistence (debounced) ───────────────────────────────────────────────
-  const dirty = useRef(false);
-  // What the server holds. Compared against this, not the document the page
-  // opened with: undo can walk back to that very document, and comparing with
-  // it skipped the save, so the undo showed on screen and never persisted.
-  const saved = useRef({ edl: initial.edl, name: initial.name, brief: initial.brief ?? "" });
-  useEffect(() => {
-    const last = saved.current;
-    if (edl === last.edl && name === last.name && brief === last.brief) {
-      dirty.current = false;
-      setSaveState("saved");
-      return;
-    }
-    dirty.current = true;
-    setSaveState("saving");
-    const t = setTimeout(async () => {
-      try {
-        await api.send("PUT", `/api/projects/${initial.id}`, { name, edl, brief });
-        saved.current = { edl, name, brief };
-        dirty.current = false;
-        setSaveState("saved");
-      } catch (e) {
-        setSaveState(String((e as Error).message));
-      }
-    }, 700);
-    return () => clearTimeout(t);
-  }, [edl, name, brief, initial.id, initial.edl, initial.name, initial.brief]);
-
-  // Leaving with a change not yet saved (the save waits for a pause in the
-  // typing): save it, to this project, on the way out.
-  const latest = useRef({ edl, name, brief });
-  latest.current = { edl, name, brief };
-  useEffect(() => {
-    const id = initial.id;
-    return () => {
-      if (!dirty.current) return;
-      fetch(`/api/projects/${id}`, {
-        method: "PUT",
-        keepalive: true,
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(latest.current),
-      }).catch(() => {});
-    };
-  }, [initial.id]);
-
   /**
    * Replace the document, remembering the version before it. `coalesce` folds
    * this edit into the previous step when they belong to the same gesture.
@@ -1330,53 +1304,6 @@ export function EditEditor({
     setEdl(next);
     bumpHistory((n) => n + 1);
   }, []);
-
-  // The AI conversation and its background jobs: a result lands as one undo
-  // step even when it finishes while the panel is closed.
-  const applyAi = useCallback(
-    (next: Edl) => {
-      commit(next);
-      setSel(null);
-    },
-    [commit],
-  );
-  const ask = useAsk(initial.id, () => edlRef.current, applyAi);
-  const videos = useProjectVideos(initial.id);
-  // Clips the AI makes become videos of this project: count them as they come.
-  const madeCount = (ask.messages ?? []).reduce((n, m) => n + (m.made?.length ?? 0), 0) + ask.jobs.reduce((n, j) => n + (j.made?.length ?? 0), 0);
-  useEffect(() => {
-    if (madeCount) void videos.reload();
-  }, [madeCount, videos.reload]);
-
-  // Inside Clawnify the conversation is the dashboard's chat. It knows which
-  // project is open, offers its requests in the "/" menu, and calls this app's
-  // /instruct: the same planner as the panel, so the work is the same.
-  useChatContext({ label: "Video project", record: { type: "project", id: initial.id, label: name } });
-  useChatCommands(
-    useMemo(() => {
-      const here = `In the video project open beside this chat (OpenVideo project id ${initial.id}),`;
-      return [
-        { id: "clips", label: "Vertical clips from a talk", description: "Short 9:16 clips, each opening on a hook", prompt: `${here} make 5 vertical clips of about 45 seconds from its long video, each opening on a strong hook.` },
-        { id: "assemble", label: "Video from my clips", description: "A 30 second cut from the clips added", prompt: `${here} make a 30 second video from the clips I added.` },
-        { id: "clean", label: "Remove the pauses", description: "Dead air, false starts and filler", prompt: `${here} remove the pauses and dead air from every clip.` },
-        { id: "frame", label: "Frame for vertical", description: "Keep the speaker in a 9:16 frame", prompt: `${here} frame the cut for vertical 9:16, keeping the speaker in frame.` },
-      ];
-    }, [initial.id]),
-  );
-  // The chat changed this project: take the cut it wrote as one undo step.
-  // A change typed here in the last moment before is not lost: undo has it.
-  useHostChanges((paths) => {
-    if (!paths.some((p) => p.startsWith(`/api/projects/${initial.id}`))) return;
-    void ask.refresh();
-    void api
-      .get<EditProject>(`/api/projects/${initial.id}`)
-      .then((p) => {
-        if (canonical(p.edl) === canonical(saved.current.edl) || canonical(p.edl) === canonical(edlRef.current)) return;
-        saved.current = { ...saved.current, edl: p.edl };
-        applyAi(p.edl);
-      })
-      .catch(() => {});
-  });
 
   /** Edit the cut as the format on screen sees it; framing lands on that format, the rest on the cut. */
   const update = useCallback(
@@ -1418,6 +1345,229 @@ export function EditEditor({
     setSel(null);
     bumpHistory((n) => n + 1);
   }, []);
+
+  // ── persistence ───────────────────────────────────────────────────────────
+  // The editor is one writer among several (agents, Ask, a teammate, another
+  // tab), so every save names the revision it started from and the editor
+  // asks the server every few seconds whether a newer one exists. Rules in
+  // shared/sync.ts.
+  const docRef = useRef({ edl, name, brief });
+  docRef.current = { edl, name, brief };
+  // What the server holds. Compared against this, not the document the page
+  // opened with: undo can walk back to that very document, and comparing with
+  // it skipped the save, so the undo showed on screen and never persisted.
+  const saved = useRef({ edl: initial.edl, name: initial.name, brief: initial.brief ?? "", revision: initial.revision });
+  const unsaved = !sameDoc({ edl, name, brief }, saved.current);
+  // A newer version met unsaved edits. Saving stops until the person picks.
+  const [conflict, setConflict] = useState(false);
+  const conflictRef = useRef(false);
+  // One save at a time, so a slow one can never land after a newer one.
+  const inFlight = useRef<Promise<boolean> | null>(null);
+
+  const putNow = useCallback(
+    async (keepalive = false): Promise<boolean> => {
+      while (inFlight.current) await inFlight.current;
+      const doc = docRef.current;
+      const base = saved.current;
+      if (conflictRef.current) return false;
+      if (sameDoc(doc, base)) return true;
+      const run = (async () => {
+        setSaveState("saving");
+        try {
+          const row = await api.send<EditProject>(
+            "PUT",
+            `/api/projects/${initial.id}`,
+            { name: doc.name, edl: doc.edl, brief: doc.brief, revision: base.revision },
+            keepalive,
+          );
+          saved.current = { ...doc, revision: row.revision };
+          setSaveState(sameDoc(docRef.current, saved.current) ? "saved" : "saving");
+          return true;
+        } catch (e) {
+          if (e instanceof ApiError && e.status === 409) {
+            conflictRef.current = true;
+            setConflict(true);
+            setSaveState("Not saved");
+          } else setSaveState(String((e as Error).message));
+          return false;
+        }
+      })();
+      inFlight.current = run;
+      try {
+        return await run;
+      } finally {
+        inFlight.current = null;
+      }
+    },
+    [initial.id],
+  );
+
+  useEffect(() => {
+    if (conflictRef.current) return;
+    if (sameDoc(docRef.current, saved.current) && !inFlight.current) {
+      setSaveState("saved");
+      return;
+    }
+    setSaveState("saving");
+    const t = setTimeout(() => void putNow(), 700);
+    return () => clearTimeout(t);
+  }, [edl, name, brief, conflict, putNow]);
+
+  // Navigation waits through the debounce and any edits made during a slow save.
+  const flush = useCallback(async () => {
+    do {
+      if (!(await putNow())) return false;
+    } while (!sameDoc(docRef.current, saved.current));
+    return true;
+  }, [putNow]);
+
+  useEffect(() => {
+    leaveGuard.current = flush;
+    const onUnload = (event: BeforeUnloadEvent) => {
+      if (conflictRef.current || inFlight.current || !sameDoc(docRef.current, saved.current)) {
+        event.preventDefault();
+        event.returnValue = "";
+      }
+    };
+    const onHide = () => {
+      if (!conflictRef.current && !inFlight.current) void putNow(true);
+    };
+    window.addEventListener("beforeunload", onUnload);
+    window.addEventListener("pagehide", onHide);
+    return () => {
+      leaveGuard.current = null;
+      window.removeEventListener("beforeunload", onUnload);
+      window.removeEventListener("pagehide", onHide);
+    };
+  }, [leaveGuard, flush, putNow]);
+
+  /** Show a version saved elsewhere. One undo step, so undo brings back the cut that was on screen. */
+  const adopt = useCallback(
+    (row: Pick<EditProject, "edl" | "name" | "brief" | "revision">) => {
+      const next = canonical(edlRef.current) === canonical(row.edl) ? edlRef.current : row.edl;
+      saved.current = { edl: next, name: row.name, brief: row.brief ?? "", revision: row.revision };
+      docRef.current = saved.current;
+      commit(next);
+      setName(row.name);
+      setBrief(row.brief ?? "");
+      setSaveState("saved");
+      setSel(null);
+      conflictRef.current = false;
+      setConflict(false);
+    },
+    [commit],
+  );
+
+  // Drags hold an element's index from press to release; swapping the
+  // document under one would move whatever now sits at that index.
+  const pointerHeld = useRef(false);
+  useEffect(() => {
+    const down = () => (pointerHeld.current = true);
+    const up = () => (pointerHeld.current = false);
+    window.addEventListener("pointerdown", down, true);
+    window.addEventListener("pointerup", up, true);
+    window.addEventListener("pointercancel", up, true);
+    return () => {
+      window.removeEventListener("pointerdown", down, true);
+      window.removeEventListener("pointerup", up, true);
+      window.removeEventListener("pointercancel", up, true);
+    };
+  }, []);
+
+  const refreshProject = useCallback(async () => {
+    const base = saved.current;
+    const busy = () => inFlight.current || conflictRef.current || pointerHeld.current;
+    if (busy() || document.visibilityState !== "visible") return;
+    try {
+      const r = await fetch(`/api/projects/${initial.id}?view=document`, {
+        cache: "no-store",
+        headers: { "If-None-Match": `"${base.revision}"` },
+      });
+      if (!r.ok) return; // Includes an unchanged revision (304).
+      const row = (await r.json()) as Pick<EditProject, "edl" | "name" | "brief" | "revision">;
+      if (saved.current !== base || busy()) return;
+      const next = onRemote(docRef.current, base, row.revision);
+      if (next === "adopt") adopt(row);
+      if (next === "conflict") {
+        conflictRef.current = true;
+        setConflict(true);
+        setSaveState("Not saved");
+      }
+    } catch { /* Retry when the tab is visible or the next check runs. */ }
+  }, [initial.id, adopt]);
+
+  useEffect(() => {
+    const t = setInterval(refreshProject, 5000);
+    document.addEventListener("visibilitychange", refreshProject);
+    return () => {
+      clearInterval(t);
+      document.removeEventListener("visibilitychange", refreshProject);
+    };
+  }, [refreshProject]);
+
+  const [resolving, setResolving] = useState(false);
+  const resolveConflict = async (keepLocal: boolean) => {
+    setResolving(true);
+    try {
+      const row = await api.get<EditProject>(`/api/projects/${initial.id}`);
+      if (!keepLocal) return adopt(row);
+      // Keep local edits to the fields that changed here. A rename in another
+      // tab survives when this tab only changed the cut.
+      const base = saved.current;
+      const local = docRef.current;
+      const next = {
+        edl: local.edl === base.edl ? row.edl : local.edl,
+        name: local.name === base.name ? row.name : local.name,
+        brief: local.brief === base.brief ? row.brief : local.brief,
+      };
+      saved.current = row;
+      docRef.current = next;
+      commit(next.edl);
+      setName(next.name);
+      setBrief(next.brief);
+      setSel(null);
+      conflictRef.current = false;
+      setConflict(false);
+      if (await putNow()) setSaveState(sameDoc(docRef.current, saved.current) ? "saved" : "saving");
+    } catch (e) {
+      setSaveState(String((e as Error).message));
+    } finally {
+      setResolving(false);
+    }
+  };
+
+  const settle = useCallback(async () => {
+    if (!(await flush())) throw new Error("Resolve the unsaved changes in this project before continuing.");
+    return saved.current.revision;
+  }, [flush]);
+  const ask = useAsk(initial.id, () => edlRef.current, refreshProject, settle);
+  const videos = useProjectVideos(initial.id);
+  // Clips the AI makes become videos of this project: count them as they come.
+  const madeCount = (ask.messages ?? []).reduce((n, m) => n + (m.made?.length ?? 0), 0) + ask.jobs.reduce((n, j) => n + (j.made?.length ?? 0), 0);
+  useEffect(() => {
+    if (madeCount) void videos.reload();
+  }, [madeCount, videos.reload]);
+
+  // Inside Clawnify the conversation is the dashboard's chat. It knows which
+  // project is open, offers its requests in the "/" menu, and calls this app's
+  // /instruct: the same planner as the panel, so the work is the same.
+  useChatContext({ label: "Video project", record: { type: "project", id: initial.id, label: name } });
+  useChatCommands(
+    useMemo(() => {
+      const here = `In the video project open beside this chat (OpenVideo project id ${initial.id}),`;
+      return [
+        { id: "clips", label: "Vertical clips from a talk", description: "Short 9:16 clips, each opening on a hook", prompt: `${here} make 5 vertical clips of about 45 seconds from its long video, each opening on a strong hook.` },
+        { id: "assemble", label: "Video from my clips", description: "A 30 second cut from the clips added", prompt: `${here} make a 30 second video from the clips I added.` },
+        { id: "clean", label: "Remove the pauses", description: "Dead air, false starts and filler", prompt: `${here} remove the pauses and dead air from every clip.` },
+        { id: "frame", label: "Frame for vertical", description: "Keep the speaker in a 9:16 frame", prompt: `${here} frame the cut for vertical 9:16, keeping the speaker in frame.` },
+      ];
+    }, [initial.id]),
+  );
+  useHostChanges((paths) => {
+    if (!paths.some((p) => p.startsWith(`/api/projects/${initial.id}`))) return;
+    void ask.refresh();
+    void refreshProject();
+  });
 
   // Cmd+Z / Ctrl+Z, and Shift for redo. Ignored while typing.
   useEffect(() => {
@@ -1783,9 +1933,24 @@ export function EditEditor({
         <ExportControls
           projectId={initial.id}
           format={format}
-          disabled={dirty.current || edl.main.elements.length === 0}
+          disabled={unsaved || conflict || edl.main.elements.length === 0}
         />
       </div>
+
+      {conflict && (
+        <div role="alert" className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-2 border-b border-border bg-warning-tint shrink-0">
+          <TriangleAlert className="w-4 h-4 text-warning shrink-0" aria-hidden />
+          <p className="flex-1 min-w-48 text-body-sm">
+            Another edit was saved while you were working. Choose the saved version or keep your changes.
+          </p>
+          <button disabled={resolving} onClick={() => void resolveConflict(false)} className={btnSecondary}>
+            Show the saved version
+          </button>
+          <button disabled={resolving} onClick={() => void resolveConflict(true)} className={btnGhost}>
+            Keep mine
+          </button>
+        </div>
+      )}
 
       {/* Row 2, small screens only: which pane is on screen. */}
       <div className="lg:hidden flex items-center px-4 h-11 border-b border-border bg-surface shrink-0">
@@ -1827,13 +1992,13 @@ export function EditEditor({
       {autocutOpen && (
         <AutocutModal
           projectId={initial.id}
+          beforeRequest={settle}
           clips={timelineClips}
           brief={brief}
           setBrief={setBrief}
           onClose={() => setAutocutOpen(false)}
-          onApplied={(next) => {
-            // One step for the whole AI pass: undo puts the cut back as it was.
-            commit(next);
+          onApplied={() => {
+            void refreshProject();
             setSel(null);
             setAutocutOpen(false);
             seek(0);
@@ -1903,9 +2068,10 @@ export function EditEditor({
             projectId={initial.id}
             ask={ask}
             pane={pane}
-            saving={saveState === "saving"}
+            saving={conflict || unsaved || saveState === "saving"}
+            beforeRequest={settle}
             canReframe={edl.main.elements.some((e) => e.type === "video")}
-            onApplied={applyAi}
+            onApplied={refreshProject}
             onAutocut={() => setAutocutOpen(true)}
             onReframe={() => {
               setPlaying(false);
@@ -1980,13 +2146,15 @@ function AutocutModal({
   setBrief,
   onClose,
   onApplied,
+  beforeRequest,
 }: {
   projectId: string;
+  beforeRequest: () => Promise<number>;
   clips: Asset[];
   brief: string;
   setBrief: (b: string) => void;
   onClose: () => void;
-  onApplied: (edl: Edl) => void;
+  onApplied: () => void;
 }) {
   const [running, setRunning] = useState(false);
   const [msg, setMsg] = useState("");
@@ -1995,11 +2163,9 @@ function AutocutModal({
     setRunning(true);
     setMsg("Watching all clips together — this takes a minute for long footage…");
     try {
-      const res = await api.send<EditProject & { notes?: string }>("POST", `/api/projects/${projectId}/autocut`, {
-        asset_ids: clips.map((c) => c.id),
-      });
-      onApplied(res.edl);
-      void res.notes;
+      const revision = await beforeRequest();
+      await api.send("POST", `/api/projects/${projectId}/autocut`, { asset_ids: clips.map((c) => c.id), revision });
+      onApplied();
     } catch (e) {
       setMsg(String((e as Error).message));
       setRunning(false);

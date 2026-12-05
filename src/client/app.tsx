@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowLeft, Film } from "lucide-react";
 import { AppNav, reportLocation, useHostNavigate } from "@clawnify/app/client";
-import { EditRoute, ProjectsHome, type EditProject } from "./edit";
+import { EditRoute, ProjectsHome, type EditProject, type LeaveGuard } from "./edit";
 import { SharedHighlightsRoute } from "./library-highlights";
 import { HighlightsRoute } from "./highlights";
 import { btnGhost } from "./ui";
@@ -10,17 +10,39 @@ import { btnGhost } from "./ui";
 // editor, `/edits/<id>/highlights` = its footage's highlights.
 function useRouter() {
   const [path, setPath] = useState(() => window.location.pathname);
+  const leaveGuard: LeaveGuard = useRef(null);
+  const position = useRef<number>(window.history.state?.openVideoIndex ?? 0);
+  const currentPath = useRef(path);
+  const attempt = useRef(0);
   useEffect(() => {
-    const onPop = () => setPath(window.location.pathname);
+    history.replaceState({ ...history.state, openVideoIndex: position.current }, "");
+    const onPop = async () => {
+      const to = window.location.pathname;
+      const target = history.state?.openVideoIndex;
+      const ticket = ++attempt.current;
+      if (to === currentPath.current) return;
+      const allowed = await leaveGuard.current?.();
+      if (ticket !== attempt.current) return;
+      if (allowed === false) {
+        if (typeof target === "number" && position.current !== target) history.go(position.current - target);
+        else history.pushState({ openVideoIndex: position.current }, "", currentPath.current);
+        return;
+      }
+      position.current = target ?? 0;
+      currentPath.current = to;
+      setPath(to);
+    };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, []);
-  const navigate = useCallback((to: string) => {
-    if (to === window.location.pathname) return;
-    window.history.pushState(null, "", to);
+  const navigate = useCallback(async (to: string) => {
+    const ticket = ++attempt.current;
+    if (to === currentPath.current || await leaveGuard.current?.() === false || ticket !== attempt.current) return;
+    window.history.pushState({ openVideoIndex: ++position.current }, "", to);
+    currentPath.current = to;
     setPath(to);
   }, []);
-  return { path, navigate };
+  return { path, navigate, leaveGuard };
 }
 
 /**
@@ -59,7 +81,7 @@ function HostNav({ active, path, navigate, standalone }: { active: string; path:
 }
 
 export function App() {
-  const { path, navigate } = useRouter();
+  const { path, navigate, leaveGuard } = useRouter();
   // The dashboard's chat opens a page here (a clip it made) through this router, without a reload.
   useHostNavigate(navigate);
   const id = decodeURIComponent(path.replace(/^\/+|\/+$/g, ""));
@@ -90,7 +112,7 @@ export function App() {
       {id === "highlights" ? <SharedHighlightsRoute navigate={navigate} /> : editId && highlights ? (
         <HighlightsRoute id={editId} navigate={navigate} />
       ) : editId ? (
-        <EditRoute id={editId} navigate={navigate} />
+        <EditRoute leaveGuard={leaveGuard} id={editId} navigate={navigate} />
       ) : (
         <ProjectsHome navigate={navigate} />
       )}

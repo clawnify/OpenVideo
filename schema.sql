@@ -579,3 +579,6 @@ CREATE INDEX IF NOT EXISTS idx_renders_360_clip_asset ON renders_360(asset_id) W
 -- path; path_key is the fingerprint of the points it was sent, so the editor
 -- can tell when the clip was followed differently since.
 ALTER TABLE renders_360 ADD COLUMN path_key TEXT;
+
+-- Version of the editable project document. Existing projects start at zero.
+ALTER TABLE edit_projects ADD COLUMN revision INTEGER NOT NULL DEFAULT 0;

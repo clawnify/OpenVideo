@@ -349,6 +349,11 @@ globalThis.fetch = async (input, init = {}) => {
   }
   if (u.hostname === "openrouter.ai") {
     const body = JSON.parse(init.body);
+    if (body.response_format?.json_schema?.name === "autocut") {
+      if (world.beforeModel) { const before = world.beforeModel; world.beforeModel = null; await before(); }
+      const result = { sequence: [{ clip_index: 0, start_ms: 0, end_ms: 1000, caption: "" }], notes: "" };
+      return json(200, { choices: [{ message: { content: JSON.stringify(result) } }] });
+    }
     const prompt = body.messages[0].content;
     // A search's title: kept apart, so the reading's prompts stay countable.
     if (prompt.startsWith("Name a search")) {
@@ -431,6 +436,59 @@ const call = async (method, path, body) => {
   try { data = JSON.parse(text); } catch { data = text; }
   return { status: res.status, data };
 };
+
+const revisionOf = async (id) => (await call("GET", `/api/projects/${id}`)).data.revision;
+const saveProject = async (id, patch) =>
+  call("PUT", `/api/projects/${id}`, { ...patch, revision: await revisionOf(id) });
+
+{
+  const created = await call("POST", "/api/projects", { name: "Original title", brief: "Original brief" });
+  assert.equal(created.status, 201);
+  const path = `/api/projects/${created.data.id}`;
+  const tabA = (await call("GET", path)).data;
+  const tabB = (await call("GET", path)).data;
+  assert.equal(tabB.revision, 0);
+  const first = await call("PUT", path, { ...tabA, name: "New title" });
+  assert.equal(first.status, 200);
+  assert.equal(first.data.revision, 1);
+  const stale = await call("PUT", path, { ...tabB, brief: "New brief" });
+  assert.equal(stale.status, 409);
+  assert.equal(stale.data.revision, 1);
+  assert.equal((await call("PUT", path, { name: "Old client", edl: tabB.edl, brief: "Old brief" })).status, 428);
+  assert.equal((await call("POST", path + "/instruct", { instruction: "Add a title", revision: 0 })).status, 409);
+  assert.equal((await call("POST", path + "/autocut", { asset_ids: [], revision: 0 })).status, 409);
+  assert.deepEqual((await call("GET", path)).data, first.data);
+  const cached = await app.request(path + "?view=document", { headers: { "If-None-Match": 'W/"1"' } }, env, ctx);
+  assert.equal(cached.status, 304);
+  assert.equal(await cached.text(), "");
+  const writes = await Promise.all(Array.from({ length: 6 }, (_, i) =>
+    call("PUT", path, { revision: 1, brief: `Writer ${i}` })));
+  assert.equal(writes.filter((x) => x.status === 200).length, 1);
+  assert.equal(writes.filter((x) => x.status === 409).length, 5);
+  const final = (await call("GET", path)).data;
+  assert.equal(final.revision, 2);
+  assert.equal(final.name, "New title");
+  assert.equal(final.brief, writes.find((x) => x.status === 200).data.brief);
+  // Auto-cut reads before calling the model. A save during that call wins.
+  db.prepare("INSERT INTO assets (id, key, name, content_type, size) VALUES ('race-clip','race.mp4','Test clip','video/mp4',1)").run();
+  const cut = (revision) => app.request(path + "/autocut", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ asset_ids: ["race-clip"], revision }),
+  }, { ...env, OPENROUTER_API_KEY: "test", UPLOADS: { get: async () => new Response(new Uint8Array([0])) } }, ctx);
+  world.beforeModel = async () => {
+    assert.equal((await call("PUT", path, { revision: final.revision, name: "Saved during Auto-cut" })).status, 200);
+  };
+  assert.equal((await cut(final.revision)).status, 409);
+  const afterRace = (await call("GET", path)).data;
+  assert.equal(afterRace.name, "Saved during Auto-cut");
+  assert.deepEqual(afterRace.edl, final.edl);
+  const acceptedCut = await cut(afterRace.revision);
+  assert.equal(acceptedCut.status, 200);
+  assert.equal((await acceptedCut.json()).revision, afterRace.revision + 1);
+  await call("DELETE", path);
+  db.prepare("DELETE FROM assets WHERE id = 'race-clip'").run();
+  console.log("Revisioned project saves keep the winner and refuse stale or unversioned documents");
+}
 
 // 1. A project from a folder: every video in every folder inside it, no stills.
 let r = await call("POST", "/api/projects", { folder: `https://drive.google.com/drive/folders/${fid("day1")}?usp=sharing` });
@@ -814,7 +872,7 @@ console.log("8 ok: retry");
 // going away mid-request cannot cut it off, and it records the render's job.
 const clipAsset = f.items.find((i) => i.status === "ready").asset.id;
 const doc = (els) => ({ version: 1, output: { width: 1280, height: 720, fps: 30, background: "#000000" }, main: { elements: els }, overlays: [], audio: [] });
-r = await call("PUT", `/api/projects/${pid}`, { edl: doc([{ id: "a", type: "video", src: `asset:${clipAsset}`, duration: 2 }, { id: "b", type: "video", src: `asset:${clipAsset}`, trimStart: 3, duration: 2 }]) });
+r = await saveProject(pid, { edl: doc([{ id: "a", type: "video", src: `asset:${clipAsset}`, duration: 2 }, { id: "b", type: "video", src: `asset:${clipAsset}`, trimStart: 3, duration: 2 }]) });
 assert.equal(r.status, 200, JSON.stringify(r.data));
 const held = [];
 ctx.waitUntil = (p) => held.push(p);
@@ -841,7 +899,7 @@ console.log("8b ok: export handover held past the response; refusals recorded wi
     ...doc([{ id: "a", type: "video", src: `asset:${clipAsset}`, duration: 2, fit: "cover", framing: { "9:16": { fit: "contain", split: { top, bottom } } } }]),
     formats: [{ id: "9:16", width: 720, height: 1280 }],
   };
-  r = await call("PUT", `/api/projects/${pid}`, { edl: two });
+  r = await saveProject(pid, { edl: two });
   assert.equal(r.status, 200, JSON.stringify(r.data));
   r = await call("POST", `/api/projects/${pid}/export`, { quality: "draft", format: "9:16" });
   assert.equal(r.status, 201, JSON.stringify(r.data));
@@ -860,7 +918,7 @@ console.log("8b ok: export handover held past the response; refusals recorded wi
   r = await call("POST", `/api/projects/${pid}/export`, { format: "1:1" });
   assert.equal(r.status, 422);
   assert.equal(r.data.error, "format_unknown");
-  r = await call("PUT", `/api/projects/${pid}`, { edl: { ...two, formats: [] } });
+  r = await saveProject(pid, { edl: { ...two, formats: [] } });
   assert.equal(r.status, 422, "framing for a format the project does not have is refused");
   assert.equal(r.data.path, "/main/elements/0/framing/9:16");
   console.log("8c ok: each format exports its own frame and framing; unknown formats refused");
@@ -1776,7 +1834,7 @@ console.log("14 ok: review comments off by default, on per link, pinned to an ex
   const pa = r.data.id;
   const [one, two] = (await call("GET", "/api/assets")).data.filter((a) => a.content_type.startsWith("video/")).slice(0, 2);
   assert.ok(one && two, "two library videos to edit");
-  r = await call("PUT", `/api/projects/${pa}`, { name: "Ask", edl: { version: 1, output: { width: 1280, height: 720, fps: 30 },
+  r = await saveProject(pa, { name: "Ask", edl: { version: 1, output: { width: 1280, height: 720, fps: 30 },
     main: { elements: [{ id: "a", type: "video", src: `asset:${one.id}`, duration: 1 }, { id: "b", type: "video", src: `asset:${two.id}`, duration: 1 }] }, overlays: [], audio: [] } });
   assert.equal(r.status, 200, JSON.stringify(r.data));
   world.askBodies = [];
@@ -1823,7 +1881,7 @@ console.log("14 ok: review comments off by default, on per link, pinned to an ex
   // changes nothing, and runs in the background on a yes.
   const longCut = (n) => ({ version: 1, output: { width: 1280, height: 720, fps: 30 }, main: { elements: [
     { id: "a", type: "video", src: `asset:${one.id}`, duration: n }, { id: "b", type: "video", src: `asset:${two.id}`, duration: n }] }, overlays: [], audio: [] });
-  assert.equal((await call("PUT", `/api/projects/${pa}`, { edl: longCut(150) })).status, 200);
+  assert.equal((await saveProject(pa, { edl: longCut(150) })).status, 200);
   const watchBoth = { tool_calls: ["0", "1"].map((n) => ({ id: n, function: { name: "clean_up_clip", arguments: JSON.stringify({ clip: Number(n) }) } })) };
   const deleteSecond = { tool_calls: [{ id: "d", function: { name: "delete_clip", arguments: JSON.stringify({ clip: 1 }) } }] };
   const stepJob = async (id, headers) => {
@@ -1858,25 +1916,28 @@ console.log("14 ok: review comments off by default, on per link, pinned to an ex
   assert.deepEqual(r.data.messages.at(-1).job_id, job);
   assert.equal(r.data.messages.at(-1).text, "Kept the first clip.");
   // The cut changes while a job runs: its result is kept aside, applied only on request.
-  assert.equal((await call("PUT", `/api/projects/${pa}`, { edl: longCut(150) })).status, 200);
+  assert.equal((await saveProject(pa, { edl: longCut(150) })).status, 200);
   world.askReplies = [watchBoth];
   const kept = (await call("POST", `/api/projects/${pa}/instruct`, { instruction: "tighten both again" })).data.job.id;
   await call("POST", `/api/projects/${pa}/ask/jobs/${kept}/run`);
-  assert.equal((await call("PUT", `/api/projects/${pa}`, { edl: longCut(140) })).status, 200, "a person edits meanwhile");
+  assert.equal((await saveProject(pa, { edl: longCut(140) })).status, 200, "a person edits meanwhile");
   world.askReplies = [deleteSecond, { content: "Kept the first clip." }];
   // The edit lands between the job reading the cut and writing it.
-  world.beforeModel = async () => { await call("PUT", `/api/projects/${pa}`, { edl: longCut(130) }); };
+  world.beforeModel = async () => { await saveProject(pa, { edl: longCut(130) }); };
   assert.equal((await stepJob(kept)).data.status, "stale");
   world.beforeModel = null;
   assert.equal((await call("GET", `/api/projects/${pa}`)).data.edl.main.elements[0].duration, 130, "the person's edit stays");
   r = await call("GET", `/api/projects/${pa}/ask/jobs/${kept}`);
   assert.equal(r.data.result_edl.main.elements.length, 1);
   assert.equal(r.data.base_edl.main.elements[0].duration, 140);
-  r = await call("POST", `/api/projects/${pa}/ask/jobs/${kept}/apply`);
+  const beforeApply = await revisionOf(pa);
+  assert.equal((await call("POST", `/api/projects/${pa}/ask/jobs/${kept}/apply`, { revision: beforeApply - 1 })).status, 409);
+  assert.equal(await revisionOf(pa), beforeApply);
+  r = await call("POST", `/api/projects/${pa}/ask/jobs/${kept}/apply`, { revision: await revisionOf(pa) });
   assert.equal(r.status, 200, JSON.stringify(r.data));
   assert.equal((await call("GET", `/api/projects/${pa}`)).data.edl.main.elements.length, 1, "applied on request");
-  assert.equal((await call("POST", `/api/projects/${pa}/ask/jobs/${kept}/apply`)).status, 200, "again, over an edit that was on its way");
-  assert.equal((await call("POST", `/api/projects/${pa}/ask/jobs/${proposed}/apply`)).status, 409, "a job with no result");
+  assert.equal((await call("POST", `/api/projects/${pa}/ask/jobs/${kept}/apply`, { revision: await revisionOf(pa) })).status, 200, "again, over an edit that was on its way");
+  assert.equal((await call("POST", `/api/projects/${pa}/ask/jobs/${proposed}/apply`, { revision: await revisionOf(pa) })).status, 409, "a job with no result");
   // Cancelled while queued: never runs. An agent can ask for the background at once.
   r = await call("POST", `/api/projects/${pa}/instruct`, { instruction: "make a 60 second cut", background: true });
   assert.equal(r.status, 202, JSON.stringify(r.data));
@@ -1886,7 +1947,7 @@ console.log("14 ok: review comments off by default, on per link, pinned to an ex
   // A long request runs a few steps per delivery and books the next: four model
   // calls at most per delivery, and what it is doing is readable while it runs.
   const trimTo = (n) => ({ tool_calls: [{ id: `t${n}`, function: { name: "trim_clip", arguments: JSON.stringify({ clip: 0, seconds: n }) } }] });
-  assert.equal((await call("PUT", `/api/projects/${pa}`, { edl: longCut(150) })).status, 200);
+  assert.equal((await saveProject(pa, { edl: longCut(150) })).status, 200);
   r = await call("POST", `/api/projects/${pa}/instruct`, { instruction: "tighten it in steps", background: true });
   const stepped = r.data.job.id;
   world.askReplies = [trimTo(100), trimTo(90), trimTo(80), trimTo(70), trimTo(60), { content: "Trimmed the first clip five times." }];
@@ -1930,7 +1991,7 @@ console.log("14 ok: review comments off by default, on per link, pinned to an ex
     const ps = r.data.id;
     const cut2 = (n) => ({ version: 1, output: { width: 1280, height: 720, fps: 30 }, main: { elements: [
       { id: "a", type: "video", src: `asset:${one.id}`, duration: n }, { id: "b", type: "video", src: `asset:${two.id}`, duration: n }] }, overlays: [], audio: [] });
-    assert.equal((await call("PUT", `/api/projects/${ps}`, { edl: cut2(2) })).status, 200);
+    assert.equal((await saveProject(ps, { edl: cut2(2) })).status, 200);
     world.askReplies = [{ tool_calls: [{ id: "d", function: { name: "delete_clip", arguments: JSON.stringify({ clip: 1 }) } }] }, { content: "Dropped the second clip." }];
     r = await call("POST", `/api/projects/${ps}/instruct`, { instruction: "drop the second clip" });
     assert.equal(r.data.applied.length, 1, JSON.stringify(r.data));
@@ -1947,12 +2008,12 @@ console.log("14 ok: review comments off by default, on per link, pinned to an ex
     const again = (await call("POST", `/api/projects/${ps}/instruct`, { instruction: "drop it again" })).data.job.id;
     const edited = (await call("GET", `/api/projects/${ps}`)).data.edl;
     edited.main.elements[0].duration = 1.5;
-    assert.equal((await call("PUT", `/api/projects/${ps}`, { edl: edited })).status, 200);
+    assert.equal((await saveProject(ps, { edl: edited })).status, 200);
     assert.equal((await call("POST", `/api/projects/${ps}/ask/jobs/${again}/revert`)).status, 409, "refused over a later edit");
     // A person saves while the model is working: the answer is kept aside.
-    assert.equal((await call("PUT", `/api/projects/${ps}`, { edl: cut2(2) })).status, 200);
+    assert.equal((await saveProject(ps, { edl: cut2(2) })).status, 200);
     world.askReplies = [{ tool_calls: [{ id: "d", function: { name: "delete_clip", arguments: JSON.stringify({ clip: 1 }) } }] }, { content: "Dropped it." }];
-    world.beforeModel = async () => { await call("PUT", `/api/projects/${ps}`, { edl: cut2(3) }); };
+    world.beforeModel = async () => { await saveProject(ps, { edl: cut2(3) }); };
     r = await call("POST", `/api/projects/${ps}/instruct`, { instruction: "drop the second" });
     world.beforeModel = null;
     assert.equal(r.data.job.status, "stale", JSON.stringify(r.data));
@@ -2491,7 +2552,11 @@ console.log("ALL OK");
     { id: "m", type: "video", src: `asset:${p.db.prepare("SELECT asset_id FROM renders_360 WHERE id = ?").get(rid).asset_id}`, duration: 2 },
     { id: "a", type: "video", src: "asset:alrv", render360: { id: r360 }, ...clip },
   ] }, overlays: [], audio: [] });
-  x = await ask("PUT", "/api/projects/v360", { edl: cut360({ trimStart: 12, duration: 6 }) });
+  const saveCut = async (edl) => {
+    const { data: video } = await ask("GET", "/api/projects/v360");
+    return ask("PUT", "/api/projects/v360", { revision: video.revision, edl });
+  };
+  x = await saveCut(cut360({ trimStart: 12, duration: 6 }));
   assert.equal(x.status, 200, JSON.stringify(x.data));
   const edits = world.renders ?? 0;
   x = await ask("POST", "/api/projects/v360/export", { quality: "draft" });
@@ -2524,21 +2589,21 @@ console.log("ALL OK");
   const sentClip = world.lastEdit.edl.main.elements[1];
   assert.deepEqual([sentClip.trimStart, sentClip.duration, "render360" in sentClip], [1, 6, false], "the render, from the clip's own moment in it");
   assert.notEqual(sentClip.src, world.lastEdit.edl.main.elements[0].src, "the new render's video, not the earlier one");
-  x = await ask("PUT", "/api/projects/v360", { edl: cut360({ trimStart: 9, duration: 6 }) });
+  x = await saveCut(cut360({ trimStart: 9, duration: 6 }));
   x = await ask("POST", "/api/projects/v360/export", { quality: "draft" });
   assert.deepEqual([x.status, x.data.detail], [422, "Clip 2 was trimmed past its 360 render. Render it again, then export."]);
 
   // The clip keeps its own aim. The one it was rendered with exports, and the
   // aim stays in the editor; aimed again since, it asks for a new render.
-  x = await ask("PUT", "/api/projects/v360", { edl: cut360({ trimStart: 12, duration: 6, view360: good.view }) });
+  x = await saveCut(cut360({ trimStart: 12, duration: 6, view360: good.view }));
   assert.equal(x.status, 200, JSON.stringify(x.data));
   x = await ask("POST", "/api/projects/v360/export", { quality: "draft" });
   assert.equal(x.status, 201, JSON.stringify(x.data));
   assert.equal("view360" in world.lastEdit.edl.main.elements[1], false, "the aim isn't sent to the edit service");
-  x = await ask("PUT", "/api/projects/v360", { edl: cut360({ trimStart: 12, duration: 6, view360: { ...good.view, yaw: 120 } }) });
+  x = await saveCut(cut360({ trimStart: 12, duration: 6, view360: { ...good.view, yaw: 120 } }));
   x = await ask("POST", "/api/projects/v360/export", { quality: "draft" });
   assert.deepEqual([x.status, x.data.detail], [422, "Clip 2 was aimed again since its 360 render. Render it again, then export."]);
-  x = await ask("PUT", "/api/projects/v360", { edl: cut360({ trimStart: 12, duration: 6, view360: { ...good.view, fov: 200 } }) });
+  x = await saveCut(cut360({ trimStart: 12, duration: 6, view360: { ...good.view, fov: 200 } }));
   assert.equal(x.status, 422, "an aim out of range is refused");
 
   // A clip that follows someone keeps its path in the cut and sends the
@@ -2549,11 +2614,11 @@ console.log("ALL OK");
     const yaw = 170 + i * 0.6;
     return { t: Math.round((10.5 + i * 0.2) * 10) / 10, yaw: Math.round((yaw > 180 ? yaw - 360 : yaw) * 10) / 10, pitch: -5, roll: 5 };
   });
-  x = await ask("PUT", "/api/projects/v360", { edl: cut360({ trimStart: 12, duration: 6, view360: good.view, path360: path }) });
+  x = await saveCut(cut360({ trimStart: 12, duration: 6, view360: good.view, path360: path }));
   assert.equal(x.status, 200, JSON.stringify(x.data));
   x = await ask("POST", "/api/projects/v360/export", { quality: "draft" });
   assert.deepEqual([x.status, x.data.detail], [422, "Clip 2 was aimed again since its 360 render. Render it again, then export."], "rendered held still, now following");
-  x = await ask("PUT", "/api/projects/v360", { edl: cut360({ trimStart: 12, duration: 6, view360: good.view, path360: [path[1], path[0], ...path.slice(2)] }) });
+  x = await saveCut(cut360({ trimStart: 12, duration: 6, view360: good.view, path360: [path[1], path[0], ...path.slice(2)] }));
   assert.equal(x.status, 422, "a path out of time order is refused");
   const within = path.filter((q) => q.t >= 10.5 && q.t <= 19.5);
   x = await ask("POST", "/api/projects/p360/renders360", { ...aim, asset_id: "alrv", path: within });
@@ -2564,15 +2629,15 @@ console.log("ALL OK");
   const followedRender = (await ask("GET", `/api/projects/p360/renders360?ids=${followed}`)).data.items[0];
   assert.match(followedRender.path_key, /^\d+-[0-9a-z]+$/, "the render keeps a fingerprint of its path");
   const followedCut = (clip) => ({ ...cut360({}), main: { elements: [cut360({}).main.elements[0], { id: "a", type: "video", src: "asset:alrv", render360: { id: followed }, trimStart: 12, duration: 6, view360: good.view, ...clip }] } });
-  x = await ask("PUT", "/api/projects/v360", { edl: followedCut({ path360: path }) });
+  x = await saveCut(followedCut({ path360: path }));
   x = await ask("POST", "/api/projects/v360/export", { quality: "draft" });
   assert.equal(x.status, 201, `the render follows the same path: ${JSON.stringify(x.data)}`);
   assert.equal("path360" in world.lastEdit.edl.main.elements[1], false, "the path isn't sent to the edit service");
-  x = await ask("PUT", "/api/projects/v360", { edl: followedCut({ path360: path.map((q) => (q.t === 15.1 ? { ...q, pitch: q.pitch - 20 } : q)) }) });
+  x = await saveCut(followedCut({ path360: path.map((q) => (q.t === 15.1 ? { ...q, pitch: q.pitch - 20 } : q)) }));
   assert.equal(x.status, 200, JSON.stringify(x.data));
   x = await ask("POST", "/api/projects/v360/export", { quality: "draft" });
   assert.deepEqual([x.status, x.data.detail], [422, "Clip 2 was aimed again since its 360 render. Render it again, then export."], "followed again since");
-  x = await ask("PUT", "/api/projects/v360", { edl: followedCut({}) });
+  x = await saveCut(followedCut({}));
   assert.equal(x.status, 200, JSON.stringify(x.data));
   x = await ask("POST", "/api/projects/v360/export", { quality: "draft" });
   assert.equal(x.status, 422, "held still again since");
@@ -2608,7 +2673,7 @@ console.log("ALL OK");
   // exported as the camera's two lenses, however long it is.
   const unrendered = (clip) => ({ ...cut360({}), main: { elements: [cut360({}).main.elements[0], { id: "a", type: "video", src: "asset:alrv", ...clip }] } });
   for (const clip of [{ trimStart: 0, duration: 1800, view360: good.view }, { trimStart: 3, duration: 5 }]) {
-    x = await ask("PUT", "/api/projects/v360", { edl: unrendered(clip) });
+    x = await saveCut(unrendered(clip));
     assert.equal(x.status, 200, JSON.stringify(x.data));
     x = await ask("POST", "/api/projects/v360/export", { quality: "draft" });
     assert.deepEqual([x.status, x.data.error], [422, "render_360_not_ready"]);
@@ -2639,10 +2704,10 @@ console.log("ALL OK");
   const unused = () => p.db.prepare("SELECT unused_since FROM renders_360 WHERE id = ?").get(r360)?.unused_since;
   await sweep();
   assert.ok(unused() > 0, "the cut no longer names it: marked");
-  x = await ask("PUT", "/api/projects/v360", { edl: cut360({ trimStart: 12, duration: 6 }) });
+  x = await saveCut(cut360({ trimStart: 12, duration: 6 }));
   await sweep();
   assert.equal(unused(), null, "named again (an undo): kept");
-  x = await ask("PUT", "/api/projects/v360", { edl: unrendered({ trimStart: 3, duration: 5 }) });
+  x = await saveCut(unrendered({ trimStart: 3, duration: 5 }));
   await sweep();
   p.db.prepare("UPDATE renders_360 SET unused_since = unused_since - 23 * 3600000 WHERE id = ?").run(r360);
   await sweep();

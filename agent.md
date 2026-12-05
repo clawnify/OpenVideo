@@ -450,7 +450,7 @@ alone: the export never sends it.
 | DELETE | `/api/assets/{id}` | Remove from the library; 409 `in_use`, naming the projects, while any project uses it |
 | PUT  | `/api/drive/folder` | `{ folderId }` limits browsing to one folder, `null` clears it |
 | GET  | `/api/projects` | List projects |
-| GET  | `/api/projects/{id}` | Get one (includes the `edl` document and `brief`) |
+| GET  | `/api/projects/{id}` | Get one (includes the `edl` document, `brief` and `revision`) |
 | POST | `/api/projects` | Create `{ name, brief?, edl? }` (empty 1080p timeline if omitted), or `{ folder, name?, brief?, language? }` from a Drive folder |
 | GET  | `/api/projects/{id}/footage` | The project's footage from Drive and each clip's log; moves the import and logging on → `{ counts, items, next_offset, imports_paused, logging_paused }` |
 | GET  | `/api/projects/{id}/footage/{clipId}` | One clip with its full log |
@@ -465,14 +465,14 @@ alone: the export never sends it.
 | PATCH | `/api/projects/{id}/highlights/{hid}` | A person's call `{ pick?: keep\|drop\|null, start?, end?, speaker?, text? }` |
 | POST | `/api/projects/{id}/highlights/items` | A person's own pick `{ clip, start?, end?, kind?, text? }`, kept |
 | GET  | `/api/projects/{id}/highlights/export` | `format=csv\|xml`: a sheet, or a Premiere Pro / Resolve timeline of the picks |
-| PUT  | `/api/projects/{id}` | Update `{ name?, brief?, edl? }` — the EDL is validated on save |
+| PUT  | `/api/projects/{id}` | Update `{ revision, name?, brief?, edl? }` — the EDL is validated on save |
 | POST | `/api/projects/{id}/autocut` | `{ asset_ids, prompt? }` — AI assembles the main track from several clips |
 | POST | `/api/projects/{id}/instruct` | `{ instruction, background? }` — change the existing cut in words → `{ edl, said, applied, asked, job? }`; `asked: true` means `said` is a question back (or, with `job`, a proposal) and nothing was changed. `background: true` → `202` with a queued `job` |
 | GET  | `/api/projects/{id}/ask` | The project's AI conversation, oldest first, and its recent background jobs → `{ messages: [{ role, text, author, applied, asked, failed, job_id, made }], jobs }` (`made`: projects a request made) |
 | GET  | `/api/projects/{id}/ask/jobs/{job}` | One background job with `base_edl` (the cut it started from), `draft_edl` (its cut so far, while it runs) and `result_edl` |
 | POST | `/api/projects/{id}/ask/jobs/{job}/run` | Yes to a proposal: run it in the background → `202` |
 | POST | `/api/projects/{id}/ask/jobs/{job}/cancel` | Drop a proposal, stop a queued or running job (its result is not applied), or let go of a kept one |
-| POST | `/api/projects/{id}/ask/jobs/{job}/apply` | Apply a result kept aside because the cut changed while it ran |
+| POST | `/api/projects/{id}/ask/jobs/{job}/apply` | Apply a result kept aside, over the `{ revision }` you reviewed |
 | DELETE | `/api/projects/{id}/ask` | Start the conversation over; the cut is untouched |
 | DELETE | `/api/projects/{id}` | Delete a project, its export history and its footage from Drive; `202 { remaining }` means call again |
 | POST | `/api/projects/{id}/export` | Export `{ quality?, format? }` → returns the job, `status: "exporting"` |
@@ -485,6 +485,8 @@ alone: the export never sends it.
 | GET  | `/api/projects/{id}/comments` | Viewers' comments → `{ comments: [{ id, export_id, at, body, author, resolved_at, cut_at }], shared_export_id }` |
 | PATCH | `/api/projects/{id}/comments/{cid}` | `{ resolved: true\|false }` |
 | DELETE | `/api/projects/{id}/comments/{cid}` | Delete a comment, for viewers too |
+
+When saving the name, brief or cut, send the `revision` from the GET that supplied your starting document. A missing revision returns 428. A changed revision returns 409 and leaves the saved version intact. Re-read the project and apply your intended change to that version before retrying. Instruct and Auto-cut also accept a starting revision. To apply a kept AI result, send the current revision you reviewed.
 
 ## The project document (EDL)
 
@@ -669,7 +671,7 @@ transcript in another language replaces it, corrections included.
 ### Worked examples (read → transform → save)
 
 Every edit is the same loop: `GET /api/projects/{id}` → change the `edl`
-object → `PUT /api/projects/{id}` with `{ "edl": … }`. The PUT validates and
+object → `PUT /api/projects/{id}` with `{ "edl": …, "revision": <revision read> }`. The PUT validates and
 tells you exactly what's wrong if anything is.
 
 **1. "Cut the first 10 seconds off the intro"** — add trim to that clip:

@@ -297,7 +297,7 @@ async function conclude(job: AskJobRow, out: InstructDone): Promise<AskJobStatus
   // Applied only over the cut it started from, in one statement, so an edit
   // saved meanwhile is never overwritten.
   const written = await get<{ id: string }>(
-    "UPDATE edit_projects SET edl = ?, updated_at = datetime('now') WHERE id = ? AND edl = ? RETURNING id",
+    "UPDATE edit_projects SET edl = ?, revision = revision + 1, updated_at = datetime('now') WHERE id = ? AND edl = ? RETURNING id",
     [result, job.project_id, job.base_edl],
   );
   const status: AskJobStatus = written ? "applied" : "stale";
@@ -342,12 +342,13 @@ export async function recordQuick(
   instruction: string,
   author: string | null,
   base: string,
+  revision: number,
   out: { edl: Edl; said: string; applied: AppliedOp[] },
 ): Promise<AskJobRow> {
   const result = JSON.stringify(out.edl);
   const written = await get<{ id: string }>(
-    "UPDATE edit_projects SET edl = ?, updated_at = datetime('now') WHERE id = ? AND edl = ? RETURNING id",
-    [result, projectId, base],
+    "UPDATE edit_projects SET edl = ?, revision = revision + 1, updated_at = datetime('now') WHERE id = ? AND revision = ? RETURNING id",
+    [result, projectId, revision],
   );
   const job = await get<AskJobRow>(
     `INSERT INTO ask_jobs (project_id, instruction, status, base_edl, result_edl, said, applied, author, started_at, finished_at)
@@ -358,13 +359,13 @@ export async function recordQuick(
 }
 
 /** Put an applied change back to the cut before it, only while the cut is still what the change made. */
-export async function revertJob(projectId: string, jobId: string): Promise<{ job: AskJobRow } | { refused: "not_found" | "not_applied" | "changed" }> {
+export async function revertJob(projectId: string, jobId: string, revision?: number): Promise<{ job: AskJobRow } | { refused: "not_found" | "not_applied" | "changed" }> {
   const job = await get<AskJobRow>("SELECT * FROM ask_jobs WHERE id = ? AND project_id = ?", [jobId, projectId]);
   if (!job) return { refused: "not_found" };
   if (job.status !== "applied" || !job.base_edl || !job.result_edl || job.reverted_at) return { refused: "not_applied" };
   const back = await get<{ id: string }>(
-    "UPDATE edit_projects SET edl = ?, updated_at = datetime('now') WHERE id = ? AND edl = ? RETURNING id",
-    [job.base_edl, projectId, job.result_edl],
+    "UPDATE edit_projects SET edl = ?, revision = revision + 1, updated_at = datetime('now') WHERE id = ? AND edl = ? AND (? IS NULL OR revision = ?) RETURNING id",
+    [job.base_edl, projectId, job.result_edl, revision ?? null, revision ?? null],
   );
   if (!back) return { refused: "changed" };
   await run("UPDATE ask_jobs SET reverted_at = datetime('now'), updated_at = datetime('now') WHERE id = ?", [jobId]);
@@ -409,12 +410,16 @@ export async function reviveJobs(projectId: string, book: (job: { id: string }) 
 }
 
 /** Apply a result kept aside, over whatever the cut is now: the person chose to. */
-export async function applyKept(projectId: string, jobId: string): Promise<{ job: AskJobRow } | { refused: "not_found" | "not_kept" }> {
+export async function applyKept(projectId: string, jobId: string, revision: number): Promise<{ job: AskJobRow } | { refused: "not_found" | "not_kept" | "changed" }> {
   const job = await get<AskJobRow>("SELECT * FROM ask_jobs WHERE id = ? AND project_id = ?", [jobId, projectId]);
   if (!job) return { refused: "not_found" };
   // Kept aside, or applied and then saved over by an edit that was on its way.
   if ((job.status !== "stale" && job.status !== "applied") || !job.result_edl) return { refused: "not_kept" };
-  await run("UPDATE edit_projects SET edl = ?, updated_at = datetime('now') WHERE id = ?", [job.result_edl, projectId]);
+  const written = await get<{ id: string }>(
+    "UPDATE edit_projects SET edl = ?, revision = revision + 1, updated_at = datetime('now') WHERE id = ? AND revision = ? RETURNING id",
+    [job.result_edl, projectId, revision],
+  );
+  if (!written) return { refused: "changed" };
   await run("UPDATE ask_jobs SET status = 'applied', updated_at = datetime('now') WHERE id = ?", [jobId]);
   return { job: (await get<AskJobRow>("SELECT * FROM ask_jobs WHERE id = ?", [jobId]))! };
 }
