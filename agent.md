@@ -842,6 +842,10 @@ video storage; this path does not request footage analysis or spend AI credits.
 An import in `failed` keeps cleanup work until its upload is deleted. Retry once
 cleanup completes; for `source_changed`, start a new import of the updated file.
 
+### Soundtrack volume points
+
+Each audio element may carry an `envelope` of up to 200 ordered `{ time, gain }` points. Time is in seconds from when that placement starts playing. The multiplier is linear between points and holds outside them. It multiplies the clip's volume and fades. To make room for a voice or a landing, bracket the sound with a ramp down, two quieter points, and a ramp back up. For example, `[{"time":2,"gain":1},{"time":2.4,"gain":0.25},{"time":4,"gain":0.25},{"time":4.6,"gain":1}]` lowers the bed by 12 dB underneath the sound. The editor shows these points on the music waveform.
+
 ### Soundtrack timing for edits
 
 When placing music or making a cut with a soundtrack, use its recording map automatically. In the editor, adding or opening an audible audio clip starts this in the background. The AI receives song sections and beats independently of the optional manual **Snap to beats** setting. Give each action or spoken phrase the time it needs; place angle changes on a suitable measured beat, and use major musical section entrances for larger changes.

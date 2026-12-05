@@ -24,6 +24,8 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { blockHeight, fitTop, lineStep, wrapLines } from "../shared/textLayout";
 import { keepEdgeFades, splitClip } from "../shared/split";
 import { edgeScroll } from "./edge-scroll";
+import { VolumeCurve } from "./volume-curve";
+import { envelopeGain, type VolumePoint } from "../shared/volume-envelope";
 import { useSoundtrack } from "./use-soundtrack";
 import { nearBeat, placedBeats, type MusicMap } from "../shared/music-map";
 import { drawnStroke, maxStrokeWidth, outlineShadow } from "../shared/outline";
@@ -323,6 +325,7 @@ interface AudioElement {
   trimStart?: number;
   trimEnd?: number;
   volume?: number;
+  envelope?: VolumePoint[];
   /** Seconds of ramp from silence, and to silence where the clip is last heard (shared/fade.ts). */
   fadeIn?: number;
   fadeOut?: number;
@@ -607,7 +610,7 @@ function cutEnd(segments: { start: number; dur: number }[]): number {
 // ── media metadata / filmstrip / waveform caches (module-level) ─────────────
 
 const durCache = new Map<string, number>();
-const peaksCache = new Map<string, number[]>();
+const peaksCache = new Map<string, { peaks: number[]; duration: number }>();
 
 function useSourceDurations(edl: Edl, assets: Asset[]) {
   // `version` is not cosmetic: it is what gives `srcDur` a new identity when a
@@ -835,21 +838,21 @@ function TextOnStage({
 }
 
 /** Simple peak waveform for an audio source. */
-function Waveform({ url, width, height }: { url: string; width: number; height: number }) {
+function Waveform({ url, width, height, from, duration }: { url: string; width: number; height: number; from: number; duration: number }) {
   const ref = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
     const canvas = ref.current;
     if (!canvas || width < 24) return;
     let dead = false;
     (async () => {
-      let peaks = peaksCache.get(url);
-      if (!peaks) {
+      let cached = peaksCache.get(url);
+      if (!cached) {
         const buf = await (await fetch(url)).arrayBuffer();
-        const audio = await new AudioContext().decodeAudioData(buf);
+        const audio = await new OfflineAudioContext(1, 1, 22050).decodeAudioData(buf);
         const data = audio.getChannelData(0);
-        const buckets = 240;
+        const buckets = Math.min(4096, Math.max(240, Math.ceil(audio.duration * 24)));
         const step = Math.floor(data.length / buckets) || 1;
-        peaks = Array.from({ length: buckets }, (_, i) => {
+        const peaks = Array.from({ length: buckets }, (_, i) => {
           let max = 0;
           for (let j = i * step; j < (i + 1) * step && j < data.length; j += 32) {
             const v = Math.abs(data[j]);
@@ -857,22 +860,24 @@ function Waveform({ url, width, height }: { url: string; width: number; height: 
           }
           return max;
         });
-        peaksCache.set(url, peaks);
+        cached = { peaks, duration: audio.duration };
+        peaksCache.set(url, cached);
       }
       if (dead) return;
       const ctx = canvas.getContext("2d")!;
       ctx.clearRect(0, 0, width, height);
       ctx.fillStyle = "rgba(255,255,255,0.75)";
-      const bw = width / peaks.length;
+      const { peaks, duration: sourceDuration } = cached;
+      const bw = width * sourceDuration / (duration * peaks.length);
       for (let i = 0; i < peaks.length; i++) {
         const h = Math.max(1, peaks[i] * (height - 2));
-        ctx.fillRect(i * bw, (height - h) / 2, Math.max(1, bw - 0.5), h);
+        ctx.fillRect(i * bw - width * from / duration, (height - h) / 2, Math.max(1, bw - 0.5), h);
       }
     })().catch(() => {});
     return () => {
       dead = true;
     };
-  }, [url, width, height]);
+  }, [url, width, height, from, duration]);
   return <canvas ref={ref} width={Math.max(1, width)} height={height} className="w-full h-full" />;
 }
 
@@ -4409,7 +4414,7 @@ function Player({
           follow(a, wanted, going);
           // The export's afade envelope, so fades sound in the preview as they will in the file.
           const gain = fadeGain(el, heardFor(el.startTime, dur, cutLength), t - el.startTime);
-          a.volume = Math.min(1, el.volume ?? 1) * gain;
+          a.volume = Math.min(1, (el.volume ?? 1) * gain * envelopeGain(el.envelope, t - el.startTime));
           if (going && a.paused) a.play().catch(() => {});
           if (!going && !a.paused) a.pause();
         } else {
@@ -7291,6 +7296,10 @@ function TimelinePanel({
   const wideHead = useMinWidth(640);
   const headW = wideHead ? HEAD_W.wide : HEAD_W.narrow;
   const rowH = rowHeight(mainH);
+  const selectedAudio = sel?.area === "aud" ? edl.audio?.[sel.ti]?.elements[sel.i] : undefined;
+  const [volumeClip, setVolumeClip] = useState<string | null>(null);
+  const editingVolume = !!selectedAudio && volumeClip === selectedAudio.id;
+  const audioHeight = (ti: number) => editingVolume && sel?.area === "aud" && sel.ti === ti ? Math.max(rowH, 88) : rowH;
   // The visible width of the track area. The ruler and every row reach at
   // least this far, so a short or empty project does not stop mid-screen.
   const [viewW, setViewW] = useState(0);
@@ -7478,6 +7487,10 @@ function TimelinePanel({
           <Scissors className="w-4 h-4" />
         </button>
         {beatControls}
+        {selectedAudio && <button className={btnGhost} type="button" aria-pressed={editingVolume}
+          title="Edit volume points on this waveform" onClick={() => setVolumeClip(editingVolume ? null : selectedAudio.id)}>
+          Volume points
+        </button>}
         <button onClick={deleteSelected} disabled={!sel} className={btnIcon} aria-label="Delete selected" title="Delete selected">
           <Trash2 className="w-4 h-4" />
         </button>
@@ -7761,7 +7774,7 @@ function TimelinePanel({
               icon={<Music className="w-3 h-3" />}
               number={ti + 1}
               wide={wideHead}
-              height={rowH}
+              height={audioHeight(ti)}
               action={
                 <button
                   onClick={() => update((d) => (d.audio![ti].muted = !d.audio![ti].muted))}
@@ -7788,9 +7801,12 @@ function TimelinePanel({
                     title={a?.name}
                   >
                     {/* Not for footage on the media service: the waveform reads its whole file, which runs to gigabytes. */}
-                    {a && !a.media_uid && <Waveform url={assetUrl(a)} width={Math.round(w)} height={rowH - 8} />}
-                    <FadeRamps fadeIn={el.fadeIn} fadeOut={el.fadeOut} heard={heardFor(el.startTime, dur, total)} zoom={zoom} height={rowH - 8} />
-                    <div onPointerDown={floatDrag("aud", ti, i, "resize")} className="absolute right-0 top-0 bottom-0 w-2 cursor-ew-resize" />
+                    {a && !a.media_uid && <div className={selected && editingVolume ? "h-full opacity-50" : "h-full"}><Waveform url={assetUrl(a)} width={Math.round(w)} height={audioHeight(ti) - 8} from={el.trimStart ?? 0} duration={dur} /></div>}
+                    <FadeRamps fadeIn={el.fadeIn} fadeOut={el.fadeOut} heard={heardFor(el.startTime, dur, total)} zoom={zoom} height={audioHeight(ti) - 8} />
+                    <VolumeCurve points={el.envelope} duration={dur} width={w} height={audioHeight(ti) - 8}
+                      playhead={playhead - el.startTime} edit={selected && editingVolume}
+                      onChange={(points, coalesce) => update(d => { d.audio![ti].elements[i].envelope = points; }, coalesce)} />
+                    {!(selected && editingVolume) && <div onPointerDown={floatDrag("aud", ti, i, "resize")} className="absolute right-0 top-0 bottom-0 w-2 cursor-ew-resize" />}
                   </div>
                 );
               })}

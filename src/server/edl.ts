@@ -1,3 +1,4 @@
+import { MAX_VOLUME_POINTS } from "../shared/volume-envelope";
 // EDL (edit decision list) — the document behind footage edit projects.
 //
 // Shape: one main track (clips laid end-to-end in array order — the sequence
@@ -266,6 +267,10 @@ const audioElement = z
     /** Default: source length minus trims. */
     duration: seconds.min(0.05).max(MAX_OUTPUT_SECONDS).optional(),
     volume: z.number().finite().min(0).max(2).optional(),
+    envelope: z.array(z.object({ time: seconds, gain: z.number().finite().min(0).max(2) }).strict())
+      .min(1).max(MAX_VOLUME_POINTS)
+      .refine(points => points.every((p, i) => i === 0 || Math.round(p.time * 1000) > Math.round(points[i - 1].time * 1000)),
+        "Volume points must be ordered at least one millisecond apart.").optional(),
     /** Seconds to ramp up from silence, and down to silence where the clip is
      *  last heard (its end, or the cut's end if it runs past). shared/fade.ts */
     fadeIn: seconds.max(MAX_FADE_SECONDS).optional(),
