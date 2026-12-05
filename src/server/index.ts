@@ -5,6 +5,7 @@ import { isInsta360Preview, notRenderedLine, renderIds, withRenders, withoutAims
 import type { ClipDeps } from "./clips";
 import { parseVtt, toVtt, transcriptText } from "../shared/transcript";
 import { backfillHighlights, libraryHighlights } from "./library-highlights";
+import musicMaps from "./music-maps";
 import { Hono, type Context, type MiddlewareHandler } from "hono";
 import { initDB, query, get, run } from "./db";
 import {
@@ -147,6 +148,8 @@ app.get("/api/assets", async (c) => {
   c.executionCtx.waitUntil(sweepUploads(c.env).catch((err) => console.error("upload sweep:", String(err))));
   return c.json(rows.map((r) => ({ ...r, highlights: highlightRanges(r.highlights) })));
 });
+
+app.route("/api/assets", musicMaps);
 
 app.post("/api/assets", async (c) => {
   const body = await c.req.parseBody();

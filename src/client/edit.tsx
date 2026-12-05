@@ -24,6 +24,8 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { blockHeight, fitTop, lineStep, wrapLines } from "../shared/textLayout";
 import { keepEdgeFades, splitClip } from "../shared/split";
 import { edgeScroll } from "./edge-scroll";
+import { musicFor } from "./music-analysis";
+import { nearBeat, placedBeats, type MusicMap } from "../shared/music-map";
 import { drawnStroke, maxStrokeWidth, outlineShadow } from "../shared/outline";
 import {
   DEFAULT_CAPTIONS,
@@ -1436,6 +1438,34 @@ export function EditEditor({
   // ── derived timeline ──────────────────────────────────────────────────────
   const segments = useMemo(() => mainSegments(view, srcDur), [view, srcDur]);
   const total = cutEnd(segments);
+  const [musicId, setMusicId] = useState<string | null>(null);
+  const [analysis, setAnalysis] = useState<{ src: string; map?: MusicMap; error?: string } | null>(null);
+  const musicTrack = view.audio?.find(track => track.elements.some(e => e.id === musicId));
+  const musicClip = musicTrack?.elements.find(e => e.id === musicId);
+  const recording = musicClip && resolveAsset(musicClip.src);
+  const recordingId = recording?.id;
+  const recordingDuration = recording?.duration;
+  const recordingSize = recording?.size;
+  useEffect(() => {
+    if (!recordingId) return;
+    let active = true;
+    setAnalysis({ src: recordingId });
+    musicFor(recordingId, recordingDuration, recordingSize).then(
+      map => { if (active) setAnalysis({ src: recordingId, map }); },
+      err => { if (active) setAnalysis({ src: recordingId, error: err.message }); },
+    );
+    return () => { active = false; };
+  }, [recordingId, recordingDuration, recordingSize]);
+  const map = analysis?.src === recordingId ? analysis?.map : undefined;
+  const beats = useMemo(() => map && musicClip && !musicTrack?.muted && musicClip.volume !== 0
+    ? placedBeats(map, musicClip, total, view.output.fps) : [], [map, musicClip, musicTrack?.muted, total, view.output.fps]);
+  const chosenAudio = sel?.area === "aud" ? view.audio?.[sel.ti]?.elements[sel.i] : undefined;
+  const chosenAsset = chosenAudio && resolveAsset(chosenAudio.src);
+  const canMeasure = chosenAsset && isAudioAsset(chosenAsset) && !chosenAsset.media_uid;
+  const musicStatus = !recordingId ? "" : analysis?.src === recordingId && analysis.error ? analysis.error
+    : !map ? "Finding beats…" : musicTrack?.muted || musicClip?.volume === 0 ? "Beat track muted"
+    : map.bpm === null ? "No reliable beat" : !beats.length ? "No beats in this excerpt" : `${map.bpm} BPM`;
+
 
   // 360 clips: once its render is done, a clip plays from it, as the export
   // will (shared/render360.ts). The timeline and the inspector edit the cut
@@ -1641,7 +1671,8 @@ export function EditEditor({
   };
 
   /** Cut the main-track clip under `t` in two, both halves the same source. */
-  const splitAt = (t: number) => {
+  const splitAt = (requested: number) => {
+    const t = nearBeat(requested, beats, 0.075);
     const seg = segments.find((s) => t > s.start + 0.05 && t < s.start + s.dur - 0.05);
     if (!seg) return;
     const off = t - seg.start;
@@ -1922,6 +1953,7 @@ export function EditEditor({
             pane={pane}
             edl={view}
             doc={edl}
+            musicMap={chosenAudio && chosenAudio.id === musicId ? map : undefined}
             updateDoc={updateDoc}
             sel={sel}
             update={update}
@@ -1958,6 +1990,12 @@ export function EditEditor({
         update={update}
         srcDur={srcDur}
         resolveAsset={resolveAsset}
+        beats={beats}
+        musicStatus={musicStatus}
+        beatControls={canMeasure && chosenAudio?.id !== musicId
+          ? <button className="shrink-0 flex items-center gap-1 text-fine text-foreground" title="Find beats in this recording" aria-label="Find beats in this recording" onClick={() => setMusicId(chosenAudio!.id)}><Music className="w-4 h-4" />Find beats</button>
+          : null}
+        hideBeats={() => setMusicId(null)}
         splitAtPlayhead={splitAtPlayhead}
         splitAt={splitAt}
         deleteSelected={deleteSelected}
@@ -6111,6 +6149,7 @@ function TransitionPanel({
 }
 
 function Inspector({
+  musicMap,
   pane,
   edl,
   doc,
@@ -6132,6 +6171,7 @@ function Inspector({
   pane: Pane;
   /** The cut as the format on screen sees it. */
   edl: Edl;
+  musicMap?: MusicMap;
   /** The document itself: the main format's shape is chosen on it. */
   doc: Edl;
   updateDoc: (fn: (d: Edl) => void) => void;
@@ -6558,6 +6598,20 @@ function Inspector({
     return (
       <>
         <Zone>Audio</Zone>
+        {musicMap && <details className="text-fine text-muted">
+          <summary className="cursor-pointer">Music structure · {musicMap.beats.length} beats</summary>
+          {musicMap.cues.map(cue => <div key={cue.at} className="flex items-center justify-between gap-2">
+            <span className="tabular-nums">{cue.at.toFixed(2)} s</span>
+            <span>{cue.kind === "pulse_enters" ? "First measured beat" : "Beat returns"}</span>
+          </div>)}
+          <ol className="mt-1 max-h-36 overflow-auto">
+            {musicMap.sections.map(part => <li key={part.start} className="flex items-center justify-between gap-2">
+              <span className="tabular-nums">{fmtClock(part.start)} – {fmtClock(part.end)}</span>
+              <span>{part.energy} energy</span>
+            </li>)}
+          </ol>
+          <a className="underline" href={`/api/assets/${encodeURIComponent(el.src.slice(6))}/music-map`} download="music-map.json">Download recording map</a>
+        </details>}
         <SliderRow label="Volume" value={el.volume ?? 1} max={2} onChange={(n) => set((x) => (x.volume = n))} />
         <Fades
           el={el}
@@ -7208,6 +7262,7 @@ function TimelinePanel({
   update,
   srcDur,
   resolveAsset,
+  beats, musicStatus, beatControls, hideBeats,
   splitAtPlayhead,
   splitAt,
   deleteSelected,
@@ -7234,6 +7289,10 @@ function TimelinePanel({
   update: (fn: (d: Edl) => void, coalesce?: boolean) => void;
   srcDur: (src: string) => number | undefined;
   resolveAsset: (src: string) => Asset | undefined;
+  beats: number[];
+  musicStatus: string;
+  beatControls: React.ReactNode;
+  hideBeats: () => void;
   splitAtPlayhead: () => void;
   /** Split the main-track clip under a timeline time (right-click "Split here"). */
   splitAt: (t: number) => void;
@@ -7269,7 +7328,7 @@ function TimelinePanel({
   const timeAt = (clientX: number) => {
     const el = scrollRef.current!;
     const rect = el.getBoundingClientRect();
-    return Math.max(0, (clientX - rect.left - headW + el.scrollLeft) / zoom);
+    return nearBeat(Math.max(0, (clientX - rect.left - headW + el.scrollLeft) / zoom), beats, Math.min(0.075, SNAP_PX / zoom));
   };
 
   const scrub = (e: React.PointerEvent) => {
@@ -7317,7 +7376,10 @@ function TimelinePanel({
     // Seconds dragged: the pointer's travel plus however far the timeline scrolled under it.
     const apply = (clientX: number) => {
       let ds = (clientX - startX + scroller.scrollLeft - scroll0) / zoom;
-      if (ranges.length) ds = snap(edge0 + ds) - edge0;
+      const tail = segments[i].start + segments[i].dur;
+      const beat = side === "r" ? nearBeat(tail + ds, beats, Math.min(0.075, SNAP_PX / zoom)) : tail + ds;
+      if (side === "r" && beats.includes(beat)) ds = beat - segments[i].start - mainDur(orig, srcDur);
+      else if (ranges.length) ds = snap(edge0 + ds) - edge0;
       update((d) => {
         const t = d.main.elements[i];
         if (t.type === "image") {
@@ -7431,6 +7493,8 @@ function TimelinePanel({
         <button onClick={splitAtPlayhead} className={btnIcon} aria-label="Split at playhead" title="Split at playhead (Cmd+B)">
           <Scissors className="w-4 h-4" />
         </button>
+        {beatControls}
+        {musicStatus && <button className="text-fine text-muted hover:text-foreground truncate" onClick={hideBeats} title="Turn off beat snapping" aria-label={`Turn off beat snapping. ${musicStatus}`}>{musicStatus} ×</button>}
         <button onClick={deleteSelected} disabled={!sel} className={btnIcon} aria-label="Delete selected" title="Delete selected">
           <Trash2 className="w-4 h-4" />
         </button>
@@ -7483,6 +7547,7 @@ function TimelinePanel({
                   {t % 1 === 0 ? fmtTime(t) : ""}
                 </div>
               ))}
+              {beats.map(t => <span key={t} aria-hidden="true" className="absolute bottom-0 h-1.5 border-l border-track-audio pointer-events-none" style={{ left: t * zoom }} />)}
               {commentMarks.map((c) => (
                 <button
                   key={c.id}
