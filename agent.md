@@ -844,7 +844,7 @@ cleanup completes; for `source_changed`, start a new import of the updated file.
 
 ### Soundtrack timing for edits
 
-When placing music or making a cut with a soundtrack, use its recording map automatically. In the editor, adding or opening an audible audio clip starts this in the background. The AI receives song sections and beats independently of the optional manual **Snap to beats** setting. Give each action or spoken phrase the time it needs; place angle changes on a suitable measured beat, and use major musical section entrances for larger changes.
+When placing music or making a cut with a soundtrack, use its recording map automatically. In the editor, adding or opening an audible audio clip starts this in the background. The AI receives song sections, measured beats, pulse changes and energy for the audible excerpt with each edit request, regardless of the optional manual **Snap to beats** setting. When the main track has a stored transcript, the context includes the audible clip’s transcript ranges on the picture timeline. Give each action or spoken phrase the time it needs; place angle changes on a suitable measured beat, and use major musical section entrances for larger changes.
 
 For an unattended agent edit, read the cut's audible audio placements. For each distinct library audio asset, GET `/api/assets/{id}/music-map`. The current result has `map.version: 2` and `segments: [{ start, end, label }]` alongside beats, cues and relative energy. Times are seconds into that exact recording. Intersect each range with the source excerpt, subtract the audio in-point, then add its timeline start. Ignore muted tracks and zero-volume clips.
 
