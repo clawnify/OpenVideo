@@ -94,11 +94,26 @@ function decodeEntities(s: string): string {
     .replace(/&#39;/g, "'");
 }
 
-const VIDEO_EXT = /\.(mp4|mov|m4v|mkv|webm|avi|mpg|mpeg|mxf|mts|m2ts|flv|3gp)$/i;
+// `lrv` is an Insta360 camera's preview, an MP4 under its own name, which Drive
+// may not call a video: it is what a 360 take is logged and searched from.
+const VIDEO_EXT = /\.(mp4|mov|m4v|mkv|webm|avi|mpg|mpeg|mxf|mts|m2ts|flv|3gp|lrv)$/i;
 
 export function isVideoName(name: string): boolean {
   return VIDEO_EXT.test(name);
 }
+
+/**
+ * An Insta360 camera file (`.insv`): each lens as its own picture, plus the
+ * camera's calibration, which no video host plays as it is. Drive calls it a
+ * video, so folders list it, but it is never imported.
+ */
+export function isCameraOriginal(name: string): boolean {
+  return /\.insv$/i.test(name);
+}
+
+/** Why one isn't imported, and what to do instead. Follows "Not imported: " or the file's name. */
+export const CAMERA_ORIGINAL =
+  "an Insta360 camera file. Export it as an MP4 in Insta360 Studio or the Insta360 app, and import that instead";
 
 /** A video by the type Drive shows for it, or by its name. */
 export function isVideoEntry(e: DriveFolderEntry): boolean {
@@ -120,24 +135,23 @@ export interface FolderVideo {
 export const WALK_LIMITS = { folders: 300, depth: 8, videos: 3000 };
 
 /**
- * Every video in a folder and every folder inside it. `listing` returns one
- * folder's listing HTML; the folders at each depth are read together.
+ * Every video in a folder and every folder inside it. `entries` lists one
+ * folder's direct children; the folders at each depth are read together.
  * `truncated` says a limit was reached and some were left out.
  */
-export async function listFolderVideos(
-  listing: (folderId: string) => Promise<string>,
+export async function walkFolder(
+  entries: (folderId: string) => Promise<DriveFolderEntry[]>,
   rootId: string,
   limits = WALK_LIMITS,
-): Promise<{ name: string | null; videos: FolderVideo[]; folders: number; truncated: boolean }> {
-  const rootHtml = await listing(rootId);
+): Promise<{ videos: FolderVideo[]; folders: number; truncated: boolean }> {
   const videos: FolderVideo[] = [];
   let folders = 1;
   let truncated = false;
-  let level = [{ html: rootHtml, path: "" }];
+  let level = [{ list: await entries(rootId), path: "" }];
   for (let depth = 1; level.length > 0; depth++) {
     const next: { id: string; path: string }[] = [];
-    for (const { html, path } of level) {
-      for (const e of parseFolderListing(html)) {
+    for (const { list, path } of level) {
+      for (const e of list) {
         if (e.folder) {
           if (depth > limits.depth || folders + next.length >= limits.folders) truncated = true;
           else next.push({ id: e.id, path: path ? `${path}/${e.name}` : e.name });
@@ -148,9 +162,27 @@ export async function listFolderVideos(
       }
     }
     folders += next.length;
-    level = await Promise.all(next.map(async (f) => ({ html: await listing(f.id), path: f.path })));
+    level = await Promise.all(next.map(async (f) => ({ list: await entries(f.id), path: f.path })));
   }
-  return { name: parseFolderName(rootHtml), videos, folders, truncated };
+  return { videos, folders, truncated };
+}
+
+/**
+ * {@link walkFolder} over a folder shared with the link: `listing` returns
+ * one folder's listing HTML, and the root's title names the folder.
+ */
+export async function listFolderVideos(
+  listing: (folderId: string) => Promise<string>,
+  rootId: string,
+  limits = WALK_LIMITS,
+): Promise<{ name: string | null; videos: FolderVideo[]; folders: number; truncated: boolean }> {
+  const rootHtml = await listing(rootId);
+  const walk = await walkFolder(
+    async (id) => parseFolderListing(id === rootId ? rootHtml : await listing(id)),
+    rootId,
+    limits,
+  );
+  return { name: parseFolderName(rootHtml), ...walk };
 }
 
 export interface LinkCheck {

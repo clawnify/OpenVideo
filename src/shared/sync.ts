@@ -22,7 +22,7 @@ export function sameDoc<E>(a: Doc<E>, b: Doc<E>): boolean {
  * neither side may silently win, so the person chooses.
  */
 export function onRemote<E>(local: Doc<E>, saved: Doc<E> & { revision: number }, remote: number): "ignore" | "adopt" | "conflict" {
-  if (remote === saved.revision) return "ignore";
+  if (remote <= saved.revision) return "ignore";
   return sameDoc(local, saved) ? "adopt" : "conflict";
 }
 

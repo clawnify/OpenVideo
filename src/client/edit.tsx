@@ -1,3 +1,7 @@
+import { ReframeDialog } from "./reframe";
+import { AssistantPanel, JobStatus, canonical, useAsk } from "./assistant";
+import { VideoSwitcher, useProjectVideos } from "./videos";
+import { embedded, openChat, useChatCommands, useChatContext, useHostChanges } from "@clawnify/app/client";
 // Footage edit projects — the timeline editor over EDL documents.
 //
 // Layout (the classic four-region editor grid): left rail (Media / Audio /
@@ -10,12 +14,20 @@
 // array — reordering is a splice, splitting is two trims), saved with a
 // debounced PUT; validation errors surface with their JSON pointer.
 
+import { SharedHighlights, highlightAsset } from "./library-highlights";
+import { Clip360, isPreview360, useRenders360, type Render } from "./render360";
+import { DEFAULT_VIEW, isInsta360Preview, renderIds, renderShape, renderState, withRenders } from "../shared/render360";
+import { withPath, type Aim, type PathPoint } from "../shared/path360";
+import { layoutOf, type View } from "../shared/camera360";
+import { FlatView360, Still360, stillUrl } from "./flat360";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { blockHeight, fitTop, lineStep, wrapLines } from "../shared/textLayout";
 import { keepEdgeFades, splitClip } from "../shared/split";
+import { edgeScroll } from "./edge-scroll";
 import { drawnStroke, maxStrokeWidth, outlineShadow } from "../shared/outline";
 import {
   DEFAULT_CAPTIONS,
+  captionChars,
   captionText,
   captionTimeline,
   type CaptionLine,
@@ -26,6 +38,9 @@ import { parseVtt, type Cue } from "../shared/transcript";
 import { fadeGain, heardFor } from "../shared/fade";
 import { onRemote, sameDoc } from "../shared/sync";
 import { sharedPrefix } from "../shared/names";
+import { isHighlight, marksIn, trimSnapper, type Range } from "../shared/highlight-marks";
+import { repeatPasses } from "../shared/passes";
+import { playbackVerdict } from "../shared/playback";
 import {
   DEFAULT_TRANSITION_SECONDS,
   MAX_TRANSITION_SECONDS,
@@ -36,6 +51,7 @@ import {
   type Transition,
   type TransitionType,
 } from "../shared/transition";
+import { ADJUST_KEYS, adjustSteps, cleanAdjust, type Adjust, type AdjustKey } from "../shared/adjust";
 import {
   FULL,
   cropToRatio,
@@ -44,6 +60,8 @@ import {
   moveCrop,
   placeClip,
   resizeCrop,
+  sideBySide,
+  stackHalves,
   tidyCrop,
   type Crop,
   type Handle,
@@ -61,6 +79,7 @@ import {
   sizeFor,
   type Anchor,
 } from "../shared/format";
+import { MAX_FORMATS, addFormat, findFormat, formatView, liftView, removeFormat, wholeShotClips, type Format } from "../shared/formats";
 import {
   Captions as CaptionsIcon,
   AlignCenterHorizontal,
@@ -70,15 +89,20 @@ import {
   AlignStartHorizontal,
   AlignStartVertical,
   Check,
+  ChevronDown,
   ChevronRight,
   Crop as CropIcon,
   Cloud,
   Download,
+  FilePlus,
+  FileVideo,
   Film,
+  Layers,
   Folder,
   Image as ImageIcon,
   Link2,
   Loader2,
+  MessageSquare,
   Music,
   Pause,
   Play,
@@ -91,13 +115,19 @@ import {
   Undo2,
   Type as TypeIcon,
   Upload,
-  Wand2,
   X,
   Eye,
   EyeOff,
   Volume2,
   VolumeX,
   TriangleAlert,
+  ArrowUpDown,
+  Rows2,
+  Library,
+  FolderOpen,
+  Share,
+  MoveVertical,
+  MoveHorizontal,
 } from "lucide-react";
 import {
   ConfirmDialog,
@@ -137,10 +167,13 @@ export interface Asset {
   duration?: number | null;
   /** Set when the footage lives on the media service rather than in storage. */
   media_uid?: string | null;
+  /** Its highlights' in and out, in seconds, earliest first. */
+  highlights?: Range[];
 }
 
 /** A clip from one of the project's Drive folders. The log here is its short form. */
 interface FootageItem {
+  source_kind?: "drive" | "library";
   id: string;
   name: string;
   /** Where it sits, the shared folder's own name first: "Day 1/Cam B". */
@@ -149,6 +182,8 @@ interface FootageItem {
   error: string | null;
   /** Set while it waits on Google Drive: when it is tried again. */
   retry_at?: string | null;
+  /** Set while a file Drive won't hand over whole comes in a piece at a time. */
+  received?: { bytes: number; size: number } | null;
   asset: Asset | null;
   log_status: "preparing" | "running" | "done" | "failed" | null;
   log_error: string | null;
@@ -193,12 +228,28 @@ interface MainVideo {
   anchor?: Anchor;
   /** The part of the source kept, cut out before fitting (shared/crop.ts). */
   crop?: Crop;
+  /** Colour adjustment, the export's own maths (shared/adjust.ts). */
+  adjust?: Adjust;
+  /** Two views of the source stacked top and bottom, each filling its half. */
+  split?: { top: Crop; bottom: Crop };
+  /** This clip's framing in each of the project's other formats (shared/formats.ts). */
+  framing?: Record<string, Framing>;
   /** Seconds to fade from and to black (shared/fade.ts). */
   fadeIn?: number;
   fadeOut?: number;
   /** How it comes in from the clip before it (shared/transition.ts). */
   transition?: Transition;
+  /** Its render from a 360 camera original, played in its place once done (shared/render360.ts). */
+  render360?: { id: string };
+  /** Where a clip of a 360 preview looks: the editor shows it flat this way, and its render frames it so. */
+  view360?: View;
+  /** Where its view turns over time when it follows someone (shared/path360.ts). */
+  path360?: PathPoint[];
 }
+/** How a main clip sits in one format's frame. */
+type Framing = Pick<MainVideo, "fit" | "anchor" | "crop" | "split">;
+/** Where an overlay sits in one format's frame. */
+type Placement = { x: number; y: number; width?: number; fontSize?: number };
 interface MainImage {
   id: string;
   type: "image";
@@ -207,6 +258,8 @@ interface MainImage {
   fit?: "contain" | "cover";
   anchor?: Anchor;
   crop?: Crop;
+  adjust?: Adjust;
+  framing?: Record<string, Framing>;
   /** Seconds to fade from and to black (shared/fade.ts). */
   fadeIn?: number;
   fadeOut?: number;
@@ -227,6 +280,8 @@ interface OverlayMedia {
   trimStart?: number;
   trimEnd?: number;
   crop?: Crop;
+  adjust?: Adjust;
+  placement?: Record<string, Placement>;
   /** Seconds to fade from and to transparent, the out ending where it is last seen. */
   fadeIn?: number;
   fadeOut?: number;
@@ -247,6 +302,7 @@ interface OverlayText {
   /** Outline around the letters, `width` px at output resolution. */
   stroke?: { color: string; width: number };
   align?: "left" | "center" | "right";
+  placement?: Record<string, Placement>;
   /** Seconds to fade from and to transparent, the out ending where it is last seen. */
   fadeIn?: number;
   fadeOut?: number;
@@ -280,6 +336,8 @@ interface AudioTrack {
 export interface Edl {
   version: 1;
   output: { width: number; height: number; fps: 24 | 30 | 60; background?: string };
+  /** More shapes of the same cut, each framed on its own (shared/formats.ts). */
+  formats?: Format[];
   main: { elements: MainElement[] };
   overlays?: OverlayTrack[];
   audio?: AudioTrack[];
@@ -287,10 +345,12 @@ export interface Edl {
   captions?: ProjectCaptions;
 }
 
-type RailTab = "media" | "audio" | "text" | "captions";
+type RailTab = "media" | "highlights" | "audio" | "text" | "captions" | "comments";
 
 export interface EditProject {
   id: string;
+  /** The project this video belongs to; null for a project's first video. */
+  parent_id?: string | null;
   name: string;
   edl: Edl;
   brief: string;
@@ -306,6 +366,8 @@ interface ExportJob {
   output_url: string | null;
   error: string | null;
   duration: number | null;
+  /** The format it renders; null for the main one. */
+  format?: string | null;
   created_at: string;
 }
 
@@ -324,7 +386,12 @@ async function errJson(r: Response): Promise<{ error?: string; detail?: string; 
 export const api = {
   async get<T>(url: string): Promise<T> {
     const r = await fetch(url);
-    if (!r.ok) throw new Error((await errJson(r)).error || r.statusText);
+    if (!r.ok) {
+      const e = await errJson(r);
+      // The status and the service's own code go with the error, so a caller
+      // can tell something gone for good from a hiccup.
+      throw Object.assign(new Error(e.error || r.statusText), { status: r.status, code: e.error });
+    }
     return r.json();
   },
   async send<T>(method: string, url: string, body?: unknown, keepalive = false): Promise<T> {
@@ -373,16 +440,23 @@ const assetUrl = (a: Asset) => `/api/assets/${encodeURIComponent(a.id)}/source`;
  * behind it share the connection, and a stage needs no more. Sound alone takes
  * the smallest stream. The library is fetched only when such a source actually
  * plays, and Safari needs none of it.
+ *
+ * `drawable` is for a video whose frames a canvas draws (a 360 clip, drawn
+ * flat): hls.js wherever the browser has Media Source, Safari too, since its
+ * own player's frames may not be read, and the sharpest stream, since a flat
+ * view enlarges part of the picture.
  */
 export function MediaVideo({
   asset,
   elementRef,
   startAt = 0,
   as = "video",
+  drawable = false,
   ...rest
 }: {
   asset: Asset;
   elementRef: (v: HTMLMediaElement | null) => void;
+  drawable?: boolean;
   /** Source seconds to buffer from first. Moving it later is the sync loop's job. */
   startAt?: number;
   as?: "video" | "audio";
@@ -400,7 +474,9 @@ export function MediaVideo({
     (async () => {
       const play = await api.get<{ ready: boolean; hls?: string }>(`/api/assets/${asset.id}/playback`);
       if (dead || !play.ready || !play.hls) return;
-      if (v.canPlayType("application/vnd.apple.mpegurl")) {
+      const mse = drawable ? (await import("hls.js")).default.isSupported() : false;
+      if (dead) return;
+      if (!mse && v.canPlayType("application/vnd.apple.mpegurl")) {
         v.src = play.hls;
         if (from > 0) {
           v.addEventListener("loadedmetadata", () => v.currentTime < 0.05 && (v.currentTime = from), { once: true });
@@ -423,6 +499,9 @@ export function MediaVideo({
         if (as === "audio") {
           instance.autoLevelCapping = upTo(0);
           instance.startLevel = upTo(0);
+        } else if (drawable) {
+          instance.startLevel = upTo(Infinity);
+          instance.currentLevel = upTo(Infinity);
         } else {
           instance.autoLevelCapping = upTo(720);
           instance.startLevel = upTo(480);
@@ -439,7 +518,7 @@ export function MediaVideo({
       dead = true;
       hls?.destroy();
     };
-  }, [asset.id, as]);
+  }, [asset.id, as, drawable]);
 
   const attach = (m: HTMLMediaElement | null) => {
     ref.current = m;
@@ -448,7 +527,7 @@ export function MediaVideo({
   return as === "audio" ? (
     <audio ref={attach} {...(rest as React.AudioHTMLAttributes<HTMLAudioElement>)} />
   ) : (
-    <video ref={attach} {...rest} />
+    <video ref={attach} crossOrigin={drawable ? "anonymous" : undefined} {...rest} />
   );
 }
 
@@ -520,6 +599,8 @@ function mainDur(el: MainElement, srcDur: (src: string) => number | undefined): 
  * around its start (`before` / `after` the cut), shortened to fit as the
  * export does (shared/transition.ts).
  */
+type Segment = ReturnType<typeof mainSegments>[number];
+
 function mainSegments(edl: Edl, srcDur: (src: string) => number | undefined) {
   const els = edl.main.elements;
   const { placed } = layOut(
@@ -590,45 +671,93 @@ function useSourceDurations(edl: Edl, assets: Asset[]) {
   return { srcDur, resolveAsset: resolve };
 }
 
+/**
+ * Width of one filmstrip frame on a strip `height` px high: about a landscape
+ * frame's shape, in steps of 32 px so moving the track-height slider changes
+ * the frames shown only now and then. The same at every clip length and
+ * during a trim: a trim shows more or fewer frames, never wider ones.
+ */
+const stripTile = (height: number) => Math.max(64, Math.round((height * 16) / 9 / 32) * 32);
+/** Frames one strip draws at most; past that the rest of a very long clip stays dark. Raise it, or draw only the frames in view, if long masters at high zoom need them. */
+const STRIP_MAX = 400;
+
+/**
+ * The frames a clip's filmstrip shows. They sit on a grid in the source's own
+ * time, one frame per `tile` px at this zoom, so trimming either edge
+ * uncovers or hides frames without moving or resampling the ones that stay.
+ * `left` is from the clip's left edge; `t` is the source second to show,
+ * never past `end` (the source's length, when known).
+ */
+function stripTiles(from: number, to: number, zoom: number, tile: number, end = Infinity) {
+  const step = tile / zoom;
+  const first = Math.floor(from / step + 1e-9);
+  const last = Math.min(first + STRIP_MAX - 1, Math.max(first, Math.ceil(to / step - 1e-9) - 1));
+  const out: { k: number; left: number; t: number }[] = [];
+  for (let k = first; k <= last; k++) out.push({ k, left: (k * step - from) * zoom, t: Math.min((k + 0.5) * step, end) });
+  return out;
+}
+
+/** Decoded frames of browser-decoded footage, by url and tenth of a second, so a trim redraws without decoding again. */
+const stripFrames = new Map<string, ImageBitmap>();
+const stripKey = (url: string, t: number) => `${url}#${t.toFixed(1)}`;
+
 /** Draw a strip of frames from a video source into a canvas. */
-function FilmStrip({ url, from, to, width, height }: { url: string; from: number; to: number; width: number; height: number }) {
+function FilmStrip({ url, from, to, zoom, end, width, height }: {
+  url: string; from: number; to: number; zoom: number; end?: number; width: number; height: number;
+}) {
   const ref = useRef<HTMLCanvasElement>(null);
+  // Bumped as frames decode, to draw them.
+  const [decoded, setDecoded] = useState(0);
+  const cell = stripTile(height);
+  const tiles = useMemo(() => stripTiles(from, to, zoom, cell, end), [from, to, zoom, cell, end]);
+
   useEffect(() => {
-    const canvas = ref.current;
-    if (!canvas || width < 24) return;
+    const ctx = ref.current?.getContext("2d");
+    if (!ctx) return;
+    ctx.clearRect(0, 0, width, height);
+    for (const tile of tiles) {
+      const frame = stripFrames.get(stripKey(url, tile.t));
+      if (!frame) continue;
+      // Fill the cell without distorting the frame: scale to cover, then take the middle of what does not fit.
+      const scale = Math.max(cell / frame.width, height / frame.height);
+      const sw = Math.min(frame.width, cell / scale);
+      const sh = Math.min(frame.height, height / scale);
+      ctx.drawImage(frame, (frame.width - sw) / 2, (frame.height - sh) / 2, sw, sh, tile.left, 0, cell, height);
+    }
+  }, [url, tiles, cell, width, height, decoded]);
+
+  // Decode only what is missing, and only once the clip stops changing, so a
+  // trim in progress does not restart the decoder on every pointer move.
+  useEffect(() => {
+    const missing = tiles.filter((tile) => !stripFrames.has(stripKey(url, tile.t)));
+    if (!missing.length || width < 24) return;
     let dead = false;
     const v = document.createElement("video");
-    v.muted = true;
-    v.preload = "auto";
-    v.src = url;
-    const n = Math.max(1, Math.min(10, Math.floor(width / 56)));
-    const ctx = canvas.getContext("2d")!;
-    v.onloadedmetadata = async () => {
-      const span = Math.max(0.01, to - from);
-      const fw = width / n;
-      for (let i = 0; i < n && !dead; i++) {
-        v.currentTime = Math.min(v.duration - 0.05, from + ((i + 0.5) * span) / n);
-        await new Promise<void>((res) => {
-          const done = () => (v.removeEventListener("seeked", done), res());
-          v.addEventListener("seeked", done);
-        });
-        if (dead) return;
-        // Fill the cell without distorting the frame: scale to cover, then
-        // take the middle of what does not fit. A 16:9 clip in a narrow cell
-        // was being squeezed sideways.
-        const vw = v.videoWidth || fw;
-        const vh = v.videoHeight || height;
-        const scale = Math.max(fw / vw, height / vh);
-        const sw = Math.min(vw, fw / scale);
-        const sh = Math.min(vh, height / scale);
-        ctx.drawImage(v, (vw - sw) / 2, (vh - sh) / 2, sw, sh, i * fw, 0, fw, height);
-      }
-    };
+    const timer = setTimeout(() => {
+      v.muted = true;
+      v.preload = "auto";
+      v.src = url;
+      v.onloadedmetadata = async () => {
+        for (const tile of missing) {
+          if (dead) return;
+          v.currentTime = Math.min(v.duration - 0.05, tile.t);
+          await new Promise<void>((res) => {
+            const done = () => (v.removeEventListener("seeked", done), res());
+            v.addEventListener("seeked", done);
+          });
+          if (dead) return;
+          stripFrames.set(stripKey(url, tile.t), await createImageBitmap(v));
+          setDecoded((n) => n + 1);
+        }
+      };
+    }, 150);
     return () => {
       dead = true;
+      clearTimeout(timer);
       v.src = "";
     };
-  }, [url, from, to, width, height]);
+  }, [url, tiles, width]);
+
   return <canvas ref={ref} width={Math.max(1, width)} height={height} className="w-full h-full rounded-[3px]" />;
 }
 
@@ -637,19 +766,25 @@ function FilmStrip({ url, from, to, width, height }: { url: string; from: number
  * Decoding a master in the browser to draw ten thumbnails competed with
  * playback for the same bytes, which is part of what made it stutter.
  */
-function FrameStrip({ asset, from, to, width }: { asset: Asset; from: number; to: number; width: number }) {
-  const n = Math.max(1, Math.min(10, Math.floor(width / 56)));
-  const span = Math.max(0.01, to - from);
+function FrameStrip({ asset, from, to, zoom, height, end, aim, portrait = false }: {
+  asset: Asset; from: number; to: number; zoom: number; height: number; end?: number;
+  /** Set for a 360 clip: each frame is drawn flat through it, in the render's shape. */
+  aim?: Aim | null;
+  portrait?: boolean;
+}) {
+  const cell = stripTile(height);
   return (
-    <div className="flex w-full h-full">
-      {Array.from({ length: n }, (_, i) => (
+    <div className="relative w-full h-full">
+      {stripTiles(from, to, zoom, cell, end).map((tile) => aim ? (
+        <Still360 key={tile.k} assetId={asset.id} t={tile.t} view={aim} portrait={portrait} className="absolute top-0 h-full" style={{ left: tile.left, width: cell }} />
+      ) : (
         <img
-          key={i}
-          src={frameUrl(asset, from + ((i + 0.5) * span) / n)}
+          key={tile.k}
+          src={frameUrl(asset, tile.t)}
           alt=""
           loading="lazy"
-          className="h-full object-cover"
-          style={{ width: `${100 / n}%` }}
+          className="absolute top-0 h-full object-cover"
+          style={{ left: tile.left, width: cell }}
         />
       ))}
     </div>
@@ -774,6 +909,8 @@ type ProjectSummary = Omit<EditProject, "edl" | "brief"> & {
   cover_media: string | null;
   /** Clips taken from the project's Drive folders. */
   footage: number;
+  /** How many videos the project holds, its first included. */
+  videos?: number;
 };
 
 /** The frame a project is recognised by: its opening shot, or a blank tile. */
@@ -815,7 +952,7 @@ export function ProjectsHome({ navigate }: { navigate: (to: string) => void }) {
   const [projects, setProjects] = useState<ProjectSummary[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [confirmDel, setConfirmDel] = useState<ProjectSummary | null>(null);
-  const [fromFolder, setFromFolder] = useState(false);
+  const [fromFolder, setFromFolder] = useState<FolderFrom | null>(null);
   // A project with a lot of footage is deleted over several calls.
   const [removing, setRemoving] = useState<{ id: string; left: number } | null>(null);
   const [removeErr, setRemoveErr] = useState("");
@@ -856,15 +993,19 @@ export function ProjectsHome({ navigate }: { navigate: (to: string) => void }) {
     }
   };
 
-  const newProject = (
-    <>
-      {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />} New project
-    </>
-  );
-  const fromFolderButton = (
-    <button onClick={() => setFromFolder(true)} className={btnSecondary}>
-      <Folder className="w-4 h-4" /> From a Drive folder
-    </button>
+  // One button, and where the project starts from in its menu.
+  const newProject = (align: "center" | "end") => (
+    <FolderMenu
+      align={align}
+      onBlank={create}
+      onPick={setFromFolder}
+      trigger={
+        <button disabled={busy} className={btnPrimary}>
+          {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />} New project
+          <ChevronDown className="w-4 h-4 -mr-1" />
+        </button>
+      }
+    />
   );
 
   return (
@@ -882,18 +1023,11 @@ export function ProjectsHome({ navigate }: { navigate: (to: string) => void }) {
               )}
             </h1>
             <p className="text-body-sm text-muted mt-0.5">
-              One project is one video: upload your footage, trim it, put the clips in order, add
-              text and music, and export it to MP4.
+              A project holds your footage and every video you make from it: the full cut,
+              short clips, a teaser. Each video has its own timeline, shapes and export.
             </p>
           </div>
-          {projects && projects.length > 0 && (
-            <div className="flex gap-2 shrink-0">
-              {fromFolderButton}
-              <button onClick={create} disabled={busy} className={btnPrimary}>
-                {newProject}
-              </button>
-            </div>
-          )}
+          {projects && projects.length > 0 && <div className="shrink-0">{newProject("end")}</div>}
         </div>
         {removeErr && <p className="text-body-sm text-danger mb-4">Could not delete {removeErr}</p>}
 
@@ -915,14 +1049,7 @@ export function ProjectsHome({ navigate }: { navigate: (to: string) => void }) {
             icon={<Scissors className="w-8 h-8" />}
             title="No projects yet"
             body="Start a project, upload a clip, and cut it down."
-            action={
-              <div className="flex gap-2 justify-center">
-                {fromFolderButton}
-                <button onClick={create} disabled={busy} className={btnPrimary}>
-                  {newProject}
-                </button>
-              </div>
-            }
+            action={newProject("center")}
           />
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -941,7 +1068,7 @@ export function ProjectsHome({ navigate }: { navigate: (to: string) => void }) {
                     <div className="text-fine text-faint mt-0.5">
                       {removing?.id === p.id
                         ? `Deleting${removing.left ? `, ${removing.left} clips to go` : ""}`
-                        : `Edited ${fmtDate(p.updated_at)}${p.footage ? ` · ${p.footage} clips from Drive` : ""}`}
+                        : `Edited ${fmtDate(p.updated_at)}${(p.videos ?? 1) > 1 ? ` · ${p.videos} videos` : ""}${p.footage ? ` · ${p.footage} source ${p.footage === 1 ? "video" : "videos"}` : ""}`}
                     </div>
                   </div>
                 </button>
@@ -963,8 +1090,10 @@ export function ProjectsHome({ navigate }: { navigate: (to: string) => void }) {
           <ConfirmDialog
             title={`Delete “${confirmDel.name}”?`}
             body={
-              confirmDel.footage
-                ? `The project, its export history and its ${confirmDel.footage} clips from Drive go with it. The originals in Google Drive are not touched, and footage from your media library stays there.`
+              (confirmDel.videos ?? 1) > 1
+                ? `The project, its ${confirmDel.videos} videos and their exports are deleted. Shared highlights and videos used by other projects are kept.`
+                : confirmDel.footage
+                ? "The project and its export history are deleted. Shared highlights and videos used by them or other projects are kept. Unused Drive-folder copies are removed; originals in Google Drive are kept."
                 : "The project and its export history go with it. Your footage stays in the media library."
             }
             onConfirm={() => remove(confirmDel)}
@@ -972,15 +1101,26 @@ export function ProjectsHome({ navigate }: { navigate: (to: string) => void }) {
           />
         )}
 
-        {fromFolder && (
+        {fromFolder === "link" && (
           <FolderLinkDialog
-            title="New project from a Drive folder"
+            title="New project from a Drive link"
             submitLabel="Create project"
             onSubmit={async (url) => {
               const p = await api.send<EditProject>("POST", "/api/projects", { folder: url });
               navigate(`/edits/${p.id}`);
             }}
-            onClose={() => setFromFolder(false)}
+            onClose={() => setFromFolder(null)}
+          />
+        )}
+        {fromFolder === "drive" && (
+          <DriveFolderDialog
+            title="New project from a Drive folder"
+            submitLabel="Create project"
+            onSubmit={async (folder) => {
+              const p = await api.send<EditProject>("POST", "/api/projects", { driveFolder: folder.id });
+              navigate(`/edits/${p.id}`);
+            }}
+            onClose={() => setFromFolder(null)}
           />
         )}
       </div>
@@ -993,9 +1133,6 @@ export function ProjectsHome({ navigate }: { navigate: (to: string) => void }) {
 /** Which pane is on screen below the lg breakpoint (desktop shows all three). */
 type Pane = "library" | "canvas" | "inspector";
 
-/** Saves what is on screen, runs a server-side AI pass on it, returns the result. */
-type RunAi = (call: (revision: number) => Promise<{ edl: Edl; revision: number }>) => Promise<Edl>;
-
 type Sel =
   | { area: "main"; i: number }
   /** The cut into main clip `i`, where its transition sits. */
@@ -1004,7 +1141,9 @@ type Sel =
   | { area: "aud"; ti: number; i: number }
   | null;
 
-export function EditRoute({ id, navigate }: { id: string; navigate: (to: string) => void }) {
+export type LeaveGuard = { current: (() => Promise<boolean>) | null };
+
+export function EditRoute({ id, navigate, leaveGuard }: { id: string; navigate: (to: string) => void; leaveGuard: LeaveGuard }) {
   const [project, setProject] = useState<EditProject | null>(null);
   const [assets, setAssets] = useState<Asset[] | null>(null);
   const [footage, setFootage] = useState<FootageList | null>(null);
@@ -1019,18 +1158,16 @@ export function EditRoute({ id, navigate }: { id: string; navigate: (to: string)
     setAssets(null);
     setFootage(null);
     setErr("");
-    Promise.all([
-      api.get<EditProject>(`/api/projects/${id}`),
-      api.get<Asset[]>("/api/assets"),
-      // A first look only: the panel's own reads move the footage on.
-      api.get<FootageList>(`/api/projects/${id}/footage?logs=0&step=0`),
-    ])
+    Promise.all([api.get<EditProject>(`/api/projects/${id}`), api.get<Asset[]>("/api/assets")])
+      // The footage is the project's, whichever of its videos is open. A
+      // first look only: the panel's own reads move the footage on.
+      .then(async ([p, a]) => [p, a, await api.get<FootageList>(`/api/projects/${p.parent_id ?? p.id}/footage?logs=0&step=0`)] as const)
       .then(([p, a, f]) => {
         if (!current) return;
         setProject(p);
         // The project's own clips from Drive sit beside the library's, so
         // the timeline can play them.
-        setAssets([...a, ...readyFootage(f)]);
+        setAssets([...new Map([...a, ...readyFootage(f)].map((asset) => [asset.id, asset])).values()]);
         setFootage(f);
       })
       .catch((e) => current && setErr(String(e.message || e)));
@@ -1064,25 +1201,36 @@ export function EditRoute({ id, navigate }: { id: string; navigate: (to: string)
     <EditEditor
       // One editor per project: its state, undo and autosave belong to it alone.
       key={project.id}
+      leaveGuard={leaveGuard}
       initial={project}
       initialAssets={assets}
       initialFootage={footage}
-      onOpenHighlights={() => navigate(`/edits/${id}/highlights`)}
+      projectId={project.parent_id ?? project.id}
+      onOpenHighlights={() => navigate(`/edits/${project.parent_id ?? project.id}/highlights`)}
+      onOpenProject={(other) => navigate(`/edits/${other}`)}
     />
   );
 }
 
 export function EditEditor({
+  leaveGuard,
   initial,
   initialAssets,
   initialFootage,
   onOpenHighlights,
+  onOpenProject,
+  projectId,
 }: {
+  leaveGuard: LeaveGuard;
   initial: EditProject;
   initialAssets: Asset[];
   initialFootage: FootageList;
   /** Opens the footage's highlights. */
   onOpenHighlights?: () => void;
+  /** Opens another video, such as a clip the AI made. */
+  onOpenProject?: (id: string) => void;
+  /** The project this video belongs to: its footage and highlights. */
+  projectId?: string;
 }) {
   const [name, setName] = useState(initial.name);
   const [brief, setBrief] = useState(initial.brief ?? "");
@@ -1106,7 +1254,17 @@ export function EditEditor({
   const [playing, setPlaying] = useState(false);
   const [playhead, setPlayhead] = useState(0);
   const [autocutOpen, setAutocutOpen] = useState(false);
-  const [askOpen, setAskOpen] = useState(false);
+  const [reframeOpen, setReframeOpen] = useState(false);
+  const [aiOpen, setAiOpen] = useState(false);
+  // The format on screen: null is the main one. Every control edits the cut
+  // as this format sees it (shared/formats.ts). One removed (or undone away)
+  // falls back to the main format.
+  const [formatPick, setFormatPick] = useState<string | null>(null);
+  const format = findFormat(edl, formatPick) ? formatPick : null;
+  const formatRef = useRef(format);
+  formatRef.current = format;
+  // The main format's view is the document itself; another's is worked out once per change.
+  const view = useMemo(() => (format ? formatView(edl, format) : edl), [edl, format]);
   const playheadRef = useRef(0);
   // While a video is playing it IS the clock: the wall clock only fills in
   // for stretches with no video (stills, text). Driving the wall clock and
@@ -1117,7 +1275,17 @@ export function EditEditor({
   // and whether the clock is holding for it.
   const mediaReady = useRef<(() => boolean) | null>(null);
   const [waiting, setWaiting] = useState(false);
-  const { srcDur, resolveAsset } = useSourceDurations(edl, assets);
+  // 360 clips' renders (shared/render360.ts). A finished one brings its video,
+  // which plays in its clip's place: a clip's render is in no library list,
+  // so it sits beside the library's videos here, never in the panels.
+  const named360 = useMemo(() => renderIds(edl), [edl]);
+  const { renders, gone } = useRenders360(projectId, named360);
+  const playable = useMemo(() => {
+    const own = new Set(assets.map((a) => a.id));
+    const videos = [...renders.values()].flatMap((r) => (r.status === "done" && r.video && !own.has(r.video.id) ? [r.video] : []));
+    return videos.length ? [...assets, ...videos] : assets;
+  }, [assets, renders]);
+  const { srcDur, resolveAsset } = useSourceDurations(edl, playable);
 
   /**
    * Replace the document, remembering the version before it. `coalesce` folds
@@ -1137,11 +1305,23 @@ export function EditEditor({
     bumpHistory((n) => n + 1);
   }, []);
 
+  /** Edit the cut as the format on screen sees it; framing lands on that format, the rest on the cut. */
   const update = useCallback(
     (fn: (draft: Edl) => void, coalesce = false) => {
+      const doc = edlRef.current;
+      const draft = formatView(doc, formatRef.current);
+      fn(draft);
+      commit(liftView(doc, draft, formatRef.current), coalesce);
+    },
+    [commit],
+  );
+
+  /** Edit the document itself, whatever format is on screen: the formats themselves, the main one's shape. */
+  const updateDoc = useCallback(
+    (fn: (draft: Edl) => void) => {
       const draft = structuredClone(edlRef.current);
       fn(draft);
-      commit(draft, coalesce);
+      commit(draft);
     },
     [commit],
   );
@@ -1176,24 +1356,21 @@ export function EditEditor({
   // What the server holds. Compared against this, not the document the page
   // opened with: undo can walk back to that very document, and comparing with
   // it skipped the save, so the undo showed on screen and never persisted.
-  const saved = useRef({ edl: initial.edl, name: initial.name, brief: initial.brief ?? "", revision: initial.revision ?? 0 });
+  const saved = useRef({ edl: initial.edl, name: initial.name, brief: initial.brief ?? "", revision: initial.revision });
   const unsaved = !sameDoc({ edl, name, brief }, saved.current);
   // A newer version met unsaved edits. Saving stops until the person picks.
   const [conflict, setConflict] = useState(false);
   const conflictRef = useRef(false);
-  conflictRef.current = conflict;
   // One save at a time, so a slow one can never land after a newer one.
   const inFlight = useRef<Promise<boolean> | null>(null);
-  // AI passes write on the server; the poll leaves the project alone meanwhile.
-  const aiBusy = useRef(false);
 
   const putNow = useCallback(
     async (keepalive = false): Promise<boolean> => {
       while (inFlight.current) await inFlight.current;
       const doc = docRef.current;
       const base = saved.current;
-      if (sameDoc(doc, base)) return true;
       if (conflictRef.current) return false;
+      if (sameDoc(doc, base)) return true;
       const run = (async () => {
         setSaveState("saving");
         try {
@@ -1226,42 +1403,54 @@ export function EditEditor({
   );
 
   useEffect(() => {
-    if (sameDoc(docRef.current, saved.current)) {
+    if (conflictRef.current) return;
+    if (sameDoc(docRef.current, saved.current) && !inFlight.current) {
       setSaveState("saved");
       return;
     }
-    if (conflictRef.current) return;
     setSaveState("saving");
     const t = setTimeout(() => void putNow(), 700);
     return () => clearTimeout(t);
   }, [edl, name, brief, conflict, putNow]);
 
-  // Leaving must not drop the last edit: going back to Projects unmounts the
-  // editor inside its 700 ms wait, and closing the tab ends it outright.
+  // Navigation waits through the debounce and any edits made during a slow save.
+  const flush = useCallback(async () => {
+    do {
+      if (!(await putNow())) return false;
+    } while (!sameDoc(docRef.current, saved.current));
+    return true;
+  }, [putNow]);
+
   useEffect(() => {
-    const onUnload = (e: BeforeUnloadEvent) => {
-      if (sameDoc(docRef.current, saved.current)) return;
-      // A keepalive request outlives the page but carries at most 64 KB.
-      if (!conflictRef.current && !inFlight.current && JSON.stringify(docRef.current).length < 60_000) {
-        void putNow(true);
-        return;
+    leaveGuard.current = flush;
+    const onUnload = (event: BeforeUnloadEvent) => {
+      if (conflictRef.current || inFlight.current || !sameDoc(docRef.current, saved.current)) {
+        event.preventDefault();
+        event.returnValue = "";
       }
-      e.preventDefault();
+    };
+    const onHide = () => {
+      if (!conflictRef.current && !inFlight.current) void putNow(true);
     };
     window.addEventListener("beforeunload", onUnload);
+    window.addEventListener("pagehide", onHide);
     return () => {
+      leaveGuard.current = null;
       window.removeEventListener("beforeunload", onUnload);
-      void putNow();
+      window.removeEventListener("pagehide", onHide);
     };
-  }, [putNow]);
+  }, [leaveGuard, flush, putNow]);
 
   /** Show a version saved elsewhere. One undo step, so undo brings back the cut that was on screen. */
   const adopt = useCallback(
-    (row: EditProject) => {
-      saved.current = { edl: row.edl, name: row.name, brief: row.brief ?? "", revision: row.revision };
-      commit(row.edl);
+    (row: Pick<EditProject, "edl" | "name" | "brief" | "revision">) => {
+      const next = canonical(edlRef.current) === canonical(row.edl) ? edlRef.current : row.edl;
+      saved.current = { edl: next, name: row.name, brief: row.brief ?? "", revision: row.revision };
+      docRef.current = saved.current;
+      commit(next);
       setName(row.name);
       setBrief(row.brief ?? "");
+      setSaveState("saved");
       setSel(null);
       conflictRef.current = false;
       setConflict(false);
@@ -1285,84 +1474,100 @@ export function EditEditor({
     };
   }, []);
 
-  useEffect(() => {
-    let live = true;
-    const check = async () => {
-      const quiet = !inFlight.current && !aiBusy.current && !conflictRef.current && !pointerHeld.current;
-      if (document.visibilityState !== "visible" || !quiet) return;
-      const base = saved.current;
-      // An empty 304 while nothing changed, so checking costs next to nothing.
-      // shortcut: a fixed 5 s poll while visible; push (a socket) if this ever shows up in request counts.
-      const r = await fetch(`/api/projects/${initial.id}`, {
+  const refreshProject = useCallback(async () => {
+    const base = saved.current;
+    const busy = () => inFlight.current || conflictRef.current || pointerHeld.current;
+    if (busy() || document.visibilityState !== "visible") return;
+    try {
+      const r = await fetch(`/api/projects/${initial.id}?view=document`, {
         cache: "no-store",
         headers: { "If-None-Match": `"${base.revision}"` },
-      }).catch(() => null);
-      if (!live || !r || !r.ok || r.status === 304) return;
-      const row = (await r.json()) as EditProject;
-      // A save, an AI pass or a drag started while this was on the wire: next time.
-      if (!live || saved.current !== base || inFlight.current || aiBusy.current || pointerHeld.current) return;
+      });
+      if (!r.ok) return; // Includes an unchanged revision (304).
+      const row = (await r.json()) as Pick<EditProject, "edl" | "name" | "brief" | "revision">;
+      if (saved.current !== base || busy()) return;
       const next = onRemote(docRef.current, base, row.revision);
       if (next === "adopt") adopt(row);
-      else if (next === "conflict") {
+      if (next === "conflict") {
         conflictRef.current = true;
         setConflict(true);
         setSaveState("Not saved");
       }
-    };
-    const t = setInterval(check, 5000);
-    const onVisible = () => void check();
-    document.addEventListener("visibilitychange", onVisible);
-    return () => {
-      live = false;
-      clearInterval(t);
-      document.removeEventListener("visibilitychange", onVisible);
-    };
+    } catch { /* Retry when the tab is visible or the next check runs. */ }
   }, [initial.id, adopt]);
 
-  const latest = () => api.get<EditProject>(`/api/projects/${initial.id}`);
-  /** Take the version saved elsewhere. The cut that was on screen stays one undo away. */
-  const takeTheirs = async () => adopt(await latest());
-  /** Save what is on screen over the version saved elsewhere. */
-  const keepMine = async () => {
-    const row = await latest();
-    saved.current = { edl: row.edl, name: row.name, brief: row.brief ?? "", revision: row.revision };
-    conflictRef.current = false;
-    setConflict(false);
-    await putNow();
+  useEffect(() => {
+    const t = setInterval(refreshProject, 5000);
+    document.addEventListener("visibilitychange", refreshProject);
+    return () => {
+      clearInterval(t);
+      document.removeEventListener("visibilitychange", refreshProject);
+    };
+  }, [refreshProject]);
+
+  const [resolving, setResolving] = useState(false);
+  const resolveConflict = async (keepLocal: boolean) => {
+    setResolving(true);
+    try {
+      const row = await api.get<EditProject>(`/api/projects/${initial.id}`);
+      if (!keepLocal) return adopt(row);
+      // Keep local edits to the fields that changed here. A rename in another
+      // tab survives when this tab only changed the cut.
+      const base = saved.current;
+      const local = docRef.current;
+      const next = {
+        edl: local.edl === base.edl ? row.edl : local.edl,
+        name: local.name === base.name ? row.name : local.name,
+        brief: local.brief === base.brief ? row.brief : local.brief,
+      };
+      saved.current = row;
+      docRef.current = next;
+      commit(next.edl);
+      setName(next.name);
+      setBrief(next.brief);
+      setSel(null);
+      conflictRef.current = false;
+      setConflict(false);
+      if (await putNow()) setSaveState(sameDoc(docRef.current, saved.current) ? "saved" : "saving");
+    } catch (e) {
+      setSaveState(String((e as Error).message));
+    } finally {
+      setResolving(false);
+    }
   };
 
-  /**
-   * Before an AI pass: save what is on screen, then hand back the revision the
-   * pass works on. Null when there is a conflict to settle first.
-   */
-  const settle = useCallback(async (): Promise<number | null> => {
-    const ok = await putNow();
-    return ok && !conflictRef.current ? saved.current.revision : null;
-  }, [putNow]);
+  const settle = useCallback(async () => {
+    if (!(await flush())) throw new Error("Resolve the unsaved changes in this project before continuing.");
+    return saved.current.revision;
+  }, [flush]);
+  const ask = useAsk(initial.id, () => edlRef.current, refreshProject, settle);
+  const videos = useProjectVideos(initial.id);
+  // Clips the AI makes become videos of this project: count them as they come.
+  const madeCount = (ask.messages ?? []).reduce((n, m) => n + (m.made?.length ?? 0), 0) + ask.jobs.reduce((n, j) => n + (j.made?.length ?? 0), 0);
+  useEffect(() => {
+    if (madeCount) void videos.reload();
+  }, [madeCount, videos.reload]);
 
-  /** Run an AI pass on what is on screen; it saves on the server and returns the new version. */
-  const runAi = useCallback(
-    async (call: (revision: number) => Promise<{ edl: Edl; revision: number }>) => {
-      const revision = await settle();
-      if (revision === null) {
-        throw new Error(
-          conflictRef.current
-            ? "This project was saved somewhere else. Choose a version above, then try again."
-            : "Your latest changes could not be saved, so nothing was sent. Try again.",
-        );
-      }
-      aiBusy.current = true;
-      try {
-        const out = await call(revision);
-        saved.current = { ...docRef.current, edl: out.edl, revision: out.revision };
-        return out.edl;
-      } finally {
-        aiBusy.current = false;
-      }
-    },
-    [settle],
+  // Inside Clawnify the conversation is the dashboard's chat. It knows which
+  // project is open, offers its requests in the "/" menu, and calls this app's
+  // /instruct: the same planner as the panel, so the work is the same.
+  useChatContext({ label: "Video project", record: { type: "project", id: initial.id, label: name } });
+  useChatCommands(
+    useMemo(() => {
+      const here = `In the video project open beside this chat (OpenVideo project id ${initial.id}),`;
+      return [
+        { id: "clips", label: "Vertical clips from a talk", description: "Short 9:16 clips, each opening on a hook", prompt: `${here} make 5 vertical clips of about 45 seconds from its long video, each opening on a strong hook.` },
+        { id: "assemble", label: "Video from my clips", description: "A 30 second cut from the clips added", prompt: `${here} make a 30 second video from the clips I added.` },
+        { id: "clean", label: "Remove the pauses", description: "Dead air, false starts and filler", prompt: `${here} remove the pauses and dead air from every clip.` },
+        { id: "frame", label: "Frame for vertical", description: "Keep the speaker in a 9:16 frame", prompt: `${here} frame the cut for vertical 9:16, keeping the speaker in frame.` },
+      ];
+    }, [initial.id]),
   );
-
+  useHostChanges((paths) => {
+    if (!paths.some((p) => p.startsWith(`/api/projects/${initial.id}`))) return;
+    void ask.refresh();
+    void refreshProject();
+  });
 
   // Cmd+Z / Ctrl+Z, and Shift for redo. Ignored while typing.
   useEffect(() => {
@@ -1379,16 +1584,74 @@ export function EditEditor({
   }, [undo, redo]);
 
   // ── derived timeline ──────────────────────────────────────────────────────
-  const segments = useMemo(() => mainSegments(edl, srcDur), [edl, srcDur]);
+  const segments = useMemo(() => mainSegments(view, srcDur), [view, srcDur]);
   const total = cutEnd(segments);
 
+  // 360 clips: once its render is done, a clip plays from it, as the export
+  // will (shared/render360.ts). The timeline and the inspector edit the cut
+  // itself, in the preview's own time; the player is given the cut as played.
+  const played = useMemo(() => withRenders(view, renders).edl, [view, renders]);
+  const playSegments = useMemo(() => (played === view ? segments : mainSegments(played, srcDur)), [played, view, segments, srcDur]);
+  // A preview is 360 when it is a camera's preview file in the 2:1 shape of two lenses side by side.
+  const previews = useMemo(
+    () => assets.filter((a) => isPreview360(a.name) && edl.main.elements.some((e) => e.src === `asset:${a.id}`)),
+    [assets, edl],
+  );
+  const previewShapes = useShapes(previews);
+  const is360 = useCallback(
+    (src: string) => {
+      const a = resolveAsset(src);
+      if (!a || !isPreview360(a.name)) return false;
+      const shape = previewShapes.get(a.id);
+      // An Insta360 preview is drawn flat from the start, never shown as its two lenses while its size loads.
+      return shape ? layoutOf(shape.width, shape.height) !== null : isInsta360Preview(a.name);
+    },
+    [previewShapes, resolveAsset],
+  );
+  // Where each 360 clip the player shows unrendered looks: its own aim, the
+  // render's for a clip rendered before clips kept one, or the front lens.
+  const aim360 = useCallback(
+    (el: { type: string; src: string; view360?: View; render360?: { id: string }; path360?: PathPoint[] }) => {
+      if (el.type !== "video" || !is360(el.src)) return null;
+      return withPath(el.view360 ?? (el.render360 && renders.get(el.render360.id)?.view) ?? DEFAULT_VIEW, el.path360);
+    },
+    [is360, renders],
+  );
+  // What each 360 clip on the timeline is playing, or waiting for.
+  const clip360 = useMemo(() => {
+    const said = new Map<number, string>();
+    view.main.elements.forEach((el, i) => {
+      if (el.type !== "video") return;
+      if (!el.render360) {
+        if (is360(el.src)) said.set(i, "360 · not rendered");
+        return;
+      }
+      const r = renders.get(el.render360.id);
+      const state = renderState(el, r);
+      said.set(
+        i,
+        state === "done"
+          ? "360"
+          : state === "failed"
+            ? "360 · render failed"
+            : state === "aimed"
+              ? "360 · aimed since its render"
+              : state === "outside"
+              ? "360 · trimmed past its render"
+              : state === "missing" && gone(el.render360.id)
+                ? "360 · render missing"
+                : `360 · ${r?.stage ?? "Starting"}`,
+      );
+    });
+    return said;
+  }, [view, renders, gone, is360]);
   // Captions: the transcripts of the videos on the timeline, and the caption
   // lines they give once laid onto it. Worked out, never stored.
   const captionIds = useMemo(
     () => [...new Set(edl.main.elements.filter((e) => e.type === "video" && e.src.startsWith("asset:")).map((e) => e.src.slice(6)))],
     [edl.main.elements],
   );
-  const transcripts = useTranscripts(captionIds, edl.captions?.lang ?? "en", !!edl.captions?.enabled || tab === "captions");
+  const [transcripts, setTranscript] = useTranscripts(captionIds, edl.captions?.lang ?? "en", !!edl.captions?.enabled || tab === "captions");
   const captionLayer = useMemo(() => {
     const cfg = edl.captions;
     if (!cfg?.enabled) return null;
@@ -1397,8 +1660,8 @@ export function EditEditor({
       .map((sg) => ({ src: sg.el.src, start: sg.start, dur: sg.dur, trimStart: (sg.el as MainVideo).trimStart ?? 0 }));
     const cues = new Map<string, Cue[]>();
     for (const [src, t] of transcripts) if (t.status === "ready") cues.set(src, t.cues);
-    return { lines: captionTimeline(placed, cues, cfg.style.maxChars), style: cfg.style };
-  }, [edl.captions, segments, transcripts]);
+    return { lines: captionTimeline(placed, cues, captionChars(cfg.style, view.output)), style: cfg.style };
+  }, [edl.captions, view.output, segments, transcripts]);
 
   // Distinct video clips on the main track, in timeline order — the unit
   // Auto-cut operates on (the arrangement is the user's intent).
@@ -1421,6 +1684,19 @@ export function EditEditor({
     playheadRef.current = clamped;
     setPlayhead(clamped);
   }, [total]);
+
+  const comments = useComments(initial.id, tab === "comments");
+  const commentMarks = useMemo(
+    () => (comments.data?.comments ?? []).filter((c) => c.at !== null && !c.resolved_at),
+    [comments.data],
+  );
+  const showComment = useCallback(
+    (c: ReviewComment) => {
+      setPlaying(false);
+      if (c.at !== null) seek(c.at);
+    },
+    [seek],
+  );
 
   // Master clock — drives the playhead state (media elements sync in Player).
   useEffect(() => {
@@ -1471,7 +1747,8 @@ export function EditEditor({
   }, [playing, total]);
 
   // ── mutations the panels share ────────────────────────────────────────────
-  const addAssetToTimeline = (a: Asset) => {
+  /** Adds a library item; a video given one of its highlights is cut to exactly it. */
+  const addAssetToTimeline = (a: Asset, range?: Range) => {
     if (isAudioAsset(a)) {
       update((d) => {
         d.audio = d.audio ?? [];
@@ -1480,7 +1757,13 @@ export function EditEditor({
       });
       setTab("audio");
     } else if (isVideoAsset(a)) {
-      update((d) => d.main.elements.push({ id: rid(), type: "video", src: `asset:${a.id}` }));
+      update((d) =>
+        d.main.elements.push(
+          range
+            ? { id: rid(), type: "video", src: `asset:${a.id}`, trimStart: range[0], duration: range[1] - range[0] }
+            : { id: rid(), type: "video", src: `asset:${a.id}` },
+        ),
+      );
     } else {
       update((d) => d.main.elements.push({ id: rid(), type: "image", src: `asset:${a.id}`, duration: 3 }));
     }
@@ -1595,11 +1878,11 @@ export function EditEditor({
     <div className="flex-1 flex flex-col min-h-0">
       {/* Project bar. The name edits in place — there is no edit mode and no
           pencil: the value itself is the control. */}
-      <div className="flex items-center gap-3 px-4 h-12 border-b border-border bg-surface shrink-0">
+      <div className="flex items-center gap-1 sm:gap-3 px-4 h-12 border-b border-border bg-surface shrink-0">
         <input
           value={name}
           onChange={(e) => setName(e.target.value)}
-          aria-label="Project name"
+          aria-label="Video name"
           className="min-w-24 flex-1 lg:flex-none lg:w-64 bg-transparent text-heading-3 outline-none rounded-sm h-7 px-1.5 -mx-1.5 hover:bg-surface-sunken focus:bg-surface focus:shadow-edge"
         />
         <span
@@ -1609,6 +1892,8 @@ export function EditEditor({
         >
           {saveState === "saved" ? "Saved" : saveState === "saving" ? "Saving…" : saveState}
         </span>
+        <VideoSwitcher videoId={initial.id} videos={videos.videos} reload={videos.reload} onOpen={onOpenProject} />
+        {embedded && <JobStatus ask={ask} />}
         <div className="flex-1" />
         <button
           onClick={undo}
@@ -1629,34 +1914,39 @@ export function EditEditor({
           <Redo2 className="w-4 h-4" />
         </button>
         <button
-          onClick={() => setAskOpen(true)}
+          onClick={() => {
+            if (embedded && openChat()) return;
+            const open = !aiOpen;
+            setAiOpen(open);
+            // On a phone the conversation is its own pane.
+            setPane(open ? "inspector" : "canvas");
+          }}
+          aria-pressed={aiOpen}
           className={btnSecondary}
-          title="Change the cut by describing it"
+          title="Ask AI to change the cut, in your own words"
+          aria-label="AI"
         >
-          <Wand2 className="w-4 h-4" /> <span className="hidden sm:inline">Ask</span>
-        </button>
-        <button
-          onClick={() => setAutocutOpen(true)}
-          className={btnSecondary}
-          title="Assemble a cut from several clips with AI"
-        >
-          <Sparkles className="w-4 h-4" /> <span className="hidden sm:inline">Auto-cut</span>
+          {ask.active ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}{" "}
+          <span className="hidden md:inline">AI</span>
         </button>
         <ShareControl projectId={initial.id} />
-        <ExportControls projectId={initial.id} disabled={unsaved || conflict || edl.main.elements.length === 0} />
+        <ExportControls
+          projectId={initial.id}
+          format={format}
+          disabled={unsaved || conflict || edl.main.elements.length === 0}
+        />
       </div>
 
       {conflict && (
         <div role="alert" className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-2 border-b border-border bg-warning-tint shrink-0">
           <TriangleAlert className="w-4 h-4 text-warning shrink-0" aria-hidden />
           <p className="flex-1 min-w-48 text-body-sm">
-            This project was saved somewhere else while you were editing, by an agent, a teammate or another tab. Your
-            changes since then are not saved.
+            Another edit was saved while you were working. Choose the saved version or keep your changes.
           </p>
-          <button onClick={() => void takeTheirs().catch((e) => setSaveState(String(e.message)))} className={btnSecondary}>
+          <button disabled={resolving} onClick={() => void resolveConflict(false)} className={btnSecondary}>
             Show the saved version
           </button>
-          <button onClick={() => void keepMine().catch((e) => setSaveState(String(e.message)))} className={btnGhost}>
+          <button disabled={resolving} onClick={() => void resolveConflict(true)} className={btnGhost}>
             Keep mine
           </button>
         </div>
@@ -1669,7 +1959,7 @@ export function EditEditor({
             [
               ["library", "Library"],
               ["canvas", "Edit"],
-              ["inspector", "Options"],
+              ["inspector", aiOpen ? "AI" : "Options"],
             ] as const
           ).map(([key, label]) => (
             <button
@@ -1686,30 +1976,29 @@ export function EditEditor({
         </div>
       </div>
 
-      {askOpen && (
-        <AskDialog
-          projectId={initial.id}
-          runAi={runAi}
-          onClose={() => setAskOpen(false)}
-          onApplied={(next) => {
-            // One step for the whole instruction, like Auto-cut.
+      {reframeOpen && (
+        <ReframeDialog
+          edl={edl}
+          assets={assets}
+          selected={sel?.area === "main" && edl.main.elements[sel.i]?.type === "video" ? sel.i : edl.main.elements.findIndex((e) => e.type === "video")}
+          onClose={() => setReframeOpen(false)}
+          onApply={(next, shown) => {
             commit(next);
+            setFormatPick(shown);
             setSel(null);
           }}
         />
       )}
-
       {autocutOpen && (
         <AutocutModal
           projectId={initial.id}
-          runAi={runAi}
+          beforeRequest={settle}
           clips={timelineClips}
           brief={brief}
           setBrief={setBrief}
           onClose={() => setAutocutOpen(false)}
-          onApplied={(next) => {
-            // One step for the whole AI pass: undo puts the cut back as it was.
-            commit(next);
+          onApplied={() => {
+            void refreshProject();
             setSel(null);
             setAutocutOpen(false);
             seek(0);
@@ -1720,7 +2009,7 @@ export function EditEditor({
       {/* three-panel middle */}
       <div className="flex-1 flex min-h-0">
         <LeftPanel
-          projectId={initial.id}
+          projectId={projectId ?? initial.id}
           initialFootage={initialFootage}
           onOpenHighlights={onOpenHighlights}
           pane={pane}
@@ -1730,14 +2019,35 @@ export function EditEditor({
           setAssets={setAssets}
           onAdd={addAssetToTimeline}
           onAddText={addText}
-          edl={edl}
+          edl={view}
           update={update}
           transcripts={transcripts}
+          setTranscript={setTranscript}
+          segments={segments}
+          seek={seek}
+          comments={comments}
+          onShowComment={showComment}
+        />
+        <div className={`${pane === "canvas" ? "flex" : "hidden"} lg:flex flex-1 flex-col min-w-0 min-h-0`}>
+        <FormatBar
+          edl={edl}
+          active={format}
+          onPick={setFormatPick}
+          onAdd={(ratio) => {
+            const next = addFormat(edlRef.current, ratio);
+            if (next === edlRef.current) return;
+            commit(next);
+            setFormatPick(ratio);
+          }}
+          onRemove={(id) => {
+            commit(removeFormat(edlRef.current, id));
+            setFormatPick(null);
+          }}
         />
         <Player
           pane={pane}
-          edl={edl}
-          segments={segments}
+          edl={played}
+          segments={playSegments}
           total={total}
           playhead={playhead}
           playheadRef={playheadRef}
@@ -1747,29 +2057,62 @@ export function EditEditor({
           captions={captionLayer}
           playing={playing}
           resolveAsset={resolveAsset}
+          aim360={aim360}
           sel={sel}
           setSel={setSel}
           update={update}
         />
-        <Inspector
-          pane={pane}
-          edl={edl}
-          sel={sel}
-          update={update}
-          srcDur={srcDur}
-          resolveAsset={resolveAsset}
-          segments={segments}
-          onDelete={deleteSelected}
-          brief={brief}
-          setBrief={setBrief}
-          playheadRef={playheadRef}
-        />
+        </div>
+        {aiOpen ? (
+          <AssistantPanel
+            projectId={initial.id}
+            ask={ask}
+            pane={pane}
+            saving={conflict || unsaved || saveState === "saving"}
+            beforeRequest={settle}
+            canReframe={edl.main.elements.some((e) => e.type === "video")}
+            onApplied={refreshProject}
+            onAutocut={() => setAutocutOpen(true)}
+            onReframe={() => {
+              setPlaying(false);
+              setReframeOpen(true);
+            }}
+            onClose={() => {
+              setAiOpen(false);
+              setPane("canvas");
+            }}
+            onOpenProject={(id) => onOpenProject?.(id)}
+          />
+        ) : (
+          <Inspector
+            pane={pane}
+            edl={view}
+            doc={edl}
+            updateDoc={updateDoc}
+            sel={sel}
+            update={update}
+            srcDur={srcDur}
+            resolveAsset={resolveAsset}
+            segments={segments}
+            onDelete={deleteSelected}
+            brief={brief}
+            setBrief={setBrief}
+            playheadRef={playheadRef}
+            projectId={projectId}
+            renders={renders}
+            gone={gone}
+            is360={is360}
+          />
+        )}
       </div>
 
       {/* timeline */}
       <TimelinePanel
         pane={pane}
-        edl={edl}
+        edl={view}
+        played={played}
+        clip360={clip360}
+        aim360={aim360}
         segments={segments}
         total={total}
         playhead={playhead}
@@ -1784,6 +2127,11 @@ export function EditEditor({
         splitAtPlayhead={splitAtPlayhead}
         splitAt={splitAt}
         deleteSelected={deleteSelected}
+        commentMarks={commentMarks}
+        onShowComment={(c) => {
+          showComment(c);
+          setTab("comments");
+        }}
       />
     </div>
   );
@@ -1798,15 +2146,15 @@ function AutocutModal({
   setBrief,
   onClose,
   onApplied,
-  runAi,
+  beforeRequest,
 }: {
   projectId: string;
-  runAi: RunAi;
+  beforeRequest: () => Promise<number>;
   clips: Asset[];
   brief: string;
   setBrief: (b: string) => void;
   onClose: () => void;
-  onApplied: (edl: Edl) => void;
+  onApplied: () => void;
 }) {
   const [running, setRunning] = useState(false);
   const [msg, setMsg] = useState("");
@@ -1815,13 +2163,9 @@ function AutocutModal({
     setRunning(true);
     setMsg("Watching all clips together — this takes a minute for long footage…");
     try {
-      const edl = await runAi((revision) =>
-        api.send<EditProject & { notes?: string }>("POST", `/api/projects/${projectId}/autocut`, {
-          asset_ids: clips.map((c) => c.id),
-          revision,
-        }),
-      );
-      onApplied(edl);
+      const revision = await beforeRequest();
+      await api.send("POST", `/api/projects/${projectId}/autocut`, { asset_ids: clips.map((c) => c.id), revision });
+      onApplied();
     } catch (e) {
       setMsg(String((e as Error).message));
       setRunning(false);
@@ -1902,6 +2246,11 @@ function LeftPanel({
   edl,
   update,
   transcripts,
+  setTranscript,
+  segments,
+  seek,
+  comments,
+  onShowComment,
 }: {
   projectId: string;
   initialFootage: FootageList;
@@ -1912,10 +2261,15 @@ function LeftPanel({
   edl: Edl;
   update: (fn: (d: Edl) => void, coalesce?: boolean) => void;
   transcripts: Map<string, TranscriptState>;
+  setTranscript: (src: string, vtt: string) => void;
+  segments: Segment[];
+  seek: (t: number) => void;
   assets: Asset[];
   setAssets: React.Dispatch<React.SetStateAction<Asset[]>>;
-  onAdd: (a: Asset) => void;
+  onAdd: (a: Asset, range?: Range) => void;
   onAddText: () => void;
+  comments: CommentsState;
+  onShowComment: (c: ReviewComment) => void;
 }) {
   const uploads = useUploads();
   useEffect(() => onUploaded((a) => setAssets((prev) => (prev.some((x) => x.id === a.id) ? prev : [a, ...prev]))), [setAssets]);
@@ -1924,15 +2278,18 @@ function LeftPanel({
   // of a shoot's hundreds of clips one by one is what this avoids.
   const footage = useFootage(projectId, initialFootage, setAssets);
   const footageIds = useMemo(
-    () => new Set(footage.list.items.flatMap((i) => (i.asset ? [i.asset.id] : []))),
+    () => new Set(footage.list.items.flatMap((i) => (i.asset && i.source_kind !== "library" ? [i.asset.id] : []))),
     [footage.list],
   );
-  const hasFootage = footage.list.sources.length > 0;
+  const hasFootage = footage.list.counts.total > 0;
   const [view, setView] = useState<"project" | "library">(hasFootage ? "project" : "library");
+  const [railW, setRailW] = useStoredSize(RAIL_W);
   const library = useMemo(() => assets.filter((a) => !footageIds.has(a.id)), [assets, footageIds]);
-  const { ready: mediaReady, ingesting: mediaIngesting } = useMediaReady(library);
+  const { ready: mediaReady, ingesting: mediaIngesting, failed: mediaFailed } = useMediaReady(library);
   const [deleting, setDeleting] = useState<Asset | null>(null);
   const [deleteErr, setDeleteErr] = useState("");
+  /** Why a transcript did not download, e.g. it is still being made. */
+  const [transcriptNote, setTranscriptNote] = useState("");
 
   const deleteAsset = async (a: Asset) => {
     setDeleteErr("");
@@ -1947,7 +2304,7 @@ function LeftPanel({
   };
   const [driveOpen, setDriveOpen] = useState(false);
   const closeDrive = useCallback(() => setDriveOpen(false), []);
-  const [folderOpen, setFolderOpen] = useState(false);
+  const [folderFrom, setFolderFrom] = useState<FolderFrom | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const list =
@@ -1957,35 +2314,66 @@ function LeftPanel({
   return (
     /* The rail is surface-sunken; the canvas beside it stays white. The step
        between them is small, and the border carries the separation. */
-    <div className={`${pane === "library" ? "flex" : "hidden"} lg:flex w-full lg:w-60 shrink-0 border-r border-border bg-surface-sunken min-h-0`}>
-      <div className="w-14 shrink-0 border-r border-border flex flex-col items-center py-3 gap-1">
+    <div
+      className={`${pane === "library" ? "flex" : "hidden"} lg:flex relative w-full lg:w-[var(--rail-w)] shrink-0 border-r border-border bg-surface-sunken min-h-0`}
+      style={{ "--rail-w": `${railW}px` } as React.CSSProperties}
+    >
+      <RailResizer width={railW} onWidth={setRailW} />
+      {/* Icons only, each named in its tooltip and to screen readers. The
+          column scrolls if even these do not fit a short screen. */}
+      <div className="w-12 shrink-0 border-r border-border flex flex-col items-center py-3 gap-1 overflow-y-auto [scrollbar-width:none]">
         {(
           [
             ["media", Film, "Media"],
+            ["highlights", Sparkles, "Highlights"],
             ["audio", Music, "Audio"],
             ["text", TypeIcon, "Text"],
             ["captions", CaptionsIcon, "Captions"],
+            ["comments", MessageSquare, "Review"],
           ] as const
         ).map(([key, Icon, label]) => (
           <button
             key={key}
             onClick={() => setTab(key)}
             aria-pressed={tab === key}
-            className={`w-11 py-2 rounded-sm flex flex-col items-center gap-1 text-fine ${
+            title={label}
+            className={`relative w-9 h-9 shrink-0 rounded-sm grid place-items-center ${
               tab === key ? "bg-surface text-foreground shadow-raised" : "text-muted hover:text-foreground"
             }`}
           >
             <Icon className="w-4 h-4" />
-            {label}
+            <span className="sr-only">{label}</span>
+            {key === "comments" && comments.open > 0 && (
+              <span className="absolute -top-1 -right-1 min-w-4 h-4 px-1 rounded-full bg-primary text-on-primary text-[10px] leading-4 tabular-nums">
+                <span className="sr-only">, </span>
+                {comments.open}
+                <span className="sr-only"> open</span>
+              </span>
+            )}
           </button>
         ))}
       </div>
       <div className="flex-1 min-w-0 overflow-y-auto p-3">
-        {tab === "captions" ? (
+        {tab === "comments" ? (
+          <CommentsPanel comments={comments} onShow={onShowComment} />
+        ) : tab === "highlights" ? <SharedHighlights onAdd={h => {
+          const asset = highlightAsset(h);
+          // Its range is marked at once, even if the editor read the clip before it was found.
+          const range: Range = [h.src_in, h.src_out];
+          const withRange = (have: Range[] = []) =>
+            have.some(([i, o]) => i === h.src_in && o === h.src_out) ? have : [...have, range].sort((x, y) => x[0] - y[0]);
+          setAssets(prev => prev.some(a => a.id === asset.id)
+            ? prev.map(a => a.id === asset.id ? { ...a, highlights: withRange(a.highlights) } : a)
+            : [...prev, { ...asset, highlights: [range] }]);
+          update(d => d.main.elements.push({ id: rid(), type: "video", src: `asset:${asset.id}`, trimStart: h.src_in, duration: h.src_out - h.src_in }));
+        }} /> : tab === "captions" ? (
           <CaptionsPanel
             edl={edl}
             update={update}
             transcripts={transcripts}
+            setTranscript={setTranscript}
+            segments={segments}
+            seek={seek}
             clips={[...new Set(edl.main.elements.filter((e) => e.type === "video" && e.src.startsWith("asset:")).map((e) => e.src.slice(6)))]
               .map((id) => assets.find((x) => x.id === id))
               .filter((x): x is Asset => !!x)}
@@ -1999,41 +2387,62 @@ function LeftPanel({
           </button>
         ) : (
           <>
+            {tab === "media" && onOpenHighlights && (
+              <button onClick={onOpenHighlights} className={`${btnSecondary} w-full justify-center mb-3`}>
+                <Sparkles className="w-4 h-4" /> Find highlights
+              </button>
+            )}
             {tab === "media" && hasFootage && (
-              <div className="grid grid-cols-2 gap-0.5 p-0.5 mb-3 rounded-sm bg-surface shadow-edge">
+              <div className="inline-grid grid-cols-2 gap-0.5 p-0.5 mb-3 rounded-sm bg-surface shadow-edge">
                 {(
                   [
-                    ["project", "This project"],
-                    ["library", "Library"],
+                    ["project", FolderOpen, "This project"],
+                    ["library", Library, "Library"],
                   ] as const
-                ).map(([key, label]) => (
+                ).map(([key, Icon, label]) => (
                   <button
                     key={key}
                     onClick={() => setView(key)}
                     aria-pressed={view === key}
-                    className={`h-7 rounded-xs text-fine ${
+                    aria-label={label}
+                    title={label}
+                    className={`grid place-items-center w-9 h-7 rounded-xs ${
                       view === key ? "bg-surface-sunken text-foreground" : "text-muted hover:text-foreground"
                     }`}
                   >
-                    {label}
+                    <Icon className="w-4 h-4" />
                   </button>
                 ))}
               </div>
             )}
-            {folderOpen && (
+            {folderFrom === "link" && (
               <FolderLinkDialog
-                title="Add a Drive folder"
+                title="Add a folder by its Drive link"
                 submitLabel="Add folder"
                 onSubmit={async (url) => {
                   await api.send("POST", `/api/projects/${projectId}/footage/folders`, { url });
                   footage.refresh();
                   setView("project");
-                  setFolderOpen(false);
+                  setFolderFrom(null);
                 }}
-                onClose={() => setFolderOpen(false)}
+                onClose={() => setFolderFrom(null)}
+              />
+            )}
+            {folderFrom === "drive" && (
+              <DriveFolderDialog
+                title="Add a Drive folder"
+                submitLabel="Add folder"
+                onSubmit={async (folder) => {
+                  await api.send("POST", `/api/projects/${projectId}/footage/folders`, { folderId: folder.id });
+                  footage.refresh();
+                  setView("project");
+                  setFolderFrom(null);
+                }}
+                onClose={() => setFolderFrom(null)}
               />
             )}
             {deleteErr && <div className="text-fine text-danger mb-2">{deleteErr}</div>}
+            {transcriptNote && <div className="text-fine text-muted mb-2" role="status">{transcriptNote}</div>}
             {deleting && (
               <ConfirmDialog
                 title={`Delete “${deleting.name}”?`}
@@ -2055,9 +2464,8 @@ function LeftPanel({
                 projectId={projectId}
                 footage={footage}
                 onAdd={onAdd}
-                onDelete={setDeleting}
-                onAddFolder={() => setFolderOpen(true)}
-                onOpenHighlights={onOpenHighlights}
+                onDelete={(a) => { if (footageIds.has(a.id)) setDeleting(a); }}
+                onAddFolder={setFolderFrom}
               />
             ) : (
           <>
@@ -2067,24 +2475,28 @@ function LeftPanel({
             >
               <Upload className="w-4 h-4" /> Upload
             </button>
-            <button
-              onClick={() => setDriveOpen(true)}
-              className="w-full h-8 mb-2 rounded-sm border border-dashed border-border text-body-sm text-muted hover:text-foreground hover:border-faint flex items-center justify-center gap-1.5"
-            >
-              <Cloud className="w-4 h-4" /> Google Drive
-            </button>
-            {tab === "media" && (
-              <button
-                onClick={() => setFolderOpen(true)}
-                className="w-full h-8 mb-3 rounded-sm border border-dashed border-border text-body-sm text-muted hover:text-foreground hover:border-faint flex items-center justify-center gap-1.5"
-              >
-                <Link2 className="w-4 h-4" /> Drive folder link
+            {tab === "media" ? (
+              // One Drive button: single files for the library, or a whole
+              // folder as this project's logged footage.
+              <FolderMenu
+                align="start"
+                onFiles={() => setDriveOpen(true)}
+                onPick={setFolderFrom}
+                trigger={
+                  <button className="w-full h-8 mb-3 rounded-sm border border-dashed border-border text-body-sm text-muted hover:text-foreground hover:border-faint flex items-center justify-center gap-1.5">
+                    <Cloud className="w-4 h-4" /> Google Drive <ChevronDown className="w-3.5 h-3.5" />
+                  </button>
+                }
+              />
+            ) : (
+              <button onClick={() => setDriveOpen(true)} className="w-full h-8 mb-3 rounded-sm border border-dashed border-border text-body-sm text-muted hover:text-foreground hover:border-faint flex items-center justify-center gap-1.5">
+                <Cloud className="w-4 h-4" /> Google Drive
               </button>
             )}
             {driveOpen && (
               <DriveDialog
                 kind={tab === "audio" ? "audio" : "media"}
-                onImported={(a) => setAssets((prev) => [a, ...prev])}
+                onImported={(a) => setAssets((prev) => [a, ...prev.filter((item) => item.id !== a.id)])}
                 onClose={closeDrive}
               />
             )}
@@ -2103,64 +2515,87 @@ function LeftPanel({
               }}
             />
             {uploads.length > 0 && <UploadTray uploads={uploads} />}
-            <div className="space-y-2">
+            {list.length > 0 ? (
+            <div className={TILE_GRID}>
               {list.map((a) => {
                 const preparing = !!a.media_uid && !mediaReady.has(a.id);
+                const about = highlightsText(a);
                 return (
-                <div key={a.id} className="relative group/tile">
+                <div key={a.id} className="relative group/tile min-w-0">
                 <button
                   onClick={() => !preparing && onAdd(a)}
                   disabled={preparing}
-                  title={preparing ? "Still being prepared" : "Add to timeline"}
+                  title={mediaFailed.has(a.id) ? "This clip could not be prepared. Delete it and upload it again." : preparing ? "Still being prepared" : `${a.name}\nAdd to timeline`}
                   aria-label={`Add ${a.name} to the timeline`}
-                  className="block w-full text-left rounded-sm bg-surface shadow-edge overflow-hidden hover:bg-surface-sunken group disabled:hover:bg-surface"
+                  aria-describedby={about ? `about-${a.id}` : undefined}
+                  className="block w-full text-left"
                 >
                   {isVideoAsset(a) ? (
                     preparing ? (
-                      <div className="w-full h-20 grid place-items-center bg-surface-sunken text-fine text-muted gap-1">
+                      <TileFace blank>
                         {mediaIngesting.has(a.id) && (
                           <>
                             <Loader2 className="w-4 h-4 animate-spin" />
                             Preparing
                           </>
                         )}
-                      </div>
+                        {mediaFailed.has(a.id) && <span className="text-danger">Could not be prepared</span>}
+                      </TileFace>
                     ) : a.media_uid ? (
-                      <img src={frameUrl(a, 1)} alt="" className="w-full h-20 object-cover bg-black" />
+                      <ScrubFace asset={a} onPickHighlight={(r) => onAdd(a, r)} />
                     ) : (
-                      <video src={assetUrl(a)} muted preload="metadata" className="w-full h-20 object-cover bg-black" />
+                      <TileFace asset={a} onPickHighlight={(r) => onAdd(a, r)}>
+                        <video src={assetUrl(a)} muted preload="metadata" className={FACE_MEDIA} />
+                      </TileFace>
                     )
                   ) : isImageAsset(a) ? (
-                    <img src={assetUrl(a)} alt="" className="w-full h-20 object-cover bg-black" />
+                    <TileFace asset={a}>
+                      <img src={assetUrl(a)} alt="" loading="lazy" className={FACE_MEDIA} />
+                    </TileFace>
                   ) : (
-                    <div className="w-full h-12 grid place-items-center bg-track-audio-tint">
+                    <TileFace asset={a} audio>
                       <Music className="w-5 h-5 text-track-audio" />
-                    </div>
+                    </TileFace>
                   )}
-                  <div className="pl-2 pr-8 py-1.5 text-fine truncate text-muted group-hover:text-foreground">{a.name}</div>
+                  <span className="mt-1 block text-fine text-muted truncate group-hover/tile:text-foreground">{a.name}</span>
                 </button>
-                {/* Shown on hover or keyboard focus. Screens without hover and
-                    agents (data-hover-only) always see it. */}
-                <button
-                  onClick={() => setDeleting(a)}
-                  data-hover-only
-                  className="absolute right-1 bottom-0.5 grid place-items-center w-6 h-6 rounded-xs text-faint hover:text-danger hover:bg-danger-tint opacity-0 transition-opacity group-hover/tile:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100"
-                  aria-label={`Delete ${a.name} from the library`}
-                  title="Delete from the library"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
+                {about && <span id={`about-${a.id}`} className="sr-only">{about}</span>}
+                {/* On the picture, so they take no width from the name. Shown on
+                    hover or keyboard focus; screens without hover and agents
+                    (data-hover-only) always see them. */}
+                <span className="absolute left-1 top-1 flex gap-0.5">
+                  {a.media_uid && isVideoAsset(a) && !preparing && (
+                    <button
+                      onClick={() => void downloadTranscript(a).then(setTranscriptNote)}
+                      data-hover-only
+                      className={tileAction}
+                      aria-label={`Download the transcript of ${a.name}`}
+                      title="Download transcript"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                  <button
+                    onClick={() => setDeleting(a)}
+                    data-hover-only
+                    className={`${tileAction} hover:text-danger hover:bg-danger-tint`}
+                    aria-label={`Delete ${a.name} from the library`}
+                    title="Delete from the library"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </span>
                 </div>
                 );
               })}
-              {list.length === 0 && (
-                <p className="text-fine text-muted py-4 text-center">
-                  {tab === "audio"
-                    ? "No music or voiceover yet. Upload an audio file to mix it under the cut."
-                    : "No footage yet. Upload a clip or a still, then click it to put it on the timeline."}
-                </p>
-              )}
             </div>
+            ) : (
+              <p className="text-fine text-muted py-4 text-center">
+                {tab === "audio"
+                  ? "No music or voiceover yet. Upload an audio file to mix it under the cut."
+                  : "No footage yet. Upload a clip or a still, then click it to put it on the timeline."}
+              </p>
+            )}
           </>
             )}
           </>
@@ -2187,7 +2622,7 @@ function useFootage(
   const refresh = useCallback(() => setTick((t) => t + 1), []);
 
   useEffect(() => {
-    if (tick === 0 && initial.sources.length === 0) return;
+    if (tick === 0 && initial.counts.total === 0) return;
     let dead = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const read = async () => {
@@ -2199,7 +2634,16 @@ function useFootage(
         setAssets((prev) => {
           const have = new Set(prev.map((a) => a.id));
           const add = ready.filter((a) => !have.has(a.id));
-          return add.length ? [...prev, ...add] : prev;
+          // Highlights found since are marked on the clips already read.
+          const fresh = new Map(ready.map((a) => [a.id, a.highlights]));
+          let marked = false;
+          const next = prev.map((a) => {
+            const h = fresh.get(a.id);
+            if (!h || JSON.stringify(h) === JSON.stringify(a.highlights ?? [])) return a;
+            marked = true;
+            return { ...a, highlights: h };
+          });
+          return add.length || marked ? [...next, ...add] : prev;
         });
         const c = l.counts;
         const inFlight = c.importing + c.logging;
@@ -2239,6 +2683,11 @@ function footageLine(i: FootageItem): string {
     return `Waiting for Google Drive, which is limiting downloads of this file. Trying again at ${at}`;
   }
   if (i.status === "waiting") return "Waiting to import";
+  if (i.status === "importing" && i.received) {
+    // All of it is in: the video host is making it playable.
+    if (i.received.bytes >= i.received.size) return "Processing video";
+    return `Importing: ${Math.floor((i.received.bytes / i.received.size) * 100)}% of ${fmtBytes(i.received.size)}`;
+  }
   if (i.status === "importing") return "Importing";
   if (i.status === "failed") return `Not imported: ${i.error ?? "unknown error"}`;
   if (i.log_status === "done" && i.log) return i.log.summary;
@@ -2252,14 +2701,12 @@ function FootagePanel({
   onAdd,
   onDelete,
   onAddFolder,
-  onOpenHighlights,
 }: {
   projectId: string;
   footage: { list: FootageList; refresh: () => void };
-  onAdd: (a: Asset) => void;
+  onAdd: (a: Asset, range?: Range) => void;
   onDelete: (a: Asset) => void;
-  onAddFolder: () => void;
-  onOpenHighlights?: () => void;
+  onAddFolder: (from: FolderFrom) => void;
 }) {
   const { list, refresh } = footage;
   const c = list.counts;
@@ -2271,7 +2718,8 @@ function FootagePanel({
     const single = list.sources.length === 1 ? `${list.sources[0].name}/` : null;
     const by = new Map<string, FootageItem[]>();
     for (const i of list.items) {
-      const k = (single && i.folder.startsWith(single) ? i.folder.slice(single.length) : i.folder) || list.sources[0]?.name || "Drive folder";
+      // A library video with a folder is a render of a clip in it (a 360 render).
+      const k = i.source_kind === "library" && !i.folder ? "From your library" : (single && i.folder.startsWith(single) ? i.folder.slice(single.length) : i.folder) || list.sources[0]?.name || "Drive folder";
       by.set(k, [...(by.get(k) ?? []), i]);
     }
     return [...by].map(([folder, items]) => ({ folder, items, prefix: sharedPrefix(items.map((i) => i.name)) }));
@@ -2301,10 +2749,10 @@ function FootagePanel({
     <div>
       <div className="mb-2 text-fine text-muted">
         <div className="text-foreground truncate" title={list.sources.map((s) => s.name).join(", ")}>
-          {list.sources.map((s) => s.name).join(", ")} · {c.total} {c.total === 1 ? "clip" : "clips"}
+          {list.sources.map((s) => s.name).join(", ") || "This project"} · {c.total} {c.total === 1 ? "clip" : "clips"}
         </div>
         <div className="tabular-nums">
-          {coming > 0 ? `${c.ready} of ${c.total} imported` : "All imported"}
+          {coming > 0 ? `${c.ready} of ${c.total} imported` : "Ready to edit"}
           {c.ready > 0 && ` · ${c.logged} logged`}
         </div>
       </div>
@@ -2320,31 +2768,23 @@ function FootagePanel({
         </div>
       )}
       <div className="flex flex-wrap gap-x-1 gap-y-0.5 mb-3 -ml-1.5">
-        <button onClick={() => act("sync")} disabled={busy !== null} className={railAction} title="Look in the folders again for files added since">
+        {list.sources.length > 0 && <button onClick={() => act("sync")} disabled={busy !== null} className={railAction} title="Look in the folders again for files added since">
           {busy === "sync" ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />} Check for new files
-        </button>
+        </button>}
         {failed > 0 && (
           <button onClick={() => act("retry")} disabled={busy !== null} className={railAction}>
             {busy === "retry" ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Redo2 className="w-3.5 h-3.5" />} Retry {failed} failed
           </button>
         )}
-        <button onClick={onAddFolder} className={railAction}>
-          <Plus className="w-3.5 h-3.5" /> Add folder
-        </button>
+        <FolderMenu
+          onPick={onAddFolder}
+          trigger={
+            <button className={railAction}>
+              <Plus className="w-3.5 h-3.5" /> Add folder
+            </button>
+          }
+        />
       </div>
-      {onOpenHighlights && c.logged > 0 && (
-        <button
-          onClick={onOpenHighlights}
-          className="w-full mb-3 p-2 rounded-sm bg-surface shadow-raised hover:bg-surface-sunken text-left flex items-start gap-2"
-        >
-          <Sparkles className="w-4 h-4 mt-0.5 shrink-0 text-muted" />
-          <span className="min-w-0">
-            <span className="block text-body-sm text-foreground">Highlights</span>
-            <span className="block text-fine text-muted">The soundbites and b-roll worth a look in every clip, and why</span>
-          </span>
-          <ChevronRight className="w-4 h-4 mt-0.5 ml-auto shrink-0 text-faint" />
-        </button>
-      )}
       {note && <p className="text-fine text-muted mb-2">{note}</p>}
       {groups.map(({ folder, items, prefix }) => (
         <details key={folder} open className="group/folder mb-2">
@@ -2353,9 +2793,9 @@ function FootagePanel({
             <span className="truncate">{folder}</span>
             <span className="ml-auto tabular-nums text-faint">{items.length}</span>
           </summary>
-          <div className="mt-1 space-y-0.5">
+          <div className={`mt-1 ${TILE_GRID}`}>
             {items.map((i) => (
-              <FootageRow key={i.id} item={i} label={i.name.slice(prefix.length)} onAdd={onAdd} onDelete={onDelete} />
+              <FootageTile key={i.id} item={i} label={i.name.slice(prefix.length)} onAdd={onAdd} onDelete={onDelete} />
             ))}
           </div>
         </details>
@@ -2364,7 +2804,7 @@ function FootagePanel({
   );
 }
 
-function FootageRow({
+function FootageTile({
   item,
   label,
   onAdd,
@@ -2373,51 +2813,60 @@ function FootageRow({
   item: FootageItem;
   /** The name less what the folder's names share. */
   label: string;
-  onAdd: (a: Asset) => void;
+  onAdd: (a: Asset, range?: Range) => void;
   onDelete: (a: Asset) => void;
 }) {
   const asset = item.status === "ready" ? item.asset : null;
   const line = footageLine(item);
-  const failed = item.status === "failed" || item.log_status === "failed";
+  const about = useId();
+  // The log is not shown: the picture and the name tell the clips apart. It
+  // stays in the page, read by screen readers and by agents.
+  const description = [
+    item.log && `${KIND_LABEL[item.log.kind]}${item.log.quality === "unusable" ? ", unusable" : ""}`,
+    line,
+    asset && highlightsText(asset),
+  ]
+    .filter(Boolean)
+    .join(". ");
   return (
-    <div className="relative group/tile">
+    <div className="relative group/tile min-w-0">
       <button
         onClick={() => asset && onAdd(asset)}
         disabled={!asset}
-        title={`${item.name}\n${line}${asset ? "\n\nAdd to timeline" : ""}`}
+        title={asset ? `${item.name}\nAdd to timeline` : `${item.name}\n${line}`}
         aria-label={asset ? `Add ${item.name} to the timeline` : `${item.name}: ${line}`}
-        className="w-full p-1 rounded-sm text-left hover:bg-surface disabled:hover:bg-transparent"
+        aria-describedby={about}
+        className="block w-full text-left"
       >
-        <div className="flex gap-2 items-start">
-          <div className="w-14 h-8 shrink-0 rounded-xs overflow-hidden bg-surface-sunken grid place-items-center text-faint">
-            {asset ? (
-              <img src={frameUrl(asset, 1)} alt="" loading="lazy" className="w-full h-full object-cover bg-black" />
-            ) : item.status === "importing" ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+        {asset ? (
+          <ScrubFace asset={asset} onPickHighlight={(r) => onAdd(asset, r)} />
+        ) : (
+          <TileFace blank>
+            {item.status === "importing" ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
             ) : item.status === "failed" ? (
-              <X className="w-3.5 h-3.5 text-danger" />
+              <X className="w-4 h-4 text-danger" />
             ) : (
-              <Film className="w-3.5 h-3.5" />
+              <Film className="w-4 h-4" />
             )}
-          </div>
-          <div className="min-w-0 flex-1 text-fine text-foreground break-words line-clamp-2">{label}</div>
-        </div>
-        <div className={`mt-0.5 text-fine line-clamp-2 ${failed ? "text-danger" : "text-muted"}`}>
-          {item.log && (
-            <span className="text-faint">
-              {KIND_LABEL[item.log.kind]}
-              {item.log.quality === "unusable" && ", unusable"} ·{" "}
-            </span>
-          )}
-          {line}
-        </div>
+            <span className={`px-2 text-center line-clamp-2 ${item.status === "failed" ? "text-danger" : ""}`}>{line}</span>
+          </TileFace>
+        )}
+        <span className="mt-1 block text-fine text-muted truncate group-hover/tile:text-foreground">{label}</span>
+        {asset && item.log_status === "failed" && (
+          <span className="block text-fine text-danger truncate" title={line}>
+            Not logged
+          </span>
+        )}
       </button>
-      {asset && (
-        // On the thumbnail, so it takes no width from the name beside it.
+      <span id={about} className="sr-only">
+        {description}
+      </span>
+      {asset && item.source_kind !== "library" && (
         <button
           onClick={() => onDelete(asset)}
           data-hover-only
-          className="absolute left-1 top-1 grid place-items-center w-6 h-6 rounded-xs bg-surface/90 text-muted hover:text-danger hover:bg-danger-tint opacity-0 transition-opacity group-hover/tile:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100"
+          className={`absolute left-1 top-1 ${tileAction} hover:text-danger hover:bg-danger-tint`}
           aria-label={`Delete ${item.name} from this project`}
           title="Delete from this project"
         >
@@ -2425,6 +2874,485 @@ function FootageRow({
         </button>
       )}
     </div>
+  );
+}
+
+/** Tiles fill the rail: one column at its narrowest, two or more as it is dragged wider. */
+const TILE_GRID = "grid grid-cols-[repeat(auto-fill,minmax(7rem,1fr))] gap-x-2 gap-y-3";
+/** A tile's picture, the whole frame on black: a tall clip sits between bars, never cropped. */
+const FACE_MEDIA = "absolute inset-0 w-full h-full object-contain";
+/** A small button on a tile's picture, shown on hover or keyboard focus. */
+const tileAction =
+  "grid place-items-center w-6 h-6 rounded-xs bg-surface/90 text-muted hover:text-foreground opacity-0 transition-opacity group-hover/tile:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100";
+
+/**
+ * A tile's picture in the media rail: the clip's length at its top right and
+ * its highlights along its foot. `blank` is the face of one with no picture
+ * yet, holding its status.
+ */
+function TileFace({
+  asset,
+  blank,
+  audio,
+  at = null,
+  onPointerMove,
+  onPointerLeave,
+  onPickHighlight,
+  children,
+}: {
+  asset?: Asset;
+  blank?: boolean;
+  audio?: boolean;
+  /** While scrubbing: the time shown, in place of the length. */
+  at?: number | null;
+  onPointerMove?: (e: React.PointerEvent<HTMLSpanElement>) => void;
+  onPointerLeave?: () => void;
+  /** Clicking a highlight's mark: adds only that part of the video. */
+  onPickHighlight?: (range: Range) => void;
+  children: React.ReactNode;
+}) {
+  const dur = asset?.duration ?? 0;
+  return (
+    <span
+      onPointerMove={onPointerMove}
+      onPointerLeave={onPointerLeave}
+      className={`relative block aspect-video overflow-hidden rounded-sm border border-border transition-shadow group-hover/tile:shadow-raised ${
+        blank ? "bg-surface text-fine text-muted" : audio ? "bg-track-audio-tint" : "bg-black"
+      }`}
+    >
+      {blank || audio ? <span className="absolute inset-0 flex flex-col items-center justify-center gap-1">{children}</span> : children}
+      {dur > 0 && (
+        // Backed, so it reads on a bright frame as well as a dark one.
+        <span className={`absolute top-1 right-1 px-1 rounded-xs text-fine tabular-nums ${audio ? "text-track-audio" : "bg-black/50 text-white"}`}>
+          {fmtClock(at ?? dur)}
+        </span>
+      )}
+      {dur > 0 && asset?.highlights && <HighlightMarks ranges={asset.highlights} from={0} to={dur} onPick={onPickHighlight} />}
+    </span>
+  );
+}
+
+/**
+ * A video tile's picture that follows a mouse across it: left to right is the
+ * clip from start to end, in at most SCRUB_STEPS steps (one a second on a
+ * short clip), so a frame already shown on this page is not fetched again.
+ * The length gives way to the time shown. Touch has no hover, so there a tap
+ * only adds the clip.
+ */
+function ScrubFace({ asset, onPickHighlight }: { asset: Asset; onPickHighlight?: (range: Range) => void }) {
+  const [at, setAt] = useState<number | null>(null);
+  const dur = asset.duration ?? 0;
+  const steps = Math.max(1, Math.min(SCRUB_STEPS, Math.round(dur)));
+  return (
+    <TileFace
+      asset={asset}
+      at={at}
+      onPointerMove={(e) => {
+        if (e.pointerType !== "mouse" || !(dur > 0)) return;
+        const box = e.currentTarget.getBoundingClientRect();
+        const k = Math.min(steps - 1, Math.max(0, Math.floor(((e.clientX - box.left) / box.width) * steps)));
+        setAt(((k + 0.5) * dur) / steps);
+      }}
+      onPointerLeave={() => setAt(null)}
+      onPickHighlight={onPickHighlight}
+    >
+      {isInsta360Preview(asset.name) ? (
+        // A 360 preview is shown flat, looking out of its front lens.
+        <Still360 assetId={asset.id} t={at ?? 1} view={DEFAULT_VIEW} portrait={false} fit="contain" className={FACE_MEDIA} />
+      ) : (
+        <img src={frameUrl(asset, at ?? 1)} alt="" loading="lazy" className={FACE_MEDIA} />
+      )}
+    </TileFace>
+  );
+}
+
+const SCRUB_STEPS = 30;
+
+/** A video's highlights along the foot of a strip showing `from` to `to` of it. */
+function HighlightMarks({ ranges, from, to, onPick }: { ranges: Range[]; from: number; to: number; onPick?: (range: Range) => void }) {
+  const marks = ranges.flatMap((range) => marksIn([range], from, to).map((m) => ({ ...m, range })));
+  if (!marks.length) return null;
+  // With onPick (a library tile), a mark grows while the tile is hovered and a
+  // click on it adds only that highlight. It is a span inside the tile's own
+  // button, which may hold no other control, so it takes the click before the
+  // tile does; keyboard and screen readers add one from the Highlights tab.
+  return (
+    <span
+      aria-hidden
+      className={`pointer-events-none absolute inset-x-0 bottom-0 h-1 ${onPick ? "transition-[height] duration-150 group-hover/tile:h-2.5" : ""}`}
+    >
+      {marks.map((m, k) => (
+        <span
+          key={k}
+          onClick={
+            onPick &&
+            ((e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onPick(m.range);
+            })
+          }
+          title={onPick && `Add this highlight, ${fmtClock(m.range[0])} to ${fmtClock(m.range[1])}`}
+          className={`highlight-fill absolute inset-y-0 min-w-1 rounded-[2px] ${onPick ? "pointer-events-auto cursor-pointer hover:brightness-125" : ""}`}
+          style={{ left: `${m.left * 100}%`, width: `${m.width * 100}%` }}
+        />
+      ))}
+    </span>
+  );
+}
+
+/** A video's highlights in words, for its tile's description. */
+function highlightsText(a: Asset): string {
+  const h = a.highlights ?? [];
+  if (!h.length) return "";
+  const shown = h.slice(0, 8).map(([i, o]) => `${fmtClock(i)} to ${fmtClock(o)}`);
+  return `${h.length} ${h.length === 1 ? "highlight" : "highlights"}: ${shown.join(", ")}${h.length > 8 ? ", and more" : ""}`;
+}
+
+/** The media rail's width on a wide screen: dragged by its edge, kept for the next visit. */
+const RAIL_W = { min: 240, max: 720, initial: 240, key: "openvideo.railWidth" };
+
+/** Whether the window is at least `px` wide, following it as it is resized. */
+function useMinWidth(px: number) {
+  const query = `(min-width: ${px}px)`;
+  const [wide, setWide] = useState(() => window.matchMedia(query).matches);
+  useEffect(() => {
+    const m = window.matchMedia(query);
+    const on = () => setWide(m.matches);
+    on();
+    m.addEventListener("change", on);
+    return () => m.removeEventListener("change", on);
+  }, [query]);
+  return wide;
+}
+
+/** A size the editor keeps on this device for the next visit, within its bounds. */
+function useStoredSize(spec: { min: number; max: number; initial: number; key: string }) {
+  const [n, setN] = useState(() => {
+    try {
+      const v = Number(localStorage.getItem(spec.key));
+      return v >= spec.min ? Math.min(v, spec.max) : spec.initial;
+    } catch {
+      return spec.initial;
+    }
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem(spec.key, String(n));
+    } catch {
+      // Storage refused (a private window): the size lasts the visit.
+    }
+  }, [spec.key, n]);
+  return [n, setN] as const;
+}
+
+/** The rail's right edge: drag it, or use the arrow keys; a double click puts it back. */
+function RailResizer({ width, onWidth }: { width: number; onWidth: (w: number) => void }) {
+  // Never more than half the window: the player beside it keeps the rest.
+  const clamp = (w: number) => Math.round(Math.max(RAIL_W.min, Math.min(RAIL_W.max, window.innerWidth / 2, w)));
+  return (
+    <div
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="Resize the media panel"
+      aria-valuemin={RAIL_W.min}
+      aria-valuemax={RAIL_W.max}
+      aria-valuenow={width}
+      tabIndex={0}
+      title="Drag to resize"
+      onPointerDown={(e) => {
+        e.preventDefault();
+        const el = e.currentTarget;
+        const x0 = e.clientX;
+        el.setPointerCapture(e.pointerId);
+        const move = (ev: PointerEvent) => onWidth(clamp(width + ev.clientX - x0));
+        const end = () => {
+          el.removeEventListener("pointermove", move);
+          el.removeEventListener("pointerup", end);
+          el.removeEventListener("pointercancel", end);
+        };
+        el.addEventListener("pointermove", move);
+        el.addEventListener("pointerup", end);
+        el.addEventListener("pointercancel", end);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+          e.preventDefault();
+          onWidth(clamp(width + (e.key === "ArrowRight" ? 32 : -32)));
+        }
+      }}
+      onDoubleClick={() => onWidth(RAIL_W.initial)}
+      className="hidden lg:block absolute top-0 bottom-0 -right-1 w-2 z-20 cursor-col-resize touch-none outline-none hover:bg-ring/30 focus-visible:bg-ring/30 active:bg-ring/40"
+    />
+  );
+}
+
+/** Where a folder of footage comes from: picked in the connected Drive, or a pasted link. */
+type FolderFrom = "drive" | "link";
+
+/**
+ * The ways to bring a folder of footage in, as a menu on `trigger`. With
+ * `onBlank`, starting empty is the first of them (a new project). With
+ * `onFiles`, picking single files for the library is (the media rail's one
+ * Google Drive button), and each item says where its clips end up.
+ */
+function FolderMenu({
+  trigger,
+  onBlank,
+  onFiles,
+  onPick,
+  align = "end",
+}: {
+  trigger: React.ReactElement;
+  onBlank?: () => void;
+  onFiles?: () => void;
+  onPick: (from: FolderFrom) => void;
+  align?: "start" | "center" | "end";
+}) {
+  const [open, setOpen] = useState(false);
+  const choose = (act: () => void) => () => {
+    setOpen(false);
+    act();
+  };
+  const item = (icon: React.ReactNode, label: string, hint: string) => (
+    <>
+      <span className="text-muted shrink-0">{icon}</span>
+      <span className="min-w-0">
+        <span className="block">{label}</span>
+        <span className="block text-fine text-muted">{hint}</span>
+      </span>
+    </>
+  );
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>{trigger}</PopoverTrigger>
+      <PopoverContent align={align} width="w-80">
+        <Command label={onBlank ? "Start a project" : "Add a folder"}>
+          {onBlank && (
+            <CommandItem value="blank" onSelect={choose(onBlank)}>
+              {item(<FilePlus className="w-4 h-4" />, "Blank", "Start empty and upload clips")}
+            </CommandItem>
+          )}
+          {onFiles && (
+            <CommandItem value="files" onSelect={choose(onFiles)}>
+              {item(<FileVideo className="w-4 h-4" />, "Files", "Copy videos or images into the library")}
+            </CommandItem>
+          )}
+          <CommandItem value="drive" onSelect={choose(() => onPick("drive"))}>
+            {onFiles
+              ? item(<Folder className="w-4 h-4" />, "A whole folder", "Its clips come into this project, each one logged")
+              : item(<Folder className="w-4 h-4" />, "From a Drive folder", "Pick one in your connected Google Drive")}
+          </CommandItem>
+          <CommandItem value="link" onSelect={choose(() => onPick("link"))}>
+            {onFiles
+              ? item(<Link2 className="w-4 h-4" />, "A folder by its link", "Paste a link to a folder anyone can view")
+              : item(<Link2 className="w-4 h-4" />, "From a Drive link", "Paste a link to a folder anyone can view")}
+          </CommandItem>
+        </Command>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
+/**
+ * Where a Drive walk is, deepest last. A deep path keeps its start and its
+ * end; the middle collapses.
+ */
+function DriveCrumbs({ trail, onGo }: { trail: DriveFolder[]; onGo: (at: number) => void }) {
+  const crumbs: ({ folder: DriveFolder; at: number } | "gap")[] =
+    trail.length > 3
+      ? [{ folder: trail[0], at: 0 }, "gap", ...trail.slice(-2).map((f, i) => ({ folder: f, at: trail.length - 2 + i }))]
+      : trail.map((f, i) => ({ folder: f, at: i }));
+  return (
+    <nav className="flex items-center gap-1 min-w-0 flex-1 text-fine text-muted">
+      {crumbs.map((c, i) =>
+        c === "gap" ? (
+          <span key="gap" className="flex items-center gap-1 shrink-0 text-faint">
+            <ChevronRight className="w-3 h-3" />…
+          </span>
+        ) : (
+          <span key={c.folder.id} className="flex items-center gap-1 min-w-0">
+            {i > 0 && <ChevronRight className="w-3 h-3 shrink-0 text-faint" />}
+            <button
+              onClick={() => onGo(c.at)}
+              disabled={c.at === trail.length - 1}
+              className="truncate hover:text-foreground disabled:text-foreground disabled:hover:text-foreground"
+            >
+              {c.folder.name}
+            </button>
+          </span>
+        ),
+      )}
+    </nav>
+  );
+}
+
+/**
+ * A folder picked in the org's connected Google Drive: its videos, and those
+ * in every folder inside it, become the project's footage, read through the
+ * connection. It needn't be shared, and Drive's limit on shared links
+ * doesn't apply. The walk starts at the org's folder limit when it has one.
+ */
+function DriveFolderDialog({
+  title,
+  submitLabel,
+  onSubmit,
+  onClose,
+}: {
+  title: string;
+  submitLabel: string;
+  /** Throws with the reason the folder can't be used. */
+  onSubmit: (folder: DriveFolder) => Promise<void>;
+  onClose: () => void;
+}) {
+  const [connected, setConnected] = useState<boolean | null>(null);
+  const [trail, setTrail] = useState<DriveFolder[]>([]);
+  const [folders, setFolders] = useState<DriveFolder[] | null>(null);
+  const [videos, setVideos] = useState<DriveFile[]>([]);
+  const [next, setNext] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const here = trail[trail.length - 1];
+  // My Drive's root and Shared with me are places to walk through, not folders to take.
+  const pickable = !!here && here.id !== "root" && here.id !== "sharedWithMe";
+
+  useEffect(() => {
+    api
+      .get<{ connected: boolean; folder: DriveFolder | null }>("/api/drive")
+      .then((s) => {
+        setConnected(s.connected);
+        setTrail([s.folder ?? { id: "root", name: "My Drive" }]);
+      })
+      .catch((e) => setErr(String((e as Error).message)));
+  }, []);
+
+  const load = useCallback(
+    async (page?: string) => {
+      if (!here) return;
+      const qs = new URLSearchParams({ kind: "media", folder: here.id });
+      if (page) qs.set("page", page);
+      const r = await api.get<{ folders: DriveFolder[]; files: DriveFile[]; nextPageToken: string | null }>(`/api/drive/files?${qs}`);
+      const found = r.files.filter((f) => f.mimeType.startsWith("video/"));
+      setFolders((cur) => (page && cur ? [...cur, ...r.folders] : r.folders));
+      setVideos((cur) => (page ? [...cur, ...found] : found));
+      setNext(r.nextPageToken);
+    },
+    [here],
+  );
+
+  useEffect(() => {
+    if (!connected || !here) return;
+    setErr("");
+    load().catch((e) => setErr(String((e as Error).message)));
+  }, [connected, here, load]);
+
+  const go = (to: DriveFolder[]) => {
+    setTrail(to);
+    setFolders(null);
+    setVideos([]);
+    setNext(null);
+  };
+
+  const submit = async () => {
+    if (!pickable || busy) return;
+    setBusy(true);
+    setErr("");
+    try {
+      await onSubmit(here);
+    } catch (e) {
+      setErr(String((e as Error).message));
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Dialog
+      title={title}
+      icon={<Folder className="w-4 h-4 text-muted" />}
+      description="Pick a folder in your connected Google Drive. Every video in it, and in the folders inside it, is copied into this project and logged clip by clip, in the background. It comes through your Drive connection, so the folder doesn't need to be shared."
+      onClose={onClose}
+      size="lg"
+      footer={
+        <>
+          <button onClick={onClose} className={btnGhost}>
+            Cancel <Kbd>esc</Kbd>
+          </button>
+          {connected && (
+            <button onClick={submit} disabled={!pickable || busy} className={btnPrimary}>
+              {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Folder className="w-4 h-4" />}
+              {busy ? "Reading the folder" : submitLabel}
+            </button>
+          )}
+        </>
+      }
+    >
+      {connected === false ? (
+        <p className="mt-4 text-body-sm text-muted">
+          Google Drive isn't connected yet. Connect Google Drive in your Clawnify dashboard under Integrations, then open
+          this again, or paste the folder's link instead.
+        </p>
+      ) : (
+        <div className="mt-4">
+          <div className="flex items-center gap-2 mb-2 min-h-7">
+            <DriveCrumbs trail={trail} onGo={(at) => go(trail.slice(0, at + 1))} />
+          </div>
+          <div className="max-h-80 overflow-y-auto scroll-slim -ml-2 pr-1">
+            {folders === null ? (
+              /* Loading is the shape of the answer, never a spinner. */
+              [0, 1, 2].map((i) => (
+                <div key={i} className="flex items-center gap-3 px-2 py-2">
+                  <div className="w-12 h-9 rounded-sm bg-surface-sunken animate-pulse" />
+                  <div className="h-3 w-1/2 rounded-full bg-surface-sunken animate-pulse" />
+                </div>
+              ))
+            ) : folders.length === 0 && videos.length === 0 ? (
+              <p className="px-2 py-4 text-center text-fine text-muted">No folders or videos in here.</p>
+            ) : (
+              <>
+                {folders.map((f) => (
+                  <button
+                    key={f.id}
+                    onClick={() => go([...trail, f])}
+                    className="w-full flex items-center gap-3 px-2 py-2 rounded-sm text-left hover:bg-surface-sunken"
+                  >
+                    <span className="grid place-items-center w-12 h-9 rounded-sm bg-surface-sunken text-muted shrink-0">
+                      <Folder className="w-4 h-4" />
+                    </span>
+                    <span className="min-w-0 flex-1 truncate text-body-sm">{f.name}</span>
+                    <ChevronRight className="w-4 h-4 text-faint shrink-0" />
+                  </button>
+                ))}
+                {/* What taking this folder brings in: shown, not picked one by one. */}
+                {videos.map((f) => (
+                  <div key={f.id} className="flex items-center gap-3 px-2 py-2 text-muted">
+                    <span className="grid place-items-center w-12 h-9 rounded-sm bg-surface-sunken shrink-0 overflow-hidden">
+                      {f.thumbnail ? <img src={f.thumbnail} alt="" className="w-full h-full object-cover" loading="lazy" /> : <Film className="w-4 h-4" />}
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-body-sm">{f.name}</span>
+                      <span className="block text-fine text-faint tabular-nums">
+                        {[fmtBytes(f.size), f.duration ? fmtTime(f.duration) : ""].filter(Boolean).join(" · ")}
+                      </span>
+                    </span>
+                  </div>
+                ))}
+                {next && (
+                  <button onClick={() => load(next).catch((e) => setErr(String((e as Error).message)))} className={`${btnGhost} ${stretch} mt-1`}>
+                    Load more
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+          {here && (
+            <p className="mt-2 text-fine text-muted">
+              {pickable ? `Takes “${here.name}” and every folder inside it.` : "Open a folder to choose it."}
+            </p>
+          )}
+          {err && <p className="mt-2 text-fine text-danger break-words">{err}</p>}
+        </div>
+      )}
+    </Dialog>
   );
 }
 
@@ -2504,78 +3432,6 @@ function FolderLinkDialog({
  * rather than writing the document, and the answer says what it did, so an
  * edit is reviewable instead of a black box. The whole pass is one undo step.
  */
-function AskDialog({
-  projectId,
-  runAi,
-  onClose,
-  onApplied,
-}: {
-  projectId: string;
-  runAi: RunAi;
-  onClose: () => void;
-  onApplied: (edl: Edl) => void;
-}) {
-  const [instruction, setInstruction] = useState("");
-  const [running, setRunning] = useState(false);
-  const [err, setErr] = useState("");
-
-  const run = async () => {
-    if (!instruction.trim()) return;
-    setRunning(true);
-    setErr("");
-    try {
-      const edl = await runAi((revision) =>
-        api.send<{ edl: Edl; said: string; applied: string[]; revision: number }>(
-          "POST",
-          `/api/projects/${projectId}/instruct`,
-          { instruction: instruction.trim(), revision },
-        ),
-      );
-      onApplied(edl);
-      onClose();
-    } catch (e) {
-      setErr(String((e as Error).message));
-    } finally {
-      setRunning(false);
-    }
-  };
-
-  return (
-    <Dialog
-      title="Ask for a change"
-      icon={<Wand2 className="w-4 h-4 text-muted" />}
-      description="Describe the change in your words. It edits the cut you have, one step you can undo."
-      onClose={onClose}
-      footer={
-        <>
-          <button onClick={onClose} className={btnGhost}>
-            Cancel <Kbd>esc</Kbd>
-          </button>
-          <button onClick={run} disabled={running || !instruction.trim()} className={btnPrimary}>
-            {running ? <Loader2 className="w-4 h-4 animate-spin" /> : <Wand2 className="w-4 h-4" />} Apply
-          </button>
-        </>
-      }
-    >
-      <div className="mt-4">
-        <textarea
-          className={`${inputCls} min-h-16`}
-          placeholder="e.g. drop the first two seconds of clip 1, put the demo first, and add a title that says Spring Open Day for the first 3 seconds"
-          value={instruction}
-          onChange={(e) => setInstruction(e.target.value)}
-          data-autofocus
-        />
-        <p className="mt-2 text-fine text-faint">
-          It can trim, split, delete, reorder and mute clips, watch a clip and cut its dead air and false starts,
-          add or remove on-screen text, and change the format (vertical for Reels, square, 4:5 and the rest).
-        </p>
-        {running && <div className="mt-2 text-fine text-muted">Working through the cut…</div>}
-        {err && <div className="mt-2 text-fine text-danger break-words">{err}</div>}
-      </div>
-    </Dialog>
-  );
-}
-
 // ── Google Drive picker ─────────────────────────────────────────────────────
 
 interface DriveFile {
@@ -2663,42 +3519,48 @@ function fmtBytes(n: number | null): string {
  * the library says so and the clip stays out of the timeline until it is.
  * Polls only while something is still pending.
  */
-function useMediaReady(assets: Asset[]): { ready: Set<string>; ingesting: Set<string> } {
+function useMediaReady(assets: Asset[]): { ready: Set<string>; ingesting: Set<string>; failed: Set<string> } {
   const [ready, setReady] = useState<Set<string>>(new Set());
   // Only what the service has actually reported as not ready yet. Until the
   // first answer a clip is merely unknown, and calling it "Preparing" flashed
   // that label on every page load for footage that had long been ready.
   const [ingesting, setIngesting] = useState<Set<string>>(new Set());
-  const pending = assets.filter((a) => a.media_uid && !ready.has(a.id)).map((a) => a.id);
+  // Footage the service gave up on never becomes ready, so it is not asked
+  // about again; otherwise an open editor asks every 5 s for as long as it is open.
+  const [failed, setFailed] = useState<Set<string>>(new Set());
+  const pending = assets.filter((a) => a.media_uid && !ready.has(a.id) && !failed.has(a.id)).map((a) => a.id);
   const key = pending.join(",");
 
+  // One pass at a time, 5 s apart, and none left running once the set changes:
+  // a pass over hundreds of clips takes minutes, and a fixed interval stacked
+  // them up, every one asking about every clip.
   useEffect(() => {
     if (!key) return;
-    let dead = false;
-    const check = async () => {
+    return repeatPasses(async (stopped) => {
       const done: string[] = [];
       const waiting: string[] = [];
+      const broken: string[] = [];
       for (const id of key.split(",")) {
+        if (stopped()) return;
+        let verdict: ReturnType<typeof playbackVerdict>;
         try {
-          const r = await api.get<{ ready: boolean }>(`/api/assets/${id}/playback`);
-          (r.ready ? done : waiting).push(id);
-        } catch {
-          /* a hiccup: ask again on the next pass */
+          verdict = playbackVerdict(await api.get<{ ready: boolean; state?: string }>(`/api/assets/${id}/playback`));
+        } catch (err) {
+          verdict = playbackVerdict(err as { status?: number; code?: string });
         }
+        // A retry is a hiccup: asked again on the next pass.
+        if (verdict === "ready") done.push(id);
+        else if (verdict === "failed") broken.push(id);
+        else if (verdict === "waiting") waiting.push(id);
       }
-      if (dead) return;
+      if (stopped()) return;
       if (done.length) setReady((cur) => new Set([...cur, ...done]));
+      if (broken.length) setFailed((cur) => new Set([...cur, ...broken]));
       setIngesting(new Set(waiting));
-    };
-    check();
-    const t = setInterval(check, 5000);
-    return () => {
-      dead = true;
-      clearInterval(t);
-    };
+    }, 5000);
   }, [key]);
 
-  return { ready, ingesting };
+  return { ready, ingesting, failed };
 }
 
 // ── captions ────────────────────────────────────────────────────────────────
@@ -2713,7 +3575,11 @@ interface TranscriptState {
  * The media service makes one in minutes, so pending ones are asked again
  * until they arrive. Footage in app storage has none.
  */
-function useTranscripts(assetIds: string[], lang: string, active: boolean): Map<string, TranscriptState> {
+function useTranscripts(
+  assetIds: string[],
+  lang: string,
+  active: boolean,
+): [Map<string, TranscriptState>, (src: string, vtt: string) => void] {
   const [states, setStates] = useState<Map<string, TranscriptState>>(new Map());
   const key = `${lang}|${assetIds.join(",")}`;
 
@@ -2751,7 +3617,12 @@ function useTranscripts(assetIds: string[], lang: string, active: boolean): Map<
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key, active]);
 
-  return states;
+  /** A transcript changed here (a corrected cue): show it without asking again. */
+  const set = useCallback(
+    (src: string, vtt: string) => setStates((cur) => new Map(cur).set(src, { status: "ready", cues: parseVtt(vtt) })),
+    [],
+  );
+  return [states, set];
 }
 
 const CAPTION_LANGUAGES: [string, string][] = [
@@ -2778,6 +3649,23 @@ const TRANSCRIPT_LABEL: Record<TranscriptState["status"], string> = {
   transcribing: "Transcribing…",
   error: "Could not load the transcript",
 };
+
+/**
+ * Save a video's transcript as a text file. Asking is also what starts a
+ * transcript that was never made, so the answer may be to come back for it.
+ * Returns what to tell the person when there is no file yet, else "".
+ */
+async function downloadTranscript(a: Asset, lang?: string): Promise<string> {
+  const r = await fetch(`/api/assets/${a.id}/transcript/text${lang ? `?lang=${lang}` : ""}`).catch(() => null);
+  if (!r?.ok) return (r && (await errJson(r)).error) || "The transcript could not be downloaded. Try again.";
+  const url = URL.createObjectURL(await r.blob());
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `${a.name.replace(/\.[^.]+$/, "")} transcript.txt`;
+  link.click();
+  URL.revokeObjectURL(url);
+  return "";
+}
 
 /** One segmented choice, the pattern the panel uses for every setting. */
 function Choice<T extends string | number | boolean>({
@@ -2811,11 +3699,17 @@ function CaptionsPanel({
   edl,
   update,
   transcripts,
+  setTranscript,
+  segments,
+  seek,
   clips,
 }: {
   edl: Edl;
   update: (fn: (d: Edl) => void, coalesce?: boolean) => void;
   transcripts: Map<string, TranscriptState>;
+  setTranscript: (src: string, vtt: string) => void;
+  segments: Segment[];
+  seek: (t: number) => void;
   clips: Asset[];
 }) {
   const cfg = edl.captions ?? DEFAULT_CAPTIONS;
@@ -2868,12 +3762,25 @@ function CaptionsPanel({
           options={[["bottom", "Bottom"], ["top", "Top"]]}
           onChange={(position) => setStyle({ position })}
         />
-        <Choice
-          label="Size"
-          value={cfg.style.size}
-          options={[[0.045, "Small"], [0.055, "Medium"], [0.07, "Large"]]}
-          onChange={(size) => setStyle({ size })}
-        />
+        {/* 0.08 is the default and 0.2 what clips made for social use, clear of the apps' own buttons. */}
+        <div className="text-fine text-muted">
+          <div className="mb-1">Distance from edge</div>
+          <Choice
+            label="Distance from edge"
+            value={cfg.style.margin}
+            options={[[0.03, "XS"], [0.08, "S"], [0.14, "M"], [0.2, "L"]]}
+            onChange={(margin) => setStyle({ margin })}
+          />
+        </div>
+        <div className="text-fine text-muted">
+          <div className="mb-1">Size</div>
+          <Choice
+            label="Size"
+            value={cfg.style.size}
+            options={[[0.035, "XS"], [0.045, "S"], [0.055, "M"], [0.07, "L"]]}
+            onChange={(size) => setStyle({ size })}
+          />
+        </div>
         <Choice
           label="Line length"
           value={cfg.style.maxChars}
@@ -2911,15 +3818,108 @@ function CaptionsPanel({
                 <li key={a.id} className="text-fine">
                   <div className="truncate text-foreground">{a.name}</div>
                   <div className={state === "ready" ? "text-success" : "text-faint"}>{TRANSCRIPT_LABEL[state]}</div>
+                  {state === "ready" && (
+                    <a
+                      href={`/api/assets/${a.id}/transcript/text?lang=${cfg.lang}`}
+                      download
+                      className="inline-flex items-center gap-1 text-link underline decoration-border underline-offset-2"
+                    >
+                      <Download className="w-3 h-3" /> Download transcript
+                    </a>
+                  )}
                 </li>
               );
             })}
           </ul>
         )}
       </div>
+
+      <CaptionWords lang={cfg.lang} segments={segments} transcripts={transcripts} setTranscript={setTranscript} seek={seek} />
     </div>
   );
 }
+
+/**
+ * What the captions say, cue by cue, for the speech on the timeline. A cue is
+ * corrected in the clip's transcript, so the fix shows in every video cut
+ * from that clip.
+ */
+function CaptionWords({
+  lang,
+  segments,
+  transcripts,
+  setTranscript,
+  seek,
+}: {
+  lang: string;
+  segments: Segment[];
+  transcripts: Map<string, TranscriptState>;
+  setTranscript: (src: string, vtt: string) => void;
+  seek: (t: number) => void;
+}) {
+  const [error, setError] = useState("");
+  const rows = segments.flatMap((sg) => {
+    if (sg.el.type !== "video" || !sg.el.src.startsWith("asset:")) return [];
+    const src = sg.el.src;
+    const from = (sg.el as MainVideo).trimStart ?? 0;
+    const cues = transcripts.get(src)?.cues ?? [];
+    return cues
+      .filter((cue) => cue.end > from && cue.start < from + sg.dur)
+      .map((cue) => ({ src, cue, at: sg.start + Math.max(0, cue.start - from) }));
+  });
+  if (rows.length === 0) return null;
+
+  const save = async (src: string, cue: Cue, text: string) => {
+    const next = text.replace(/\s+/g, " ").trim();
+    if (!next || next === cue.text) return;
+    setError("");
+    try {
+      const r = await api.send<{ vtt: string }>("PUT", `/api/assets/${src.slice(6)}/transcript/cues`, { lang, start: cue.start, text: next });
+      setTranscript(src, r.vtt);
+    } catch (e) {
+      setError(`That correction was not saved: ${(e as Error).message}`);
+    }
+  };
+
+  return (
+    <div>
+      <Zone>Words</Zone>
+      <p className="text-fine text-faint mb-2">Fix a misheard word or a name's spelling. It changes in every video cut from that clip.</p>
+      {error && <p className="text-fine text-danger mb-2" role="alert">{error}</p>}
+      <ul className="space-y-2">
+        {rows.map(({ src, cue, at }, n) => (
+          <li key={`${src}-${cue.start}-${n}`}>
+            <button onClick={() => seek(at)} className="text-fine text-muted hover:text-foreground tabular-nums" aria-label={`Go to ${fmtTime(at)}`}>
+              {fmtTime(at)}
+            </button>
+            <textarea
+              // Remounts with the saved text, so a correction the server tidied shows as kept.
+              key={cue.text}
+              defaultValue={cue.text}
+              rows={2}
+              maxLength={500}
+              aria-label={`Caption at ${fmtTime(at)}`}
+              className="field w-full h-auto px-2 py-1.5 text-fine resize-none"
+              onBlur={(e) => void save(src, cue, e.target.value)}
+            />
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+interface DriveImportJob {
+  id: string; file_id: string; name: string;
+  state: "queued" | "uploading" | "processing" | "ready" | "failed" | "cancelling" | "cancelled";
+  received: number; size: number; asset_id: string | null;
+  error: { code: string; message: string } | null;
+}
+const IMPORT_LABEL: Record<DriveImportJob["state"], string> = {
+  queued: "Queued", uploading: "Importing", processing: "Processing video", ready: "In your library",
+  failed: "Import failed", cancelling: "Cancelling", cancelled: "Cancelled",
+};
+const importActive = (j: DriveImportJob) => ["queued", "uploading", "processing", "cancelling"].includes(j.state);
 
 /** Search the org's Google Drive and copy picked files into the library. */
 function DriveDialog({
@@ -2942,6 +3942,32 @@ function DriveDialog({
   const [picked, setPicked] = useState<DriveFile | null>(null);
   const [importing, setImporting] = useState<string | null>(null);
   const [imported, setImported] = useState<Set<string>>(new Set());
+  const [imports, setImports] = useState<DriveImportJob[]>([]);
+  const delivered = useRef(new Set<string>());
+  const onAsset = useRef(onImported);
+  onAsset.current = onImported;
+  const refreshImports = useCallback(async () => {
+    const r = await api.get<{ imports: DriveImportJob[] }>("/api/drive/imports");
+    setImports(r.imports);
+    const ready = r.imports.filter((j) => j.state === "ready" && j.asset_id && !delivered.current.has(j.id));
+    if (ready.length) {
+      const assets = await api.get<Asset[]>("/api/assets");
+      for (const j of ready) {
+        const asset = assets.find((a) => a.id === j.asset_id);
+        if (asset) { onAsset.current(asset); delivered.current.add(j.id); setImported((cur) => new Set(cur).add(j.file_id)); }
+      }
+    }
+  }, []);
+  useEffect(() => {
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      try { await refreshImports(); } catch { /* a transient poll failure does not stop the import */ }
+      if (!stopped) timer = setTimeout(poll, 5000);
+    };
+    void poll();
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [refreshImports]);
   const [savingFolder, setSavingFolder] = useState(false);
   const [err, setErr] = useState("");
 
@@ -3020,17 +4046,29 @@ function DriveDialog({
     setImporting(f.id);
     setErr("");
     try {
-      const asset = await api.send<Asset>("POST", "/api/drive/import", {
+      const result = await api.send<Asset | { import: DriveImportJob }>("POST", "/api/drive/import", {
         fileId: f.id,
         ...(f.duration ? { duration: f.duration } : {}),
       });
-      onImported(asset);
-      setImported((cur) => new Set(cur).add(f.id));
+      if ("import" in result) {
+        setImports((cur) => [result.import, ...cur.filter((j) => j.id !== result.import.id)]);
+      } else {
+        onImported(result);
+        setImported((cur) => new Set(cur).add(f.id));
+      }
     } catch (e) {
       setErr(`${f.name}: ${String((e as Error).message)}`);
     } finally {
       setImporting(null);
     }
+  };
+
+  const actOnImport = async (job: DriveImportJob, action: "cancel" | "retry") => {
+    setErr("");
+    try {
+      await api.send("POST", `/api/drive/imports/${job.id}/${action}`);
+      await refreshImports();
+    } catch (e) { setErr(String((e as Error).message)); }
   };
 
   const kindIcon = (t: string) =>
@@ -3040,11 +4078,6 @@ function DriveDialog({
   const atLimitRoot = trail.length === 1;
   const atRoot = !limited && here?.id === "root";
   const canLimitHere = !atLimitRoot && here?.id !== "sharedWithMe";
-  // A deep path keeps its start and its end; the middle collapses.
-  const crumbs: ({ folder: DriveFolder; at: number } | "gap")[] =
-    trail.length > 3
-      ? [{ folder: trail[0], at: 0 }, "gap", ...trail.slice(-2).map((f, i) => ({ folder: f, at: trail.length - 2 + i }))]
-      : trail.map((f, i) => ({ folder: f, at: i }));
 
   return (
     <Dialog
@@ -3066,28 +4099,34 @@ function DriveDialog({
         </p>
       ) : (
         <div className="mt-4">
+          {imports.length > 0 && (
+            <section aria-label="Drive imports" className="mb-3 space-y-2">
+              <p className="text-fine text-muted">Imports continue when you close this window.</p>
+              {imports.filter((j) => j.state !== "cancelled").slice(0, 8).map((job) => (
+                <div key={job.id} className="rounded-sm bg-surface-sunken p-2 space-y-1">
+                  <div className="flex items-start gap-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="text-fine break-words">{job.name}</div>
+                      <div className={job.state === "failed" ? "text-fine text-danger" : "text-fine text-muted"}>
+                        {IMPORT_LABEL[job.state]}{job.state === "uploading" ? ` · ${fmtBytes(job.received)} of ${fmtBytes(job.size)}` : ""}
+                      </div>
+                    </div>
+                    {importActive(job) && job.state !== "cancelling" && (
+                      <button className={btnGhost} onClick={() => actOnImport(job, "cancel")} aria-label={`Cancel import of ${job.name}`}>Cancel</button>
+                    )}
+                    {job.state === "failed" && (
+                      <button className={btnGhost} onClick={() => actOnImport(job, "retry")} aria-label={`Retry import of ${job.name}`}>Retry</button>
+                    )}
+                  </div>
+                  {job.state === "uploading" && <progress className="w-full h-1" value={job.received} max={job.size} aria-label={`Import progress for ${job.name}`} />}
+                  {job.error && <p className="text-fine text-danger break-words">{job.error.message}</p>}
+                </div>
+              ))}
+            </section>
+          )}
           {/* Where you are, and the org's one folder rule. */}
           <div className="flex items-center gap-2 mb-2 min-h-7">
-            <nav className="flex items-center gap-1 min-w-0 flex-1 text-fine text-muted">
-              {crumbs.map((c, i) =>
-                c === "gap" ? (
-                  <span key="gap" className="flex items-center gap-1 shrink-0 text-faint">
-                    <ChevronRight className="w-3 h-3" />…
-                  </span>
-                ) : (
-                  <span key={c.folder.id} className="flex items-center gap-1 min-w-0">
-                    {i > 0 && <ChevronRight className="w-3 h-3 shrink-0 text-faint" />}
-                    <button
-                      onClick={() => goTo(c.at)}
-                      disabled={c.at === trail.length - 1}
-                      className="truncate hover:text-foreground disabled:text-foreground disabled:hover:text-foreground"
-                    >
-                      {c.folder.name}
-                    </button>
-                  </span>
-                ),
-              )}
-            </nav>
+            <DriveCrumbs trail={trail} onGo={goTo} />
             {limited && atLimitRoot ? (
               <button onClick={() => setLimit(null)} disabled={savingFolder} className={`${btnGhost} shrink-0`}>
                 Show all of Drive
@@ -3213,7 +4252,7 @@ function DriveDialog({
                   ) : (
                     <button
                       onClick={() => importFile(picked)}
-                      disabled={importing !== null}
+                      disabled={importing !== null || imports.some((j) => j.file_id === picked.id && importActive(j))}
                       className={`${btnPrimary} ${stretch}`}
                     >
                       {importing === picked.id ? <Loader2 className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />}
@@ -3221,7 +4260,7 @@ function DriveDialog({
                     </button>
                   )}
                   {importing === picked.id && (
-                    <div className="text-fine text-muted">Copying from Drive, this takes a moment for long videos…</div>
+                    <div className="text-fine text-muted">Starting the import…</div>
                   )}
                 </div>
               </>
@@ -3250,6 +4289,7 @@ function Player({
   captions,
   playing,
   resolveAsset,
+  aim360,
   sel,
   setSel,
   update,
@@ -3270,6 +4310,8 @@ function Player({
   captions: { lines: CaptionLine[]; style: CaptionStyle } | null;
   playing: boolean;
   resolveAsset: (src: string) => Asset | undefined;
+  /** How a clip of a 360 preview is aimed, drawn flat; null for any other clip (render360.tsx). */
+  aim360: (el: { type: string; src: string; view360?: View; render360?: { id: string }; path360?: PathPoint[] }) => Aim | null;
   sel: Sel;
   setSel: (s: Sel) => void;
   /** `coalesce` folds this edit into the previous undo step (one drag, one step). */
@@ -3345,6 +4387,8 @@ function Player({
   /** A clip's sound in a transition, on acrossfade's curve; 1 otherwise. */
   const crossGain = (seg: Seg) => (blend && seg === blend.from ? blend.look.gains[0] : blend && seg === blend.to ? blend.look.gains[1] : 1);
   const filterId = useId().replace(/:/g, "");
+  // An element id can be any string; a url(#…) reference cannot.
+  const adjustId = (elementId: string) => `${filterId}-adj-${elementId.replace(/[^\w-]/g, "_")}`;
   /** An overlay's opacity right now: its own times its fades. */
   const overlayOpacity = (el: { startTime: number; duration: number; opacity?: number; fadeIn?: number; fadeOut?: number }) =>
     (el.opacity ?? 1) * fadeGain(el, heardFor(el.startTime, el.duration, cutLength), playhead - el.startTime);
@@ -3352,7 +4396,7 @@ function Player({
   // A cropped clip is placed from its source's own size (shared/crop.ts).
   const cropped: Asset[] = [];
   for (const el of [...edl.main.elements, ...(edl.overlays ?? []).flatMap((t) => t.elements)]) {
-    const a = el.type !== "text" && el.crop ? resolveAsset(el.src) : undefined;
+    const a = el.type !== "text" && (el.crop || ("split" in el && el.split)) ? resolveAsset(el.src) : undefined;
     if (a) cropped.push(a);
   }
   const shapes = useShapes(cropped);
@@ -3382,7 +4426,13 @@ function Player({
       // A paused or starved element is not a clock: let the wall clock carry
       // on rather than freezing the playhead while the buffer fills.
       if (!v || v.paused || v.readyState < 2) return null;
-      return seg.start + (v.currentTime - (seg.el.trimStart ?? 0));
+      // Never before the clip's own start. The clip coming in can sit a little
+      // short of its trim at the cut (a transition's incoming side is only
+      // nudged into step, and a browser may report a frame early for a trim
+      // that falls between frames). Read as is, that put the playhead back on
+      // the previous clip, which played on past the cut and handed back, and
+      // the preview bounced between the two clips at that one cut.
+      return Math.max(seg.start, seg.start + (v.currentTime - (seg.el.trimStart ?? 0)));
     };
     return () => {
       mediaClock.current = null;
@@ -3406,7 +4456,7 @@ function Player({
   const dueRef = useRef<() => HTMLMediaElement[]>(() => []);
   dueRef.current = () => {
     const out: (HTMLMediaElement | undefined)[] = [];
-    for (const seg of segments) if (seg.el.type === "video" && live(seg)) out.push(videoRefs.current.get(seg.el.id));
+    for (const seg of segments) if (seg.el.type === "video" && live(seg)) { out.push(videoRefs.current.get(seg.el.id)); if(seg.el.split) out.push(videoRefs.current.get(`${seg.el.id}:bottom`)); }
     for (const track of edl.overlays ?? []) {
       if (track.hidden) continue;
       for (const el of track.elements) {
@@ -3436,7 +4486,8 @@ function Player({
     // Waiting for media to load, everything holds where it is, together.
     const going = playing && !waiting;
     for (const seg of segments) {
-      const v = videoRefs.current.get(seg.el.id);
+      for (const view of seg.el.type === "video" && seg.el.split ? [seg.el.id, `${seg.el.id}:bottom`] : [seg.el.id]) {
+      const v = videoRefs.current.get(view);
       if (!v || seg.el.type !== "video") continue;
       if (live(seg)) {
         // In a transition a clip plays past its trims. Where its source has
@@ -3449,7 +4500,7 @@ function Player({
         // Playing, the video leads and needs no correction; only a real jump
         // (a scrub, or a cut to another clip) is worth a seek, because each
         // one empties the buffer. Paused, follow the playhead closely.
-        if (seg === active) {
+        if (seg === active && view === seg.el.id) {
           // The clip the clock follows needs no correction while it plays.
           const jumped = Math.abs(v.currentTime - wanted) > (going && !hold ? 0.75 : 0.05);
           if (jumped && !v.seeking) v.currentTime = wanted;
@@ -3457,7 +4508,7 @@ function Player({
           follow(v, wanted, going && !hold);
         }
         v.volume = Math.min(1, Math.min(1, seg.el.volume ?? 1) * fadeGain(seg.el, seg.dur, t - seg.start) * crossGain(seg));
-        v.muted = seg.el.sourceAudio === false;
+        v.muted = view !== seg.el.id || seg.el.sourceAudio === false;
         if (going && !hold && v.paused) v.play().catch(() => {});
         if ((!going || hold) && !v.paused) v.pause();
       } else {
@@ -3470,6 +4521,7 @@ function Player({
         // montage of one-second shots has several cuts inside the look-ahead.
         const first = Math.max(0, (seg.el.trimStart ?? 0) - seg.before);
         if (seg.start > t && !v.seeking && Math.abs(v.currentTime - first) > 0.05) v.currentTime = first;
+      }
       }
     }
     // Cutaways and other video laid over the cut: they play, in step, as in
@@ -3550,7 +4602,7 @@ function Player({
   // editor; pressing on a filled clip and dragging also reframes it, in the
   // same gesture. Titles stop the event themselves, so they keep their drag.
   const onScreen = active && active.dur > 0 ? active.el : undefined;
-  const reframable = onScreen?.fit === "cover";
+  const reframable = onScreen?.fit === "cover" && !("split" in onScreen && onScreen.split);
 
   const stagePointerDown = (e: React.PointerEvent) => {
     if (!onScreen) return setSel(null);
@@ -3560,8 +4612,10 @@ function Player({
     if (!reframable) return;
 
     const media = stageRef.current?.querySelector(`[data-clip="${CSS.escape(onScreen.id)}"]`);
-    const natural =
-      media instanceof HTMLVideoElement
+    // A 360 clip is reframed in its flat view, the shape its render will have.
+    const natural = aim360(onScreen)
+      ? renderShape(edl.output)
+      : media instanceof HTMLVideoElement
         ? { width: media.videoWidth, height: media.videoHeight }
         : media instanceof HTMLImageElement
           ? { width: media.naturalWidth, height: media.naturalHeight }
@@ -3627,20 +4681,10 @@ function Player({
             const gain = visible ? fadeGain(seg.el, seg.dur, playhead - seg.start) : 1;
             const fit = seg.el.fit ?? "contain";
             const at = fit === "cover" ? (seg.el.anchor ?? CENTRE) : CENTRE;
-            const shape = seg.el.crop ? shapeFor(a) : undefined;
-            // A cropped clip: the box is the kept part, placed as the export
-            // places it, and the whole source is drawn inside it and clipped.
-            const place = shape ? placeClip(shape, seg.el.crop, edl.output, fit, seg.el.anchor) : undefined;
-            const common = {
-              className: place ? "absolute max-w-none" : "absolute inset-0 w-full h-full",
-              style: (place
-                ? { ...pct(place.source), objectFit: "fill" }
-                : // object-position is the export's crop offset, so both frame it alike.
-                  { objectFit: fit, objectPosition: `${at.x * 100}% ${at.y * 100}%` }) as React.CSSProperties,
-              "data-clip": seg.el.id,
-              onLoadedMetadata: noteSize(a.id),
-              onLoad: noteSize(a.id),
-            };
+            // A 360 clip not playing from a render yet is drawn flat, in the shape its render will have.
+            const aim = aim360(seg.el);
+            const shape = aim ? renderShape(edl.output) : shapeFor(a);
+            const views = seg.el.type === "video" && seg.el.split ? [seg.el.split.top, seg.el.split.bottom] : [seg.el.crop];
             return (
               <div
                 key={seg.el.id}
@@ -3655,35 +4699,33 @@ function Player({
                   filter: effect,
                 }}
               >
-              {/* The same wrapper either way, so cropping never reloads the video. */}
-              <div className={`absolute ${place ? "overflow-hidden" : "inset-0"}`} style={place ? pct(place.box) : undefined}>
-                {seg.el.type === "video" ? (
-                  a.media_uid ? (
-                    <MediaVideo
-                      key={seg.el.id}
-                      asset={a}
-                      elementRef={keep(videoRefs.current, seg.el.id)}
-                      startAt={Math.max(0, (seg.el.trimStart ?? 0) - seg.before)}
-                      // Its first frame, on screen before the stream has one.
-                      poster={frameUrl(a, seg.el.trimStart ?? 0)}
-                      preload="auto"
-                      playsInline
-                      {...common}
-                    />
-                  ) : (
-                    <video
-                      key={seg.el.id}
-                      ref={keep(videoRefs.current, seg.el.id)}
-                      src={assetUrl(a)}
-                      preload="auto"
-                      playsInline
-                      {...common}
-                    />
-                  )
-                ) : (
-                  <img key={seg.el.id} src={assetUrl(a)} {...common} />
-                )}
-              </div>
+              {seg.el.adjust && <AdjustFilter id={adjustId(seg.el.id)} adjust={seg.el.adjust} />}
+              {/* Its colour is adjusted, never the bars around it: both views of a stacked clip. */}
+              {views.map((crop, view) => {
+                const topHeight = 2 * Math.floor(edl.output.height / 4);
+                const height = views.length === 2 ? (view ? edl.output.height-topHeight : topHeight) : edl.output.height;
+                const localFit = views.length === 2 ? "cover" : fit;
+                const place = shape ? placeClip(shape,crop,{width:edl.output.width,height},localFit,views.length===2?undefined:seg.el.anchor) : undefined;
+                const key = view ? `${seg.el.id}:bottom` : seg.el.id;
+                const common = {
+                  className: place ? "absolute max-w-none" : "absolute inset-0 w-full h-full",
+                  style: (place ? {...pct(place.source),objectFit:"fill"} : {objectFit:localFit,objectPosition:`${at.x*100}% ${at.y*100}%`}) as React.CSSProperties,
+                  "data-clip":seg.el.id,onLoadedMetadata:noteSize(a.id),onLoad:noteSize(a.id),
+                };
+                return <div key={key} className="absolute w-full overflow-hidden" style={{top:view ? `${topHeight/edl.output.height*100}%` : 0,height:`${height/edl.output.height*100}%`}}>
+                  <div className={`absolute ${place ? "overflow-hidden" : "inset-0"}`} style={{ ...(place ? pct(place.box) : {}), filter: adjustUrl(adjustId(seg.el.id), seg.el.adjust) }}>
+                    {seg.el.type === "video" && aim ? (
+                      <>
+                        {/* the clip's video plays here unseen: the player's clock and its sound */}
+                        {a.media_uid
+                          ? <MediaVideo asset={a} drawable elementRef={keep(videoRefs.current,key)} startAt={Math.max(0,(seg.el.trimStart??0)-seg.before)} preload="auto" playsInline {...common} style={{...common.style,opacity:0}}/>
+                          : <video ref={keep(videoRefs.current,key)} src={assetUrl(a)} crossOrigin="anonymous" preload="auto" playsInline {...common} style={{...common.style,opacity:0}}/>}
+                        <FlatView360 media={() => videoRefs.current.get(key) as HTMLVideoElement | undefined} view={aim} still={stillUrl(a.id, seg.el.trimStart ?? 0)} stillAt={seg.el.trimStart ?? 0} shape={renderShape(edl.output)} className={common.className} style={common.style} data-clip={seg.el.id}/>
+                      </>
+                    ) : seg.el.type === "video" ? (a.media_uid ? <MediaVideo asset={a} elementRef={keep(videoRefs.current,key)} startAt={Math.max(0,(seg.el.trimStart??0)-seg.before)} poster={frameUrl(a,seg.el.trimStart??0)} preload="auto" playsInline {...common}/> : <video ref={keep(videoRefs.current,key)} src={assetUrl(a)} preload="auto" playsInline {...common}/>) : <img src={assetUrl(a)} {...common}/>}
+                  </div>
+                </div>;
+              })}
               {/* its fade to black, over the clip and under everything laid on it */}
               {gain < 1 && (
                 // The export's fade colour, whatever the project's background.
@@ -3738,6 +4780,8 @@ function Player({
                     ) : (
                       <video ref={keep(overlayRefs.current, m.id)} src={assetUrl(a)} preload="auto" playsInline muted {...props} />
                     );
+                  const colour = adjustUrl(adjustId(m.id), m.adjust);
+                  const adjustDefs = m.adjust && <AdjustFilter id={adjustId(m.id)} adjust={m.adjust} />;
                   const shape = m.crop ? shapeFor(a) : undefined;
                   if (shape && m.crop) {
                     const kept = croppedShape(shape, m.crop);
@@ -3756,10 +4800,11 @@ function Player({
                           display: show ? undefined : "none",
                         }}
                       >
+                        {adjustDefs}
                         {m.type === "image" ? (
-                          <img src={assetUrl(a)} className="absolute max-w-none pointer-events-none" style={pct(source)} />
+                          <img src={assetUrl(a)} className="absolute max-w-none pointer-events-none" style={{ ...pct(source), filter: colour }} />
                         ) : (
-                          overlayVideo({ className: "absolute max-w-none pointer-events-none", style: { ...pct(source), objectFit: "fill" } })
+                          overlayVideo({ className: "absolute max-w-none pointer-events-none", style: { ...pct(source), objectFit: "fill", filter: colour } })
                         )}
                       </div>
                     );
@@ -3771,10 +4816,11 @@ function Player({
                       className={`absolute cursor-move ${selected ? "outline outline-2 outline-ring" : ""}`}
                       style={{ left: `${m.x * 100}%`, top: `${m.y * 100}%`, width: `${m.width * 100}%`, opacity: overlayOpacity(m), display: show ? undefined : "none" }}
                     >
+                      {adjustDefs}
                       {m.type === "image" ? (
-                        <img src={assetUrl(a)} onLoad={noteSize(a.id)} className="w-full h-auto pointer-events-none" />
+                        <img src={assetUrl(a)} onLoad={noteSize(a.id)} className="w-full h-auto pointer-events-none" style={{ filter: colour }} />
                       ) : (
-                        overlayVideo({ onLoadedMetadata: noteSize(a.id), className: "w-full h-auto pointer-events-none" })
+                        overlayVideo({ onLoadedMetadata: noteSize(a.id), className: "w-full h-auto pointer-events-none", style: { filter: colour } })
                       )}
                     </div>
                   );
@@ -3845,6 +4891,33 @@ function TransitionFilter({ id, blurBox, block, scale }: { id: string; blurBox?:
     </svg>
   );
 }
+
+/**
+ * A clip's colour adjustment as an SVG filter: step 1 one colour matrix,
+ * step 2 the red and blue gains, each clamped, in the encoded RGB the export
+ * works in (sRGB interpolation, not SVG's default linear light).
+ */
+function AdjustFilter({ id, adjust }: { id: string; adjust: Adjust }) {
+  const { matrix, offset, warmth } = adjustSteps(adjust);
+  return (
+    <svg className="absolute w-0 h-0" aria-hidden>
+      <filter id={id} x="0" y="0" width="100%" height="100%" colorInterpolationFilters="sRGB">
+        {matrix && (
+          <feColorMatrix type="matrix" values={matrix.map((row) => `${row.join(" ")} 0 ${offset}`).join(" ") + " 0 0 0 1 0"} />
+        )}
+        {warmth && (
+          <feComponentTransfer>
+            <feFuncR type="linear" slope={warmth[0]} />
+            <feFuncB type="linear" slope={warmth[1]} />
+          </feComponentTransfer>
+        )}
+      </filter>
+    </svg>
+  );
+}
+
+/** The CSS `filter` that draws an element's adjustment, if it has one. */
+const adjustUrl = (id: string, adjust: Adjust | undefined) => (cleanAdjust(adjust) ? `url(#${id})` : undefined);
 
 /** A rectangle in shares of its container, as CSS. */
 const pct = (r: { left: number; top: number; width: number; height: number }): React.CSSProperties => ({
@@ -3921,6 +4994,113 @@ function useShapes(assets: Asset[]): Map<string, Shape> {
   return shapes;
 }
 
+/**
+ * The shapes this cut is delivered in, and the one on screen. Every control
+ * edits the cut as that one sees it. An added format starts with every shot
+ * whole; removing one drops what was framed for it (undo brings it back).
+ */
+function FormatBar({
+  edl,
+  active,
+  onPick,
+  onAdd,
+  onRemove,
+}: {
+  edl: Edl;
+  active: string | null;
+  onPick: (id: string | null) => void;
+  onAdd: (ratio: string) => void;
+  onRemove: (id: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const all: { id: string | null; width: number; height: number }[] = [
+    { id: null, width: edl.output.width, height: edl.output.height },
+    ...(edl.formats ?? []),
+  ];
+  const missing = FORMAT_PRESETS.filter((p) => {
+    const r = parseRatio(p.ratio)!;
+    return !all.some((f) => sameShape(f, { width: r.w, height: r.h }));
+  });
+  const whole = wholeShotClips(edl, active);
+  return (
+    <div className="flex items-center gap-2 px-3 h-11 shrink-0 border-b border-border bg-surface overflow-x-auto">
+      <div role="tablist" aria-label="Formats" className="inline-flex items-center gap-0.5 rounded-full bg-surface-sunken p-0.5 shrink-0">
+        {all.map((f) => {
+          const on = f.id === active;
+          const label = f.id ?? ratioLabel(f.width, f.height);
+          const name = presetFor(f.width, f.height)?.name;
+          return (
+            <div key={label} className={`inline-flex items-center rounded-full ${on ? "bg-surface shadow-raised" : ""}`}>
+              <button
+                role="tab"
+                aria-selected={on}
+                onClick={() => onPick(f.id)}
+                className={`h-7 pl-2.5 ${f.id ? "pr-1" : "pr-3"} inline-flex items-center gap-1.5 text-button ${on ? "text-foreground" : "text-muted hover:text-foreground"}`}
+              >
+                <ShapeGlyph width={f.width} height={f.height} />
+                <span className="tabular-nums">{label}</span>
+                {name && <span className="max-sm:hidden text-faint">{name}</span>}
+              </button>
+              {f.id && (
+                <button
+                  aria-label={`Remove the ${label} version`}
+                  title={`Remove the ${label} version`}
+                  onClick={() => onRemove(f.id!)}
+                  className="grid place-items-center w-6 h-6 mr-0.5 rounded-full text-faint hover:text-foreground hover:bg-surface-sunken"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          );
+        })}
+      </div>
+      {missing.length > 0 && (edl.formats?.length ?? 0) < MAX_FORMATS && (
+        <Popover open={open} onOpenChange={setOpen}>
+          <PopoverTrigger asChild>
+            <button className={`${btnGhost} shrink-0`} title="Deliver the same cut in another shape too">
+              <Plus className="w-4 h-4" /> Format
+            </button>
+          </PopoverTrigger>
+          <PopoverContent>
+            <Command label="Add a format">
+              {missing.map((p) => {
+                const r = parseRatio(p.ratio)!;
+                return (
+                  <CommandItem
+                    key={p.ratio}
+                    value={p.ratio}
+                    onSelect={() => {
+                      setOpen(false);
+                      onAdd(p.ratio);
+                    }}
+                  >
+                    <ShapeGlyph width={r.w} height={r.h} />
+                    <span className="flex-1 min-w-0">
+                      <span className="block truncate">{p.name}</span>
+                      <span className="block truncate text-fine text-faint">{p.hint}</span>
+                    </span>
+                    <span className="text-fine text-muted tabular-nums">{p.ratio}</span>
+                  </CommandItem>
+                );
+              })}
+            </Command>
+          </PopoverContent>
+        </Popover>
+      )}
+      {whole > 0 && (
+        // Gives way to the tabs: it shortens rather than making the bar scroll.
+        <span
+          className="ml-auto pl-2 min-w-0 truncate text-fine text-muted max-md:hidden"
+          title={`${whole === 1 ? "1 shot shows" : `${whole} shots show`} the whole picture in ${active}. Select one to frame it.`}
+        >
+          {whole === 1 ? "1 shot shows" : `${whole} shots show`} the whole picture. Select one to frame it.
+        </span>
+      )}
+    </div>
+  );
+}
+
 /** A shape drawn to scale in a fixed square, so shapes compare at a glance. */
 function ShapeGlyph({ width, height }: Shape) {
   return (
@@ -3987,7 +5167,9 @@ function FormatPicker({
       ? `original ${chosenOriginal.clip.id}`
       : undefined;
 
-  const item = (value: string, shape: Shape, name: string, detail: string) => (
+  // A shape the project already delivers as another format is chosen there, not here.
+  const taken = (shape: Shape) => (edl.formats ?? []).some((f) => sameShape(f, shape));
+  const item = (value: string, shape: Shape, name: string, detail: string) => taken(shape) ? null : (
     <CommandItem key={value} value={value} chosen={value === chosenKey} onSelect={() => choose(shape)}>
       <ShapeGlyph {...shape} />
       <span className="flex-1 min-w-0">
@@ -3999,7 +5181,7 @@ function FormatPicker({
   );
 
   return (
-    <Row label="Format">
+    <Row label={edl.formats?.length ? "Main format" : "Format"}>
       <Popover open={open} onOpenChange={setOpen}>
         <PopoverTrigger asChild>
           <SelectTrigger kind="field">
@@ -4123,15 +5305,18 @@ function ClipFraming({
   asset,
   crop,
   frame,
+  aim,
   onChange,
 }: {
   asset: Asset | undefined;
   crop: Crop | undefined;
   frame: Edl["output"];
+  /** Set for a 360 clip: its picture is the flat view, in its render's shape. */
+  aim?: Aim | null;
   onChange: (anchor: Anchor) => void;
 }) {
   const shapes = useShapes(asset ? [asset] : []);
-  const shape = asset && shapes.get(asset.id);
+  const shape = aim ? renderShape(frame) : asset && shapes.get(asset.id);
   if (!shape) return null;
   const overflow = coverOverflow(croppedShape(shape, crop), frame);
   const sideways = overflow.x > 0.005;
@@ -4208,6 +5393,7 @@ function CropField({
   asset,
   crop,
   frame,
+  aim,
   window,
   startAt,
   hint,
@@ -4216,6 +5402,8 @@ function CropField({
   asset: Asset | undefined;
   crop: Crop | undefined;
   frame: Edl["output"];
+  /** Set for a 360 clip: it is cropped in its flat view, as its render will be. */
+  aim?: Aim | null;
   /** The part of a video the clip plays, in source seconds, for the scrubber. */
   window?: { from: number; to: number };
   /** Where the scrubber starts: the source second under the playhead. */
@@ -4242,6 +5430,7 @@ function CropField({
           asset={asset}
           initial={crop}
           frame={frame}
+          aim={aim}
           window={window}
           startAt={open}
           hint={hint}
@@ -4260,6 +5449,7 @@ function CropDialog({
   asset,
   initial,
   frame,
+  aim,
   window: span,
   startAt,
   hint,
@@ -4269,6 +5459,7 @@ function CropDialog({
   asset: Asset;
   initial: Crop | undefined;
   frame: Edl["output"];
+  aim?: Aim | null;
   window?: { from: number; to: number };
   startAt: number;
   hint: string;
@@ -4278,7 +5469,7 @@ function CropDialog({
   // As in the preview: the decoded frame's size, once the element has it.
   const [decoded, setDecoded] = useState<Shape | null>(null);
   const reported = useShapes([asset]).get(asset.id);
-  const shape = decoded ?? reported;
+  const shape = aim ? renderShape(frame) : (decoded ?? reported);
   const noteSize = (e: React.SyntheticEvent<HTMLVideoElement | HTMLImageElement>) => {
     const m = e.currentTarget;
     const width = m instanceof HTMLVideoElement ? m.videoWidth : m.naturalWidth;
@@ -4341,10 +5532,6 @@ function CropDialog({
   };
 
   const video = isVideoAsset(asset);
-  const media = {
-    className: "absolute inset-0 w-full h-full pointer-events-none",
-    style: { objectFit: "fill" } as React.CSSProperties,
-  };
   const kept = shape && croppedShape(shape, crop);
   // "Video 9:16" already says 9:16: don't offer it twice.
   const isFrameShape = (key: CropRatio) => {
@@ -4402,37 +5589,7 @@ function CropDialog({
           >
             {/* The picture and its dimming are clipped; the handles are not, so a corner on the edge stays whole. */}
             <div className="absolute inset-0 overflow-hidden">
-              {video ? (
-                asset.media_uid ? (
-                  <MediaVideo
-                    asset={asset}
-                    elementRef={(v) => (videoRef.current = v as HTMLVideoElement | null)}
-                    onLoadedMetadata={(e) => {
-                      e.currentTarget.currentTime = t;
-                      noteSize(e);
-                    }}
-                    muted
-                    playsInline
-                    preload="auto"
-                    {...media}
-                  />
-                ) : (
-                  <video
-                    ref={videoRef}
-                    src={assetUrl(asset)}
-                    onLoadedMetadata={(e) => {
-                      e.currentTarget.currentTime = t;
-                      noteSize(e);
-                    }}
-                    muted
-                    playsInline
-                    preload="auto"
-                    {...media}
-                  />
-                )
-              ) : (
-                <img src={assetUrl(asset)} alt="" onLoad={noteSize} {...media} />
-              )}
+              <FrameMedia asset={asset} t={t} videoRef={videoRef} onSize={noteSize} aim={aim} shape={shape} />
               <div
                 className="absolute pointer-events-none"
                 style={{ ...pct({ left: crop.x, top: crop.y, width: crop.width, height: crop.height }), boxShadow: "0 0 0 9999px rgb(0 0 0 / 0.55)" }}
@@ -4487,6 +5644,328 @@ function CropDialog({
           </span>
         )}
       </div>
+    </Dialog>
+  );
+}
+
+/** The source picture a framing dialog draws on: the video, seeked to `t` once it loads, or the still. */
+function FrameMedia({
+  asset,
+  t,
+  videoRef,
+  onSize,
+  aim,
+  shape,
+}: {
+  asset: Asset;
+  t: number;
+  videoRef: React.MutableRefObject<HTMLVideoElement | null>;
+  onSize: (e: React.SyntheticEvent<HTMLVideoElement | HTMLImageElement>) => void;
+  /** Set for a 360 clip: the frame is drawn flat through it, the video under it unseen. */
+  aim?: Aim | null;
+  /** The render's shape, with aim. */
+  shape?: Shape | null;
+}) {
+  const media = {
+    className: "absolute inset-0 w-full h-full pointer-events-none",
+    style: { objectFit: "fill" } as React.CSSProperties,
+  };
+  if (!isVideoAsset(asset)) return <img src={assetUrl(asset)} alt="" onLoad={onSize} {...media} />;
+  const loaded = (e: React.SyntheticEvent<HTMLVideoElement>) => {
+    e.currentTarget.currentTime = t;
+    onSize(e);
+  };
+  if (aim && shape) {
+    const hidden = { ...media, style: { ...media.style, opacity: 0 } };
+    return (
+      <>
+        {asset.media_uid ? (
+          <MediaVideo asset={asset} drawable elementRef={(v) => (videoRef.current = v as HTMLVideoElement | null)} onLoadedMetadata={loaded} muted playsInline preload="auto" {...hidden} />
+        ) : (
+          <video ref={videoRef} src={assetUrl(asset)} crossOrigin="anonymous" onLoadedMetadata={loaded} muted playsInline preload="auto" {...hidden} />
+        )}
+        <FlatView360 media={() => videoRef.current} view={aim} still={stillUrl(asset.id, t)} stillAt={t} shape={shape} className={media.className} />
+      </>
+    );
+  }
+  return asset.media_uid ? (
+    <MediaVideo
+      asset={asset}
+      elementRef={(v) => (videoRef.current = v as HTMLVideoElement | null)}
+      onLoadedMetadata={loaded}
+      muted
+      playsInline
+      preload="auto"
+      {...media}
+    />
+  ) : (
+    <video ref={videoRef} src={assetUrl(asset)} onLoadedMetadata={loaded} muted playsInline preload="auto" {...media} />
+  );
+}
+
+type Stack = { top: Crop; bottom: Crop };
+
+/** How each stacked view is told apart on the source frame and in the result. */
+const VIEW_TONES = [
+  { name: "Top", box: "outline-accent bg-accent/15", tag: "bg-accent" },
+  { name: "Bottom", box: "outline-info-solid bg-info-solid/15", tag: "bg-info-solid" },
+] as const;
+
+/**
+ * Two views of one shot stacked top and bottom: two people seated side by
+ * side or facing each other, one above the other in a tall frame. Off: a
+ * button that starts from the shot's left and right halves.
+ */
+function StackField({
+  asset,
+  split,
+  frame,
+  aim,
+  window,
+  startAt,
+  onChange,
+}: {
+  asset: Asset | undefined;
+  split: Stack | undefined;
+  frame: Edl["output"];
+  /** Set for a 360 clip: both views are parts of its flat view, as its render will be. */
+  aim?: Aim | null;
+  window?: { from: number; to: number };
+  startAt: () => number;
+  onChange: (split: Stack | undefined) => void;
+}) {
+  const reported = useShapes(asset ? [asset] : []).get(asset?.id ?? "");
+  const shape = aim ? renderShape(frame) : reported;
+  const [open, setOpen] = useState<number | null>(null);
+  if (!asset || !isVideoAsset(asset)) return null;
+  if (!split) {
+    return (
+      <Field label="Two people in the shot">
+        <button className={btnSecondary} disabled={!shape} onClick={() => shape && onChange(sideBySide(shape, frame))}>
+          <Rows2 className="w-4 h-4" /> Stack two views
+        </button>
+        <p className="text-fine text-muted mt-1.5">Shows two parts of the shot one above the other, both at the same moment.</p>
+      </Field>
+    );
+  }
+  return (
+    <Field label="Two stacked views">
+      <div className="flex flex-wrap items-center gap-2">
+        <button className={btnSecondary} onClick={() => setOpen(startAt())}>
+          <CropIcon className="w-4 h-4" /> Adjust views
+        </button>
+        <button className={btnGhost} onClick={() => onChange({ top: split.bottom, bottom: split.top })} title="Swap top and bottom">
+          <ArrowUpDown className="w-4 h-4" /> Swap
+        </button>
+        <button className={btnGhost} onClick={() => onChange(undefined)}>
+          One view
+        </button>
+      </div>
+      {open !== null && (
+        <StackDialog
+          asset={asset}
+          initial={split}
+          frame={frame}
+          aim={aim}
+          window={window}
+          startAt={open}
+          onClose={() => setOpen(null)}
+          onApply={(next) => {
+            onChange(next);
+            setOpen(null);
+          }}
+        />
+      )}
+    </Field>
+  );
+}
+
+/**
+ * Both stacked views drawn on the source frame at once, each in its own
+ * colour, so it is clear where the top and the bottom come from. Each box
+ * keeps the shape of its half of the frame: what it holds is exactly what
+ * that half shows.
+ */
+function StackDialog({
+  asset,
+  initial,
+  frame,
+  aim,
+  window: span,
+  startAt,
+  onClose,
+  onApply,
+}: {
+  asset: Asset;
+  initial: Stack;
+  frame: Edl["output"];
+  aim?: Aim | null;
+  window?: { from: number; to: number };
+  startAt: number;
+  onClose: () => void;
+  onApply: (split: Stack) => void;
+}) {
+  const [decoded, setDecoded] = useState<Shape | null>(null);
+  const reported = useShapes([asset]).get(asset.id);
+  const shape = aim ? renderShape(frame) : (decoded ?? reported);
+  const noteSize = (e: React.SyntheticEvent<HTMLVideoElement | HTMLImageElement>) => {
+    const m = e.currentTarget;
+    const width = m instanceof HTMLVideoElement ? m.videoWidth : m.naturalWidth;
+    const height = m instanceof HTMLVideoElement ? m.videoHeight : m.naturalHeight;
+    if (width && height && (decoded?.width !== width || decoded?.height !== height)) setDecoded({ width, height });
+  };
+  const [views, setViews] = useState<[Crop, Crop]>([initial.top, initial.bottom]);
+  const [t, setT] = useState(span ? Math.min(span.to, Math.max(span.from, startAt)) : 0);
+  const boxRef = useRef<HTMLDivElement>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const halves = stackHalves(frame);
+
+  useEffect(() => {
+    const v = videoRef.current;
+    if (v && v.readyState > 0 && Math.abs(v.currentTime - t) > 0.01) v.currentTime = t;
+  }, [t]);
+
+  const set = (k: number, crop: Crop) => setViews((v) => (k ? [v[0], crop] : [crop, v[1]]));
+
+  const drag = (k: number, handle: Handle | "move") => (e: React.PointerEvent) => {
+    if (!shape) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const rect = boxRef.current!.getBoundingClientRect();
+    const from = views[k];
+    const ratio = halves[k].width / halves[k].height;
+    const sx = e.clientX;
+    const sy = e.clientY;
+    const move = (ev: PointerEvent) => {
+      const dx = (ev.clientX - sx) / rect.width;
+      const dy = (ev.clientY - sy) / rect.height;
+      set(k, handle === "move" ? moveCrop(from, dx, dy) : resizeCrop(from, handle, dx, dy, shape, ratio));
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  };
+
+  // Arrow keys move the focused view; Shift moves it further.
+  const onKey = (k: number) => (e: React.KeyboardEvent) => {
+    const step = e.shiftKey ? 0.1 : 0.01;
+    const d = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] }[e.key];
+    if (!d) return;
+    e.preventDefault();
+    set(k, moveCrop(views[k], d[0], d[1]));
+  };
+
+  return (
+    <Dialog
+      title="Two stacked views"
+      icon={<Rows2 className="w-4 h-4 text-muted" />}
+      description="Drag each box over what that half of the frame should show. Both play the same moment, with one sound."
+      size="lg"
+      onClose={onClose}
+      footer={
+        <>
+          <button className={`${btnGhost} mr-auto`} disabled={!shape} onClick={() => shape && setViews(Object.values(sideBySide(shape, frame)) as [Crop, Crop])}>
+            Reset
+          </button>
+          <button className={btnGhost} onClick={() => setViews(([a, b]) => [b, a])}>
+            <ArrowUpDown className="w-4 h-4" /> Swap
+          </button>
+          <button onClick={onClose} className={btnGhost}>
+            Cancel <Kbd>esc</Kbd>
+          </button>
+          <button onClick={() => onApply({ top: views[0], bottom: views[1] })} className={btnPrimary} disabled={!shape} data-autofocus>
+            <Check className="w-4 h-4" /> Done
+          </button>
+        </>
+      }
+    >
+      <div className="mt-4 grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto] items-start">
+        <div className="grid place-items-center rounded-md bg-surface-sunken p-3 min-w-0">
+          {shape ? (
+            <div
+              ref={boxRef}
+              className="relative select-none touch-none"
+              style={{ aspectRatio: `${shape.width} / ${shape.height}`, width: `min(100%, calc(50vh * ${shape.width / shape.height}))` }}
+            >
+              <div className="absolute inset-0 overflow-hidden">
+                <FrameMedia asset={asset} t={t} videoRef={videoRef} onSize={noteSize} aim={aim} shape={shape} />
+              </div>
+              {views.map((c, k) => (
+                <div
+                  key={k}
+                  role="group"
+                  aria-label={`${VIEW_TONES[k].name} view. Arrow keys move it.`}
+                  tabIndex={0}
+                  onKeyDown={onKey(k)}
+                  onPointerDown={drag(k, "move")}
+                  className={`absolute cursor-move outline outline-2 focus-visible:outline-ring ${VIEW_TONES[k].box}`}
+                  style={pct({ left: c.x, top: c.y, width: c.width, height: c.height })}
+                >
+                  <span className={`absolute left-1 top-1 rounded-xs px-1.5 text-fine text-white ${VIEW_TONES[k].tag}`}>{VIEW_TONES[k].name}</span>
+                  {HANDLES.filter(({ h }) => h.length === 2).map(({ h, at, cursor }) => (
+                    <span
+                      key={h}
+                      onPointerDown={drag(k, h)}
+                      className={`absolute ${at} -translate-x-1/2 -translate-y-1/2 grid place-items-center w-6 h-6`}
+                      style={{ cursor }}
+                      aria-hidden
+                    >
+                      <span className="block w-2.5 h-2.5 rounded-xs bg-white shadow-raised" />
+                    </span>
+                  ))}
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="flex items-center gap-2 py-16 text-body-sm text-muted">
+              <Loader2 className="w-4 h-4 animate-spin" /> Loading the picture…
+            </div>
+          )}
+        </div>
+        {shape && (
+          // The result, small: the two views as the frame stacks them.
+          <div
+            className="relative mx-auto overflow-hidden rounded-md shadow-edge bg-black"
+            style={{ aspectRatio: `${frame.width} / ${frame.height}`, width: `min(9rem, calc(50vh * ${frame.width / frame.height}))` }}
+            aria-label="How the frame will look"
+            role="img"
+          >
+            {views.map((c, k) => {
+              const place = placeClip(shape, c, halves[k], "cover");
+              return (
+                <div
+                  key={k}
+                  className="absolute inset-x-0 overflow-hidden"
+                  style={{ top: k ? `${(halves[0].height / frame.height) * 100}%` : 0, height: `${(halves[k].height / frame.height) * 100}%` }}
+                >
+                  <div className="absolute overflow-hidden" style={pct(place.box)}>
+                    {aim ? (
+                      <Still360 assetId={asset.id} t={t} view={aim} portrait={frame.height > frame.width} className="absolute max-w-none" style={pct(place.source)} />
+                    ) : (
+                      <img alt="" src={frameUrl(asset, t)} className="absolute max-w-none" style={pct(place.source)} />
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+      {span && span.to - span.from > 0.05 && (
+        <input
+          type="range"
+          className="mt-2 w-full"
+          aria-label="Frame to look at"
+          min={span.from}
+          max={span.to}
+          step={0.01}
+          value={t}
+          onChange={(e) => setT(Number(e.target.value))}
+        />
+      )}
     </Dialog>
   );
 }
@@ -4567,6 +6046,71 @@ function Fades({
       {row("fadeIn", "Fade in")}
       {row("fadeOut", "Fade out")}
     </>
+  );
+}
+
+const ADJUST_LABELS: Record<AdjustKey, string> = {
+  brightness: "Brightness",
+  contrast: "Contrast",
+  saturation: "Saturation",
+  temperature: "Temperature",
+};
+
+/**
+ * A clip's colour: -100..100 here, -1..1 in the EDL, drawn in the preview as
+ * the export renders it (shared/adjust.ts). Double-click a slider to zero it.
+ * `onApplyAll` gives every clip on the main track the same look: footage from
+ * one camera usually needs one fix throughout.
+ */
+function ColourAdjust({
+  adjust,
+  onChange,
+  onApplyAll,
+}: {
+  adjust?: Adjust;
+  onChange: (a: Adjust | undefined) => void;
+  onApplyAll?: () => void;
+}) {
+  const a = cleanAdjust(adjust);
+  const set = (k: AdjustKey, v: number) => onChange(cleanAdjust({ ...a, [k]: v / 100 }));
+  return (
+    <Field label="Colour">
+      {ADJUST_KEYS.map((k) => {
+        const v = Math.round((a?.[k] ?? 0) * 100);
+        return (
+          <label key={k} className="block mb-1.5">
+            <span className="flex justify-between text-fine text-muted">
+              <span>{ADJUST_LABELS[k]}</span>
+              <span className="tabular-nums">{v > 0 ? `+${v}` : v}</span>
+            </span>
+            <input
+              type="range"
+              className="w-full"
+              min={-100}
+              max={100}
+              step={1}
+              value={v}
+              onChange={(e) => set(k, Number(e.target.value))}
+              onDoubleClick={() => set(k, 0)}
+            />
+          </label>
+        );
+      })}
+      {(a || onApplyAll) && (
+        <div className="flex gap-1 -ml-2">
+          {a && (
+            <button className={btnGhost} onClick={() => onChange(undefined)}>
+              Reset
+            </button>
+          )}
+          {onApplyAll && (
+            <button className={btnGhost} onClick={onApplyAll}>
+              Apply to all clips
+            </button>
+          )}
+        </div>
+      )}
+    </Field>
   );
 }
 
@@ -4735,6 +6279,8 @@ function TransitionPanel({
 function Inspector({
   pane,
   edl,
+  doc,
+  updateDoc,
   sel,
   update,
   srcDur,
@@ -4744,9 +6290,17 @@ function Inspector({
   brief,
   setBrief,
   playheadRef,
+  projectId,
+  renders,
+  gone,
+  is360,
 }: {
   pane: Pane;
+  /** The cut as the format on screen sees it. */
   edl: Edl;
+  /** The document itself: the main format's shape is chosen on it. */
+  doc: Edl;
+  updateDoc: (fn: (d: Edl) => void) => void;
   sel: Sel;
   /** `coalesce` folds this edit into the previous undo step (one drag, one step). */
   update: (fn: (d: Edl) => void, coalesce?: boolean) => void;
@@ -4758,6 +6312,12 @@ function Inspector({
   setBrief: (b: string) => void;
   /** Read when the crop dialog opens, so the inspector need not re-render with the playhead. */
   playheadRef: React.MutableRefObject<number>;
+  /** The project the footage is in: a 360 clip renders from its camera original there. */
+  projectId?: string;
+  /** The renders the cut's 360 clips name (render360.tsx). */
+  renders: Map<string, Render>;
+  gone: (id: string) => boolean;
+  is360: (src: string) => boolean;
 }) {
   const [analyzing, setAnalyzing] = useState(false);
   const [analyzeMsg, setAnalyzeMsg] = useState("");
@@ -4766,7 +6326,7 @@ function Inspector({
     if (!sel)
       return (
         <div className="mt-2">
-          <FormatPicker edl={edl} update={update} resolveAsset={resolveAsset} />
+          <FormatPicker edl={doc} update={updateDoc} resolveAsset={resolveAsset} />
           <ClipsFit edl={edl} update={update} />
           <Row label="Project brief: what is this video for?">
             <textarea
@@ -4819,6 +6379,9 @@ function Inspector({
       const set = (fn: (e: MainElement) => void) => update((d) => fn(d.main.elements[sel.i]));
       const dur = srcDur(el.src);
       const seg = segments.find((x) => x.i === sel.i);
+      // A 360 clip is framed in its flat view, the picture its render will be.
+      const aim =
+        el.type === "video" && is360(el.src) ? withPath(el.view360 ?? (el.render360 && renders.get(el.render360.id)?.view) ?? DEFAULT_VIEW, el.path360) : null;
       const mainCrop = (clip: MainElement) => {
         const from = clip.type === "video" ? (clip.trimStart ?? 0) : 0;
         return (
@@ -4826,6 +6389,7 @@ function Inspector({
             asset={resolveAsset(clip.src)}
             crop={clip.crop}
             frame={edl.output}
+            aim={aim}
             window={clip.type === "video" && seg ? { from, to: from + seg.dur } : undefined}
             // The frame under the playhead when it is on this clip, else the clip's first.
             startAt={() => from + (seg ? Math.min(seg.dur, Math.max(0, playheadRef.current - seg.start)) : 0)}
@@ -4855,27 +6419,94 @@ function Inspector({
           )}
         </>
       );
+      const mainColour = (
+        <ColourAdjust
+          adjust={el.adjust}
+          // One drag, one undo step.
+          onChange={(adj) => update((d) => void (d.main.elements[sel.i].adjust = adj), true)}
+          onApplyAll={
+            edl.main.elements.length > 1
+              ? () => update((d) => d.main.elements.forEach((e) => (e.adjust = cleanAdjust(el.adjust))))
+              : undefined
+          }
+        />
+      );
       return (
         <>
           <Zone>{el.type === "video" ? "Video clip" : "Image"}</Zone>
           {el.type === "video" ? (
             <>
+              {projectId && seg && is360(el.src) && (
+                <Clip360
+                  projectId={projectId}
+                  assetId={el.src.slice("asset:".length)}
+                  clip={el}
+                  dur={seg.dur}
+                  previewDur={dur}
+                  render={el.render360 ? renders.get(el.render360.id) : undefined}
+                  gone={!!el.render360 && gone(el.render360.id)}
+                  frame={edl.output}
+                  // The clip keeps its aim. Rendered, it names its render, and its
+                  // play window is fixed in the form the render is measured against
+                  // (shared/render360.ts).
+                  onAim={({ view: aimed, path, render }) =>
+                    set((x) => {
+                      const v = x as MainVideo;
+                      v.view360 = aimed;
+                      if (path) v.path360 = path;
+                      else delete v.path360;
+                      if (!render) return;
+                      v.render360 = { id: render };
+                      v.trimStart = el.trimStart ?? 0;
+                      v.duration = seg.dur;
+                      delete v.trimEnd;
+                    })
+                  }
+                />
+              )}
               <NumberRow label="Trim start (s)" value={el.trimStart ?? 0} min={0} onChange={(n) => set((e) => ((e as MainVideo).trimStart = Math.max(0, n)))} />
               {el.duration !== undefined ? (
                 <NumberRow label="Play duration (s)" value={el.duration} min={0.1} onChange={(n) => set((e) => ((e as MainVideo).duration = Math.max(0.1, n)))} />
               ) : (
                 <NumberRow label="Trim end (s)" value={el.trimEnd ?? 0} min={0} onChange={(n) => set((e) => ((e as MainVideo).trimEnd = Math.max(0, n)))} />
               )}
-              <ClipFit value={el.fit} onChange={(fit) => set((x) => ((x as MainVideo).fit = fit))} />
-              {el.fit === "cover" && (
-                <ClipFraming
+              {!el.split && (
+                <>
+                  <ClipFit value={el.fit} onChange={(fit) => set((x) => ((x as MainVideo).fit = fit))} />
+                  {el.fit === "cover" && (
+                    <ClipFraming
+                      asset={resolveAsset(el.src)}
+                      crop={el.crop}
+                      frame={edl.output}
+                      aim={aim}
+                      onChange={(anchor) => set((x) => ((x as MainVideo).anchor = anchor))}
+                    />
+                  )}
+                  {mainCrop(el)}
+                </>
+              )}
+              {/* Stacking suits a frame at least as tall as it is wide; one already stacked stays editable anywhere. */}
+              {(el.split || edl.output.height >= edl.output.width) && (
+                <StackField
                   asset={resolveAsset(el.src)}
-                  crop={el.crop}
+                  split={el.split}
                   frame={edl.output}
-                  onChange={(anchor) => set((x) => ((x as MainVideo).anchor = anchor))}
+                  aim={aim}
+                  window={seg ? { from: el.trimStart ?? 0, to: (el.trimStart ?? 0) + seg.dur } : undefined}
+                  startAt={() => (el.trimStart ?? 0) + (seg ? Math.min(seg.dur, Math.max(0, playheadRef.current - seg.start)) : 0)}
+                  onChange={(split) =>
+                    set((x) => {
+                      const v = x as MainVideo;
+                      if (split) v.split = split;
+                      else {
+                        delete v.split;
+                        v.fit = "contain";
+                      }
+                    })
+                  }
                 />
               )}
-              {mainCrop(el)}
+              {mainColour}
               <Row label="Clip audio">
                 <button
                   className={`${inputCls} text-left`}
@@ -4966,6 +6597,7 @@ function Inspector({
                 />
               )}
               {mainCrop(el)}
+              {mainColour}
               {mainFades}
             </>
           )}
@@ -5057,6 +6689,12 @@ function Inspector({
                   else delete m.crop;
                 })
               }
+            />
+          )}
+          {el.type !== "text" && (
+            <ColourAdjust
+              adjust={el.adjust}
+              onChange={(adj) => update((d) => void ((d.overlays![sel.ti].elements[sel.i] as OverlayMedia).adjust = adj), true)}
             />
           )}
           <PositionRow
@@ -5188,6 +6826,214 @@ function PositionRow({
   );
 }
 
+// ── review comments ─────────────────────────────────────────────────────────
+
+/** A comment a viewer left on the share link (server: review_comments). */
+interface ReviewComment {
+  id: string;
+  export_id: number;
+  /** Seconds into the export it was made on; null: about the whole video. */
+  at: number | null;
+  body: string;
+  author: string;
+  resolved_at: string | null;
+  created_at: string;
+  /** When that export read the cut (its request; the render came later). */
+  cut_at: string | null;
+}
+
+interface CommentsList {
+  comments: ReviewComment[];
+  shared_export_id: number | null;
+  project_updated_at: string;
+}
+
+type CommentsState = ReturnType<typeof useComments>;
+
+/** "1:05" or "1:02:05": a comment's moment, as viewers saw it. */
+function fmtClock(t: number): string {
+  const s = Math.floor(t);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = String(s % 60).padStart(2, "0");
+  return h ? `${h}:${String(m).padStart(2, "0")}:${r}` : `${m}:${r}`;
+}
+
+/**
+ * The project's comments: read on open (for the ruler's marks), again each
+ * time the panel is shown, and every minute while it stays shown, so a
+ * reviewer's notes turn up without a reload.
+ */
+function useComments(projectId: string, showing: boolean) {
+  const [data, setData] = useState<CommentsList | null>(null);
+  const [error, setError] = useState("");
+  const load = useCallback(() => {
+    api
+      .get<CommentsList>(`/api/projects/${projectId}/comments`)
+      .then((d) => {
+        setData(d);
+        setError("");
+      })
+      .catch((e) => setError((e as Error).message));
+  }, [projectId]);
+  useEffect(() => {
+    setData(null);
+    load();
+  }, [load]);
+  useEffect(() => {
+    if (!showing) return;
+    load();
+    const t = setInterval(load, 60_000);
+    return () => clearInterval(t);
+  }, [showing, load]);
+
+  const patch = (id: string, fn: (c: ReviewComment) => ReviewComment | null) =>
+    setData((d) =>
+      d && { ...d, comments: d.comments.flatMap((c) => (c.id === id ? (fn(c) ?? []) : [c])) },
+    );
+  const resolve = async (c: ReviewComment, resolved: boolean) => {
+    const before = c.resolved_at;
+    patch(c.id, (x) => ({ ...x, resolved_at: resolved ? new Date().toISOString() : null }));
+    try {
+      await api.send("PATCH", `/api/projects/${projectId}/comments/${c.id}`, { resolved });
+    } catch (e) {
+      patch(c.id, (x) => ({ ...x, resolved_at: before }));
+      setError((e as Error).message);
+    }
+  };
+  const remove = async (c: ReviewComment) => {
+    try {
+      await api.send("DELETE", `/api/projects/${projectId}/comments/${c.id}`);
+      patch(c.id, () => null);
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+  const open = data?.comments.filter((c) => !c.resolved_at).length ?? 0;
+  return { data, error, open, load, resolve, remove };
+}
+
+function CommentsPanel({ comments, onShow }: { comments: CommentsState; onShow: (c: ReviewComment) => void }) {
+  const [view, setView] = useState<"open" | "resolved">("open");
+  const [deleting, setDeleting] = useState<ReviewComment | null>(null);
+  const { data } = comments;
+  if (!data) {
+    return comments.error ? (
+      <div className="text-fine text-danger">{comments.error}</div>
+    ) : (
+      <Loader2 className="w-4 h-4 animate-spin text-muted" />
+    );
+  }
+  const all = data.comments;
+  const resolved = all.filter((c) => c.resolved_at);
+  const shown = (view === "open" ? all.filter((c) => !c.resolved_at) : resolved)
+    .slice()
+    // By moment in the video, the whole-video ones last; newest export first.
+    .sort((a, b) => b.export_id - a.export_id || (a.at ?? Infinity) - (b.at ?? Infinity) || a.created_at.localeCompare(b.created_at));
+  // A comment's time is in the export it was made on. Once the cut has
+  // changed since, the same moment may sit elsewhere on the timeline.
+  const shared = all.find((c) => c.export_id === data.shared_export_id);
+  const editedSince = !!shared?.cut_at && data.project_updated_at > shared.cut_at;
+
+  if (all.length === 0) {
+    return (
+      <div className="space-y-2">
+        <p className="text-body-sm">No comments yet.</p>
+        <p className="text-fine text-faint">
+          Share the video and turn on “Viewers can comment”. People you send the link to can then leave notes at a
+          moment in the video, and they show up here and on the timeline.
+        </p>
+      </div>
+    );
+  }
+  return (
+    <div className="space-y-3">
+      <div className="grid grid-cols-2 gap-0.5 p-0.5 rounded-sm bg-surface shadow-edge">
+          {(
+            [
+              ["open", `Open ${all.length - resolved.length}`],
+              ["resolved", `Resolved ${resolved.length}`],
+            ] as const
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              onClick={() => setView(key)}
+              aria-pressed={view === key}
+              className={`h-7 rounded-xs text-fine ${view === key ? "bg-surface-sunken text-foreground" : "text-muted hover:text-foreground"}`}
+            >
+              {label}
+            </button>
+          ))}
+      </div>
+      {editedSince && (
+        <p className="text-fine text-faint">
+          You have changed the cut since the shared export, so a comment's moment may have moved on the timeline.
+        </p>
+      )}
+      {comments.error && <div className="text-fine text-danger">{comments.error}</div>}
+      {shown.length === 0 && <p className="text-fine text-muted">{view === "open" ? "All resolved." : "None resolved yet."}</p>}
+      <ul className="space-y-2">
+        {shown.map((c) => (
+          <li key={c.id} className={`${card} p-2 space-y-1`}>
+            <div className="flex items-center gap-1">
+              <span className="text-fine font-medium truncate flex-1" title={c.author}>
+                {c.author}
+              </span>
+              <button
+                onClick={() => comments.resolve(c, !c.resolved_at)}
+                className={btnIcon}
+                title={c.resolved_at ? "Reopen" : "Resolve"}
+                aria-label={c.resolved_at ? `Reopen comment from ${c.author}` : `Resolve comment from ${c.author}`}
+              >
+                {c.resolved_at ? <Undo2 className="w-4 h-4" /> : <Check className="w-4 h-4" />}
+              </button>
+              <button
+                onClick={() => setDeleting(c)}
+                className={btnIcon}
+                title="Delete"
+                aria-label={`Delete comment from ${c.author}`}
+              >
+                <Trash2 className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-body-sm whitespace-pre-wrap break-words">{c.body}</p>
+            <div className="flex items-center gap-1.5 text-fine text-faint">
+              {c.at !== null ? (
+                <button
+                  onClick={() => onShow(c)}
+                  className="h-5 px-1.5 rounded-xs bg-surface-sunken text-foreground tabular-nums hover:bg-border"
+                  title="Go to this moment"
+                  aria-label={`Go to ${fmtClock(c.at)}`}
+                >
+                  {fmtClock(c.at)}
+                </button>
+              ) : (
+                <span>General ·</span>
+              )}
+              <span className="truncate">
+                {fmtWhen(c.created_at)}
+                {c.export_id !== data.shared_export_id ? " · earlier export" : ""}
+              </span>
+            </div>
+          </li>
+        ))}
+      </ul>
+      {deleting && (
+        <ConfirmDialog
+          title={`Delete the comment from ${deleting.author}?`}
+          body="It is removed for everyone, viewers of the link included. To mark it as dealt with, resolve it instead."
+          onConfirm={() => {
+            const c = deleting;
+            setDeleting(null);
+            void comments.remove(c);
+          }}
+          onClose={() => setDeleting(null)}
+        />
+      )}
+    </div>
+  );
+}
+
 // ── share by link ───────────────────────────────────────────────────────────
 
 interface ShareState {
@@ -5197,6 +7043,8 @@ interface ShareState {
   /** On only: when the export viewers see finished, and a newer one if any. */
   exported_at?: string;
   newer_export?: number | null;
+  /** On only: whether viewers can comment. */
+  comments?: boolean;
 }
 
 /** "Oct 1, 14:02" from SQLite's space-separated UTC datetime. */
@@ -5230,11 +7078,11 @@ function ShareControl({ projectId }: { projectId: string }) {
     api.get<ShareState>(`/api/projects/${projectId}/share`).then(setShare).catch(() => {});
   }, [open, projectId]);
 
-  const change = async (method: "PUT" | "DELETE") => {
+  const change = async (method: "PUT" | "DELETE" | "PATCH", body?: { comments: boolean }) => {
     setBusy(true);
     setError("");
     try {
-      setShare(await api.send<ShareState>(method, `/api/projects/${projectId}/share`));
+      setShare(await api.send<ShareState>(method, `/api/projects/${projectId}/share`, body));
       setCopied(false);
       setConfirmOff(false);
     } catch (e) {
@@ -5259,7 +7107,7 @@ function ShareControl({ projectId }: { projectId: string }) {
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
         <button className={btnSecondary} title="Share a link to this video">
-          <Link2 className="w-4 h-4" /> <span className="hidden sm:inline">Share</span>
+          <Share className="w-4 h-4" /> <span className="hidden sm:inline">Share</span>
         </button>
       </PopoverTrigger>
       <PopoverContent align="end" width="w-80">
@@ -5294,6 +7142,22 @@ function ShareControl({ projectId }: { projectId: string }) {
                   {busy && <Loader2 className="w-4 h-4 animate-spin" />} Show the newest export
                 </button>
               ) : null}
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-col">
+                  <span className="text-body-sm">Viewers can comment</span>
+                  <span className="text-fine text-muted">With their name, at a moment in the video. You see them under Review.</span>
+                </div>
+                <button
+                  role="switch"
+                  aria-checked={!!share.comments}
+                  aria-label="Viewers can comment"
+                  disabled={busy}
+                  onClick={() => change("PATCH", { comments: !share.comments })}
+                  className={`relative shrink-0 w-9 h-5 rounded-full transition-colors ${share.comments ? "bg-primary" : "bg-border"}`}
+                >
+                  <span className={`absolute top-0.5 w-4 h-4 rounded-full bg-surface shadow-raised transition-all ${share.comments ? "left-4.5" : "left-0.5"}`} />
+                </button>
+              </div>
               {/* Turning off is final for everyone holding the link (a new one
                   gets a new address), so it asks once, in place. */}
               {confirmOff ? (
@@ -5373,7 +7237,7 @@ function QualityPicker({ value, onChange }: { value: string; onChange: (q: strin
   );
 }
 
-function ExportControls({ projectId, disabled }: { projectId: string; disabled: boolean }) {
+function ExportControls({ projectId, format, disabled }: { projectId: string; format: string | null; disabled: boolean }) {
   const [quality, setQuality] = useState("standard");
   const [busy, setBusy] = useState(false);
   const [last, setLast] = useState<ExportJob | null>(null);
@@ -5386,15 +7250,22 @@ function ExportControls({ projectId, disabled }: { projectId: string; disabled: 
     if (job.status === "completed" && job.output_url) setDone(job);
   }, []);
 
+  // Each format has its own exports: the one on screen is the one shown and exported.
   useEffect(() => {
+    let stale = false;
     api
       .get<ExportJob[]>(`/api/exports?project_id=${projectId}`)
-      .then((j) => {
+      .then((all) => {
+        if (stale) return;
+        const j = all.filter((x) => (x.format ?? null) === format);
         setLast(j[0] ?? null);
         setDone(j.find((x) => x.status === "completed" && x.output_url) ?? null);
       })
       .catch(() => {});
-  }, [projectId]);
+    return () => {
+      stale = true;
+    };
+  }, [projectId, format]);
 
   // The render runs in the background on the edit service, and each read of
   // the job is what moves it on, so keep reading until it settles. This also
@@ -5426,7 +7297,7 @@ function ExportControls({ projectId, disabled }: { projectId: string; disabled: 
       const job = await api.send<ExportJob & { failure?: { detail?: string; path?: string } }>(
         "POST",
         `/api/projects/${projectId}/export`,
-        { quality },
+        { quality, format },
       );
       settle(job);
     } catch (e) {
@@ -5463,6 +7334,8 @@ function ExportControls({ projectId, disabled }: { projectId: string; disabled: 
       <button onClick={run} disabled={busy || !!exporting || disabled} className={btnPrimary}>
         {busy || exporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Film className="w-4 h-4" />}
         {exporting ? "Exporting" : "Export"}
+        {/* Narrower screens see the format in the bar above the preview; the toolbar has no room for it. */}
+        {format && <span className="tabular-nums max-lg:hidden">{format}</span>}
       </button>
     </div>
   );
@@ -5471,15 +7344,25 @@ function ExportControls({ projectId, disabled }: { projectId: string; disabled: 
 // ── timeline ────────────────────────────────────────────────────────────────
 
 const RULER_H = 22;
-const MAIN_H = 40;
+/** The video track's height, set with the slider beside zoom and kept; the other tracks follow it. */
+const TRACK_H = { min: 32, max: 128, initial: 56, key: "openvideo.trackHeight" };
+/** An overlay or audio track's height for a video track `main` pixels high. */
+const rowHeight = (main: number) => Math.round(main * 0.75);
 /** Space between neighbouring clips on the main track, in pixels. */
 const CLIP_GAP = 4;
-const ROW_H = 30;
-const HEAD_W = 96;
+/** The least reach of a highlight edge's snap, and how far past it a trim edge is carried before it lets go, in pixels. */
+const SNAP_PX = 8;
+/** The track names' column: names from 640 px up, an icon and a number on a phone. */
+const HEAD_W = { wide: 96, narrow: 36 };
+/** After a trim, the playhead waits this many seconds before the cut, so play runs straight into it. */
+const LISTEN_BEFORE_CUT = 5;
 
 function TimelinePanel({
   pane,
   edl,
+  played,
+  clip360,
+  aim360,
   segments,
   total,
   playhead,
@@ -5494,9 +7377,17 @@ function TimelinePanel({
   splitAtPlayhead,
   splitAt,
   deleteSelected,
+  commentMarks,
+  onShowComment,
 }: {
   pane: Pane;
   edl: Edl;
+  /** The cut as it plays: a rendered 360 clip from its render, whose frames its strip shows. */
+  played: Edl;
+  /** What each 360 clip is playing or waiting for, by its place on the main track. */
+  clip360: Map<number, string>;
+  /** How a 360 clip not playing from a render is aimed: its strip shows it flat that way. */
+  aim360: (el: { type: string; src: string; view360?: View; render360?: { id: string }; path360?: PathPoint[] }) => Aim | null;
   segments: ReturnType<typeof mainSegments>;
   total: number;
   playhead: number;
@@ -5513,9 +7404,16 @@ function TimelinePanel({
   /** Split the main-track clip under a timeline time (right-click "Split here"). */
   splitAt: (t: number) => void;
   deleteSelected: () => void;
+  /** Open comments with a time, marked on the ruler. */
+  commentMarks: ReviewComment[];
+  onShowComment: (c: ReviewComment) => void;
 }) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const [zoom, setZoom] = useState(40); // px per second
+  const [mainH, setMainH] = useStoredSize(TRACK_H);
+  const wideHead = useMinWidth(640);
+  const headW = wideHead ? HEAD_W.wide : HEAD_W.narrow;
+  const rowH = rowHeight(mainH);
   // The visible width of the track area. The ruler and every row reach at
   // least this far, so a short or empty project does not stop mid-screen.
   const [viewW, setViewW] = useState(0);
@@ -5528,7 +7426,7 @@ function TimelinePanel({
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
-  const width = Math.max(300, (total || 10) * zoom + 60, viewW - HEAD_W);
+  const width = Math.max(300, (total || 10) * zoom + 60, viewW - headW);
   const dragMain = useRef<{ from: number; over: number } | null>(null);
   // Timeline seconds under the last right-click, for "Split here".
   const menuAt = useRef(0);
@@ -5537,14 +7435,19 @@ function TimelinePanel({
   const timeAt = (clientX: number) => {
     const el = scrollRef.current!;
     const rect = el.getBoundingClientRect();
-    return Math.max(0, (clientX - rect.left - HEAD_W + el.scrollLeft) / zoom);
+    return Math.max(0, (clientX - rect.left - headW + el.scrollLeft) / zoom);
   };
 
   const scrub = (e: React.PointerEvent) => {
     setPlaying(false);
     seek(timeAt(e.clientX));
-    const move = (ev: PointerEvent) => seek(timeAt(ev.clientX));
+    const auto = edgeScroll(scrollRef.current!, headW, (x) => seek(timeAt(x)));
+    const move = (ev: PointerEvent) => {
+      seek(timeAt(ev.clientX));
+      auto.move(ev.clientX);
+    };
     const up = () => {
+      auto.stop();
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
     };
@@ -5558,11 +7461,29 @@ function TimelinePanel({
     e.preventDefault();
     setSel({ area: "main", i });
     const startX = e.clientX;
+    const scroller = scrollRef.current!;
+    const scroll0 = scroller.scrollLeft;
     const el = edl.main.elements[i];
     const orig = structuredClone(el);
     const src = el.type === "video" ? srcDur(el.src) : undefined;
-    const move = (ev: PointerEvent) => {
-      const ds = (ev.clientX - startX) / zoom;
+    // The dragged edge, in seconds of the video, snaps to its highlights' ins
+    // and outs and lets go when carried on (shared/highlight-marks.ts).
+    const ranges = el.type === "video" ? (resolveAsset(el.src)?.highlights ?? []) : [];
+    const ov = orig as MainVideo;
+    const edge0 =
+      side === "l"
+        ? (ov.trimStart ?? 0)
+        : ov.duration !== undefined
+          ? (ov.trimStart ?? 0) + ov.duration
+          : (src ?? 0) - (ov.trimEnd ?? 0);
+    const snap = trimSnapper(ranges, edge0, { minZone: SNAP_PX / zoom, maxZone: 2, detent: SNAP_PX / zoom });
+    // Where the trimmed edge now sits on the timeline: the clip's end for the
+    // right handle, its start for the left (where the new in-point now plays).
+    let cut: number | null = null;
+    // Seconds dragged: the pointer's travel plus however far the timeline scrolled under it.
+    const apply = (clientX: number) => {
+      let ds = (clientX - startX + scroller.scrollLeft - scroll0) / zoom;
+      if (ranges.length) ds = snap(edge0 + ds) - edge0;
       update((d) => {
         const t = d.main.elements[i];
         if (t.type === "image") {
@@ -5590,9 +7511,22 @@ function TimelinePanel({
             (t as MainVideo).trimEnd = Math.round(ne * 100) / 100;
           }
         }
+        const seg = mainSegments(d, srcDur)[i];
+        if (seg) cut = side === "r" ? seg.start + seg.dur : seg.start;
       }, true);
     };
+    const auto = edgeScroll(scroller, headW, apply);
+    const move = (ev: PointerEvent) => {
+      apply(ev.clientX);
+      auto.move(ev.clientX);
+    };
     const up = () => {
+      auto.stop();
+      // Ready to hear the new cut: play starts a few seconds before it.
+      if (cut !== null) {
+        setPlaying(false);
+        seek(Math.max(0, cut - LISTEN_BEFORE_CUT));
+      }
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
     };
@@ -5606,20 +7540,28 @@ function TimelinePanel({
     e.preventDefault();
     setSel({ area, ti, i } as Sel);
     const startX = e.clientX;
+    const scroller = scrollRef.current!;
+    const scroll0 = scroller.scrollLeft;
     const get = (d: Edl) => (area === "ovl" ? d.overlays![ti].elements[i] : d.audio![ti].elements[i]);
     const orig = structuredClone(area === "ovl" ? edl.overlays![ti].elements[i] : edl.audio![ti].elements[i]) as {
       startTime: number;
       duration?: number;
     };
-    const move = (ev: PointerEvent) => {
-      const ds = (ev.clientX - startX) / zoom;
+    const apply = (clientX: number) => {
+      const ds = (clientX - startX + scroller.scrollLeft - scroll0) / zoom;
       update((d) => {
         const t = get(d) as { startTime: number; duration?: number };
         if (mode === "move") t.startTime = Math.max(0, Math.round((orig.startTime + ds) * 100) / 100);
         else t.duration = Math.max(0.2, Math.round(((orig.duration ?? 1) + ds) * 100) / 100);
       }, true);
     };
+    const auto = edgeScroll(scroller, headW, apply);
+    const move = (ev: PointerEvent) => {
+      apply(ev.clientX);
+      auto.move(ev.clientX);
+    };
     const up = () => {
+      auto.stop();
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
     };
@@ -5659,6 +7601,20 @@ function TimelinePanel({
           <Trash2 className="w-4 h-4" />
         </button>
         <div className="flex-1" />
+        {/* A phone keeps the default height: the bar has room for one slider. */}
+        <MoveVertical className="hidden sm:block w-3.5 h-3.5 text-muted shrink-0" aria-hidden />
+        <input
+          type="range"
+          min={TRACK_H.min}
+          max={TRACK_H.max}
+          value={mainH}
+          onChange={(e) => setMainH(Number(e.target.value))}
+          onDoubleClick={() => setMainH(TRACK_H.initial)}
+          className="hidden sm:block w-20 accent-foreground"
+          aria-label="Track height"
+          title="Track height"
+        />
+        <MoveHorizontal className="hidden sm:block w-3.5 h-3.5 text-muted shrink-0 ml-2" aria-hidden />
         <input
           type="range"
           min={10}
@@ -5683,21 +7639,34 @@ function TimelinePanel({
           if (t === e.currentTarget || t.dataset.empty !== undefined) setSel(null);
         }}
       >
-        <div style={{ width: width + HEAD_W }} className="relative" data-empty>
+        <div style={{ width: width + headW }} className="relative" data-empty>
           {/* ruler */}
           <div className="sticky top-0 z-20 flex bg-surface" style={{ height: RULER_H }}>
-            <div style={{ width: HEAD_W }} className="shrink-0 border-r border-b border-border bg-surface" />
+            <div style={{ width: headW }} className="shrink-0 border-r border-b border-border bg-surface" />
             <div className="relative flex-1 border-b border-border cursor-ew-resize select-none" onPointerDown={scrub}>
               {ticks.map((t) => (
                 <div key={t} className="absolute top-0 h-full border-l border-border text-fine text-faint pl-1 pt-0.5 tabular-nums" style={{ left: t * zoom }}>
                   {t % 1 === 0 ? fmtTime(t) : ""}
                 </div>
               ))}
+              {commentMarks.map((c) => (
+                <button
+                  key={c.id}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={() => onShowComment(c)}
+                  title={`${c.author}: ${c.body}`}
+                  aria-label={`Comment from ${c.author} at ${fmtClock(c.at ?? 0)}`}
+                  className="group absolute top-0 bottom-0 -ml-2 w-4 flex items-end justify-center pb-px"
+                  style={{ left: (c.at ?? 0) * zoom }}
+                >
+                  <span className="w-2 h-2 rounded-full bg-ring ring-2 ring-surface group-hover:scale-125 transition-transform" />
+                </button>
+              ))}
             </div>
           </div>
 
           {/* main track */}
-          <TrackRow label="Video" height={MAIN_H} group>
+          <TrackRow label="Video" icon={<Film className="w-3.5 h-3.5" />} wide={wideHead} height={mainH} group>
             {segments.map((seg) => {
               const a = resolveAsset(seg.el.src);
               const selected = sel?.area === "main" && sel.i === seg.i;
@@ -5705,6 +7674,15 @@ function TimelinePanel({
               // stays exact. Without it the two halves of a split fused into
               // one strip; each piece should read as its own video.
               const w = Math.max(8, seg.dur * zoom - CLIP_GAP);
+              // The part of its video the clip plays, and whether that is
+              // exactly one of the video's highlights (to a frame).
+              const from = seg.el.type === "video" ? ((seg.el as MainVideo).trimStart ?? 0) : 0;
+              // The frames shown: a rendered 360 clip's come from its render.
+              const shown = played.main.elements[seg.i] ?? seg.el;
+              const stripAsset = shown === seg.el ? a : resolveAsset(shown.src);
+              const stripFrom = shown.type === "video" ? ((shown as MainVideo).trimStart ?? 0) : 0;
+              const marks = seg.el.type === "video" ? (a?.highlights ?? []) : [];
+              const onHighlight = isHighlight(marks, from, from + seg.dur, 1 / edl.output.fps);
               return (
                 <ContextMenu key={seg.el.id}>
                 <ContextMenuTrigger asChild>
@@ -5735,35 +7713,63 @@ function TimelinePanel({
                     e.stopPropagation();
                     setSel({ area: "main", i: seg.i });
                   }}
-                  className={`absolute top-1 bottom-1 rounded-xs overflow-hidden bg-black cursor-grab ${selected ? "ring-2 ring-ring" : "shadow-edge"}`}
+                  className={`absolute top-1 bottom-1 rounded-xs overflow-hidden bg-black cursor-grab ${
+                    selected && !onHighlight ? "ring-2 ring-foreground" : "shadow-edge"
+                  }`}
                   style={{ left: seg.start * zoom, width: w }}
-                  title={a?.name}
+                  title={onHighlight ? `${a?.name}, cut to a highlight` : a?.name}
                 >
-                  {seg.el.type === "video" && a && seg.dur > 0 ? (
-                    a.media_uid ? (
+                  {seg.el.type === "video" && stripAsset && seg.dur > 0 ? (
+                    stripAsset.media_uid ? (
                       <FrameStrip
-                        asset={a}
-                        from={(seg.el as MainVideo).trimStart ?? 0}
-                        to={((seg.el as MainVideo).trimStart ?? 0) + seg.dur}
-                        width={Math.round(w)}
+                        asset={stripAsset}
+                        from={stripFrom}
+                        to={stripFrom + seg.dur}
+                        zoom={zoom}
+                        height={mainH - 8}
+                        end={srcDur(shown.src)}
+                        aim={aim360(shown)}
+                        portrait={edl.output.height > edl.output.width}
                       />
                     ) : (
                       <FilmStrip
-                        url={assetUrl(a)}
-                        from={(seg.el as MainVideo).trimStart ?? 0}
-                        to={((seg.el as MainVideo).trimStart ?? 0) + seg.dur}
+                        url={assetUrl(stripAsset)}
+                        from={stripFrom}
+                        to={stripFrom + seg.dur}
+                        zoom={zoom}
+                        end={srcDur(shown.src)}
                         width={Math.round(w)}
-                        height={MAIN_H - 8}
+                        height={mainH - 8}
                       />
                     )
                   ) : a ? (
                     <img src={assetUrl(a)} className="w-full h-full object-cover" />
                   ) : null}
-                  <FadeRamps fadeIn={seg.el.fadeIn} fadeOut={seg.el.fadeOut} heard={seg.dur} zoom={zoom} height={MAIN_H - 8} />
+                  <FadeRamps fadeIn={seg.el.fadeIn} fadeOut={seg.el.fadeOut} heard={seg.dur} zoom={zoom} height={mainH - 8} />
+                  {/* Cut to a highlight, its mark gives way to a spark at its foot,
+                      and selected, its border is the highlight's blues. */}
+                  {onHighlight ? (
+                    <>
+                      {selected && <span aria-hidden className="highlight-frame pointer-events-none absolute inset-0 z-10 rounded-xs" />}
+                      <span aria-hidden className="highlight-fill pointer-events-none absolute right-1 bottom-1 grid place-items-center w-4 h-4 rounded-full">
+                        <Sparkles className="w-2.5 h-2.5 text-white" />
+                      </span>
+                    </>
+                  ) : (
+                    <HighlightMarks ranges={marks} from={from} to={from + seg.dur} />
+                  )}
                   {/* Clear of the cut's mark, which sits half over a clip's start. */}
                   <div className={`absolute ${seg.i > 0 ? "left-3" : "left-1"} bottom-0.5 text-fine text-on-accent/90 drop-shadow truncate max-w-[90%] tabular-nums`}>
                     {a?.name} · {seg.dur.toFixed(1)}s
                   </div>
+                  {clip360.has(seg.i) && (
+                    <div
+                      role="status"
+                      className={`absolute ${seg.i > 0 ? "left-3" : "left-1"} top-0.5 max-w-[90%] truncate rounded-xs bg-black/60 px-1 text-fine text-on-accent tabular-nums`}
+                    >
+                      {clip360.get(seg.i)}
+                    </div>
+                  )}
                   <div onPointerDown={trimDrag(seg.i, "l")} className="absolute left-0 top-0 bottom-0 w-2 cursor-ew-resize bg-white/0 hover:bg-white/30" />
                   <div onPointerDown={trimDrag(seg.i, "r")} className="absolute right-0 top-0 bottom-0 w-2 cursor-ew-resize bg-white/0 hover:bg-white/30" />
                 </div>
@@ -5812,7 +7818,7 @@ function TimelinePanel({
                     }}
                     className={`absolute z-[6] top-1/2 grid place-items-center w-5 h-5 rounded-xs bg-surface shadow-raised ${
                       t ? "text-foreground" : "text-muted opacity-0 group-hover/track:opacity-100 focus-visible:opacity-100"
-                    } ${chosen ? "ring-2 ring-ring opacity-100" : ""}`}
+                    } ${chosen ? "ring-2 ring-foreground opacity-100" : ""}`}
                     style={{ left: at, transform: "translate(-50%, -50%)" }}
                     title={t ? `${transitionName(t.type)}, ${span.toFixed(1)}s` : "Add transition"}
                     aria-label={t ? `${transitionName(t.type)} between clips ${seg.i} and ${seg.i + 1}` : `Add a transition between clips ${seg.i} and ${seg.i + 1}`}
@@ -5829,7 +7835,10 @@ function TimelinePanel({
             <TrackRow
               key={track.id}
               label={`Overlay ${ti + 1}`}
-              height={ROW_H}
+              icon={<Layers className="w-3 h-3" />}
+              number={ti + 1}
+              wide={wideHead}
+              height={rowH}
               action={
                 <button
                   onClick={() => update((d) => (d.overlays![ti].hidden = !d.overlays![ti].hidden))}
@@ -5847,11 +7856,11 @@ function TimelinePanel({
                     key={el.id}
                     onPointerDown={floatDrag("ovl", ti, i, "move")}
                     className={`absolute top-1 bottom-1 rounded-xs px-1.5 text-fine flex items-center gap-1 truncate cursor-grab ${
-                      selected ? "ring-2 ring-ring" : ""
+                      selected ? "ring-2 ring-foreground" : ""
                     } ${el.type === "text" ? "bg-track-text-tint text-track-text" : "bg-track-image-tint text-track-image"} ${track.hidden ? "opacity-40" : ""}`}
                     style={{ left: el.startTime * zoom, width: Math.max(14, el.duration * zoom) }}
                   >
-                    <FadeRamps fadeIn={el.fadeIn} fadeOut={el.fadeOut} heard={heardFor(el.startTime, el.duration, total)} zoom={zoom} height={ROW_H - 8} />
+                    <FadeRamps fadeIn={el.fadeIn} fadeOut={el.fadeOut} heard={heardFor(el.startTime, el.duration, total)} zoom={zoom} height={rowH - 8} />
                     {/* relative: above the ramps, which are positioned */}
                     {el.type === "text" ? <TypeIcon className="relative w-3 h-3 shrink-0" /> : <ImageIcon className="relative w-3 h-3 shrink-0" />}
                     <span className="relative truncate">{el.type === "text" ? (el as OverlayText).text : resolveAsset((el as OverlayMedia).src)?.name}</span>
@@ -5867,7 +7876,10 @@ function TimelinePanel({
             <TrackRow
               key={track.id}
               label={`Audio ${ti + 1}`}
-              height={ROW_H}
+              icon={<Music className="w-3 h-3" />}
+              number={ti + 1}
+              wide={wideHead}
+              height={rowH}
               action={
                 <button
                   onClick={() => update((d) => (d.audio![ti].muted = !d.audio![ti].muted))}
@@ -5888,13 +7900,14 @@ function TimelinePanel({
                     key={el.id}
                     onPointerDown={floatDrag("aud", ti, i, "move")}
                     className={`absolute top-1 bottom-1 rounded-xs overflow-hidden bg-track-audio cursor-grab ${
-                      selected ? "ring-2 ring-ring" : ""
+                      selected ? "ring-2 ring-foreground" : ""
                     } ${track.muted ? "opacity-40" : ""}`}
                     style={{ left: el.startTime * zoom, width: w }}
                     title={a?.name}
                   >
-                    {a && <Waveform url={assetUrl(a)} width={Math.round(w)} height={ROW_H - 8} />}
-                    <FadeRamps fadeIn={el.fadeIn} fadeOut={el.fadeOut} heard={heardFor(el.startTime, dur, total)} zoom={zoom} height={ROW_H - 8} />
+                    {/* Not for footage on the media service: the waveform reads its whole file, which runs to gigabytes. */}
+                    {a && !a.media_uid && <Waveform url={assetUrl(a)} width={Math.round(w)} height={rowH - 8} />}
+                    <FadeRamps fadeIn={el.fadeIn} fadeOut={el.fadeOut} heard={heardFor(el.startTime, dur, total)} zoom={zoom} height={rowH - 8} />
                     <div onPointerDown={floatDrag("aud", ti, i, "resize")} className="absolute right-0 top-0 bottom-0 w-2 cursor-ew-resize" />
                   </div>
                 );
@@ -5903,7 +7916,7 @@ function TimelinePanel({
           ))}
 
           {/* playhead */}
-          <div className="absolute top-0 bottom-0 z-30 pointer-events-none" style={{ left: HEAD_W + playhead * zoom }}>
+          <div className="absolute top-0 bottom-0 z-30 pointer-events-none" style={{ left: headW + playhead * zoom }}>
             <div className="w-px h-full bg-foreground" />
             <div className="absolute -top-0 -left-[5px] w-[11px] h-3 bg-foreground rounded-b-xs" />
           </div>
@@ -5931,12 +7944,19 @@ function FadeRamps({ fadeIn, fadeOut, heard, zoom, height }: { fadeIn?: number; 
 
 function TrackRow({
   label,
+  icon,
+  number,
+  wide,
   height,
   action,
   group = false,
   children,
 }: {
   label: string;
+  /** On a phone the name gives way to this icon, and the track's number if it has one. */
+  icon: React.ReactNode;
+  number?: number;
+  wide: boolean;
   height: number;
   action?: React.ReactNode;
   /** Lets marks inside show on hover of the whole track (`group-hover/track:`). */
@@ -5945,10 +7965,25 @@ function TrackRow({
 }) {
   return (
     <div className="flex" style={{ height }}>
-      <div style={{ width: HEAD_W }} className="shrink-0 border-r border-b border-border px-2 flex items-center justify-between bg-surface sticky left-0 z-10">
-        <span className="text-fine text-muted truncate">{label}</span>
-        {action}
-      </div>
+      {wide ? (
+        <div style={{ width: HEAD_W.wide }} className="shrink-0 border-r border-b border-border px-2 flex items-center justify-between bg-surface sticky left-0 z-10">
+          <span className="text-fine text-muted truncate">{label}</span>
+          {action}
+        </div>
+      ) : (
+        <div
+          style={{ width: HEAD_W.narrow }}
+          title={label}
+          className="shrink-0 border-r border-b border-border flex flex-col items-center justify-center gap-0.5 bg-surface sticky left-0 z-10 text-muted"
+        >
+          <span className="sr-only">{label}</span>
+          <span aria-hidden className="flex items-center gap-px text-fine tabular-nums">
+            {icon}
+            {number}
+          </span>
+          {action}
+        </div>
+      )}
       <div className={`relative flex-1 border-b border-border bg-surface-sunken/50 ${group ? "group/track" : ""}`} data-empty>
         {children}
       </div>

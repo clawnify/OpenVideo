@@ -1,3 +1,10 @@
+import { reframing, readFraming, requestFraming } from "./reframe";
+import { dropProjectClipRenders, notClipRender, renderedMoments, renders360, sweepClipRenders } from "./render360";
+import { track360 } from "./track360";
+import { isInsta360Preview, notRenderedLine, renderIds, withRenders, withoutAims } from "../shared/render360";
+import type { ClipDeps } from "./clips";
+import { parseVtt, toVtt, transcriptText } from "../shared/transcript";
+import { backfillHighlights, libraryHighlights } from "./library-highlights";
 import { Hono, type Context, type MiddlewareHandler } from "hono";
 import { initDB, query, get, run } from "./db";
 import {
@@ -18,30 +25,44 @@ import {
   mediaState,
   mediaTranscript,
   openMediaUpload,
+  openOriginal,
+  originalPartLinks,
+  finishOriginal,
+  abandonOriginal,
   prepareMedia,
 } from "./media";
 import {
   DRIVE_FILE_ID,
+  DRIVE_NOT_CONNECTED,
   SHARED_WITH_ME,
-  driveCopyForImport,
-  driveCreateFolder,
-  driveDownloadLink,
+  driveActionLink,
+  driveFileLink,
+  driveFilePiece,
+  driveFileSize,
   driveRemove,
   driveFolderName,
   driveStatus,
+  driveImportSource,
   listDriveFiles,
+  walkDriveFolder,
   withinFolder,
 } from "./drive";
-import { parseDriveLink, type FolderVideo } from "./drive-link";
-import { addFolderVideos, bookStep, readFolder, stepFootage, type DriveSource, type StepOutcome } from "./footage";
-import { HIGHLIGHTS_NO_KEY, highlightsPending, stepHighlights, type HighlightKind } from "./highlights";
+import { asVideo, createImport, dropReplaced, listImports, readImport, importView, cancelImport, retryImport, stepImport, ImportError, type ImportRow } from "./drive-imports";
+import { CAMERA_ORIGINAL, isCameraOriginal, parseDriveLink, type FolderVideo } from "./drive-link";
+import { addFolderVideos, bookStep, readFolder, removeCopy, stepFootage, type DriveSource, type FolderVia, type StepOutcome } from "./footage";
+import { HIGHLIGHTS_NO_KEY, MAX_WANTED, highlightsPending, rankingDue, stepHighlights, type HighlightKind } from "./highlights";
+import { fallbackTitle, fillTitles, latestSearch, moveToSearches, searchIn, searchesOf, writeTitle, type Search } from "./searches";
 import { highlightsCsv, highlightsXml, rateOf } from "./nle";
 import { starterEdl, validateEdl, type Edl } from "./edl";
+import { findFormat, renderDoc } from "../shared/formats";
 import { isAbandonedExport, renderKey, renderKeyFor } from "../shared/renders";
-import { instructEdit, type InstructHighlight } from "./instruct";
-import { analyzeAsset, autocutAssets, copyOutput, pollEdit, resolveEdlSources, startEdit, type ExportConfig, type ExportFailure } from "./export";
-import { makeShareToken, notePage, sharePage } from "./share";
 import { etagMatches } from "../shared/sync";
+import { HISTORY_TURNS, QUICK_WATCH_SECONDS, instructEdit, type Assembler, type InstructContext, type InstructHighlight, type InstructTurn, type InstructVideo } from "./instruct";
+import { applyKept, bookJob, createJob, dropProposals, jobView, listJobs, proposalText, recordQuick, revertJob, reviveJobs, runJobStep, unchanged, type AskJobRow, type JobDeps } from "./ask-jobs";
+import { caller, user } from "@clawnify/app";
+import { analyzeAsset, autocutAssets, autocutEdl, copyOutput, pollEdit, resolveEdlSources, startEdit, type ExportConfig, type ExportFailure } from "./export";
+import { makeShareToken, notePage, sharePage } from "./share";
+import { COMMENTS_PER_MINUTE, MAX_PROJECT_COMMENTS, parseComment, type PublicComment } from "./comments";
 
 type Bindings = {
   DB: D1Database;
@@ -64,12 +85,20 @@ const app = new Hono<{ Bindings: Bindings }>();
 const init: MiddlewareHandler<{ Bindings: Bindings }> = async (c, next) => {
   initDB(c.env);
   initUploads(c.env.UPLOADS);
+  // Highlights from before searches existed move into one, once. A failure
+  // is tried again on the next request, and never stops this one.
+  await moveToSearches().catch((err) => console.error("highlight searches move:", String(err)));
   await next();
 };
 app.use("/api/*", init);
 app.use("/s/*", init);
+app.route("/api/highlights", libraryHighlights);
+app.route("/api/reframe", reframing);
+app.route("/", renders360);
+app.route("/", track360);
 
 app.onError((err, c) => {
+  if (err.message.includes("source_unavailable")) return c.json({ error: "source_unavailable", detail: "A video in this edit was removed or is being deleted. Refresh the library before saving." }, 409);
   console.error(err);
   return c.json({ error: err.message || String(err) }, 500);
 });
@@ -87,19 +116,37 @@ interface Asset {
   duration: number | null;
   /** Set when the footage lives on the media service rather than in storage. */
   media_uid: string | null;
+  deleting: number;
+}
+
+/**
+ * A video's highlights as `[in, out]` seconds, read with it: the editor marks
+ * them on the clip's thumbnail and on the timeline. Every highlight found in a
+ * project is published to `library_highlights`, so this one table covers both.
+ */
+const HIGHLIGHT_RANGES = `(SELECT json_group_array(json_array(h.src_in, h.src_out)) FROM library_highlights h
+     WHERE h.asset_id = a.id AND h.deleted_at IS NULL) AS highlights`;
+
+function highlightRanges(json: string | null): [number, number][] {
+  const ranges = (json ? JSON.parse(json) : []) as [number, number][];
+  return ranges.sort((x, y) => x[0] - y[0]);
 }
 
 app.get("/api/assets", async (c) => {
   // Footage a project took from a Drive folder is that project's own: it is
-  // listed only with ?project=<its id>, never in the library at large.
-  const rows = await query<Asset>(
-    `SELECT * FROM assets a
-      WHERE NOT EXISTS (SELECT 1 FROM project_footage f WHERE f.asset_id = a.id AND f.project_id IS NOT ?)
+  // listed only with ?project=<its id>, never in the library at large. A
+  // clip's 360 render is its clip's: listed nowhere (render360.ts).
+  const rows = await query<Asset & { highlights: string | null }>(
+    `SELECT a.*, ${HIGHLIGHT_RANGES} FROM assets a
+      WHERE (NOT EXISTS (SELECT 1 FROM project_footage f WHERE f.asset_id = a.id AND f.source_kind = 'drive' AND f.project_id IS NOT ?)
+         OR EXISTS (SELECT 1 FROM library_highlights h WHERE h.asset_id = a.id AND h.deleted_at IS NULL)
+         OR EXISTS (SELECT 1 FROM edit_projects p, json_tree(p.edl) j WHERE p.id = ? AND j.key = 'src' AND j.value = 'asset:' || a.id))
+        AND ${notClipRender("a")}
       ORDER BY created_at DESC`,
-    [c.req.query("project") ?? null],
+    [c.req.query("project") ?? null, c.req.query("project") ?? null],
   );
   c.executionCtx.waitUntil(sweepUploads(c.env).catch((err) => console.error("upload sweep:", String(err))));
-  return c.json(rows);
+  return c.json(rows.map((r) => ({ ...r, highlights: highlightRanges(r.highlights) })));
 });
 
 app.post("/api/assets", async (c) => {
@@ -177,8 +224,18 @@ const UPLOAD_EXPIRED_HOURS = 7;
  * still working on them.
  */
 async function sweepUploads(env: Bindings): Promise<void> {
+  // Clips' 360 renders no saved cut has named for a day.
+  await sweepClipRenders(env).catch((err) => console.error("clip render sweep:", String(err)));
+  // Files a library video's import again took out, which the media service
+  // didn't delete then (drive-imports.ts promoteInPlace).
+  const replaced = await query<{ id: string; replaced_uid: string }>(
+    "SELECT id, replaced_uid FROM drive_imports WHERE state = 'ready' AND replaced_uid IS NOT NULL LIMIT 5",
+  );
+  for (const r of replaced) await dropReplaced(env, r.id, r.replaced_uid).catch(() => {});
   const stale = await query<MediaUpload>(
-    `SELECT * FROM media_uploads WHERE created_at < datetime('now', ?) ORDER BY created_at LIMIT 5`,
+    `SELECT * FROM media_uploads u WHERE created_at < datetime('now', ?)
+     AND NOT EXISTS (SELECT 1 FROM drive_imports j WHERE j.upload_uid=u.uid)
+     ORDER BY created_at LIMIT 5`,
     [`-${UPLOAD_SETTLE_MINUTES} minutes`],
   );
   for (const up of stale) {
@@ -190,7 +247,8 @@ async function sweepUploads(env: Bindings): Promise<void> {
     if (state.media.state !== "pendingupload") {
       await promoteUpload(up.uid);
     } else if (Date.parse(up.created_at + "Z") < Date.now() - UPLOAD_EXPIRED_HOURS * 3600_000) {
-      await deleteMedia(mediaCfg(env), up.uid);
+      // Not deleted on the service: kept, and tried again on the next sweep.
+      if (!(await deleteMedia(mediaCfg(env), up.uid).then(() => true, () => false))) continue;
       await run("DELETE FROM media_uploads WHERE uid = ?", [up.uid]);
     }
   }
@@ -223,10 +281,72 @@ app.post("/api/assets/uploads", async (c) => {
   return c.json({ uid: opened.id, upload_url: opened.uploadUrl }, 201);
 });
 
+// A video above 1080p uploads in parts to the media service's own storage,
+// which keeps the file as sent (src/server/media.ts). 409 `originals_full`
+// tells the browser to upload it the usual way instead.
+const ORIGINAL_ID = /^(eu|us)-[0-9a-f-]{36}$/;
+
+app.post("/api/assets/originals", async (c) => {
+  type Body = { name?: string; size?: number; width?: number; height?: number };
+  const b = await c.req.json<Body>().catch(() => ({}) as Body);
+  if (!b.name || !b.size || !Number.isInteger(b.size) || b.size <= 0 || !b.width || !b.height) {
+    return c.json({ error: "invalid_request", detail: "name, size, width and height are required" }, 400);
+  }
+  const opened = await openOriginal(mediaCfg(c.env), { size: b.size, width: b.width, height: b.height, name: b.name.slice(0, 200) });
+  if ("failure" in opened) {
+    const e = opened.failure.error;
+    return c.json(opened.failure, e === "media_unavailable" ? 503 : e === "originals_full" ? 409 : 422);
+  }
+  return c.json(opened.upload, 201);
+});
+
+app.post("/api/assets/originals/:oid/parts", async (c) => {
+  const oid = c.req.param("oid");
+  type Body = { upload_id?: string; part_numbers?: number[] };
+  const b = await c.req.json<Body>().catch(() => ({}) as Body);
+  if (!ORIGINAL_ID.test(oid) || !b.upload_id || !Array.isArray(b.part_numbers)) {
+    return c.json({ error: "invalid_request", detail: "upload_id and part_numbers are required" }, 400);
+  }
+  const links = await originalPartLinks(mediaCfg(c.env), oid, b.upload_id, b.part_numbers);
+  return "failure" in links ? c.json(links.failure, 422) : c.json(links);
+});
+
+// Every part is in: the service joins them and the video joins the library.
+app.post("/api/assets/originals/:oid/complete", async (c) => {
+  const oid = c.req.param("oid");
+  type Body = { upload_id?: string; parts?: { part_number: number; etag: string }[]; name?: string; type?: string; size?: number; duration?: number };
+  const b = await c.req.json<Body>().catch(() => ({}) as Body);
+  if (!ORIGINAL_ID.test(oid) || !b.upload_id || !Array.isArray(b.parts) || !b.name || !b.size) {
+    return c.json({ error: "invalid_request", detail: "upload_id, parts, name and size are required" }, 400);
+  }
+  const name = b.name.slice(0, 200);
+  const done = await finishOriginal(mediaCfg(c.env), oid, b.upload_id, b.parts, name);
+  if ("failure" in done) return c.json(done.failure, 422);
+  const duration = typeof b.duration === "number" && Number.isFinite(b.duration) && b.duration > 0 ? b.duration : null;
+  await run("INSERT OR IGNORE INTO media_uploads (uid, name, content_type, size, duration) VALUES (?, ?, ?, ?, ?)", [
+    done.media.id,
+    name,
+    b.type?.startsWith("video/") ? b.type : "video/mp4",
+    b.size,
+    duration,
+  ]);
+  const asset = await promoteUpload(done.media.id);
+  return asset ? c.json(asset, 201) : c.json({ error: "not_found", detail: "the video did not join the library" }, 500);
+});
+
+app.delete("/api/assets/originals/:oid", async (c) => {
+  const oid = c.req.param("oid");
+  const uploadId = c.req.query("upload_id");
+  if (!ORIGINAL_ID.test(oid) || !uploadId) return c.json({ error: "invalid_request", detail: "upload_id is required" }, 400);
+  await abandonOriginal(mediaCfg(c.env), oid, uploadId).catch(() => {});
+  return c.json({ ok: true });
+});
+
 // The bytes are in: the upload joins the library.
 app.post("/api/assets/media", async (c) => {
   const b = await c.req.json<{ uid?: string }>().catch(() => ({}) as { uid?: string });
   if (!b.uid || !MEDIA_UID.test(b.uid)) return c.json({ error: "invalid_request", detail: "uid is required" }, 400);
+  if (await get("SELECT 1 FROM drive_imports WHERE upload_uid=?", [b.uid])) return c.json({ error: "This upload belongs to a Drive import." }, 409);
   const asset = await promoteUpload(b.uid);
   if (!asset) return c.json({ error: "not_found", detail: "no upload with that id was opened here" }, 404);
   return c.json(asset, 201);
@@ -237,10 +357,15 @@ app.post("/api/assets/media", async (c) => {
 // DELETE /api/assets/:id, which checks the projects first.
 app.delete("/api/assets/uploads/:uid", async (c) => {
   const uid = c.req.param("uid");
+  if (await get("SELECT 1 FROM drive_imports WHERE upload_uid=?", [uid])) return c.json({ error: "Cancel this upload from its Drive import." }, 409);
   if (!MEDIA_UID.test(uid) || !(await get<MediaUpload>("SELECT uid FROM media_uploads WHERE uid = ?", [uid]))) {
     return c.json({ error: "not_found", detail: "no open upload with that id" }, 404);
   }
-  await deleteMedia(mediaCfg(c.env), uid);
+  try {
+    await deleteMedia(mediaCfg(c.env), uid);
+  } catch (e) {
+    return c.json({ error: "delete_failed", detail: `the upload could not be deleted from storage, try again: ${(e as Error).message}` }, 502);
+  }
   await run("DELETE FROM media_uploads WHERE uid = ?", [uid]);
   return c.json({ ok: true });
 });
@@ -312,7 +437,23 @@ app.post("/api/drive/import", async (c) => {
     return c.json({ error: `that file is outside ${limit.name}` }, 403);
   }
 
-  const file = await driveDownloadLink(c.env, b.fileId);
+  try {
+    const source = asVideo(await driveImportSource(c.env, b.fileId));
+    if (isCameraOriginal(source.name)) return c.json({ error: "camera_original", detail: CAMERA_ORIGINAL }, 422);
+    if (source.mimeType.startsWith("video/")) {
+      return c.json({ import: await createImport(c.env, new URL(c.req.url).origin, source) }, 202);
+    }
+  } catch (e) {
+    if (e instanceof ImportError) return c.json({ error: e.code, detail: e.message }, e.code === "queue_unavailable" ? 503 : 422);
+    return c.json({ error: "import_unavailable", detail: "Could not start the import. Check your Drive connection and try again." }, 503);
+  }
+
+  // Images and audio keep the existing synchronous import contract.
+  // Through the connection's Drive API. A file over what one answer carries
+  // (250 MB) takes the broker's download action instead: nothing here reads
+  // a library import in pieces.
+  const link = await driveFileLink(c.env, b.fileId);
+  const file = "tooBig" in link ? await driveActionLink(c.env, b.fileId) : link;
 
   // A video goes to the media service: it fetches the link itself, so nothing
   // passes through this app and no size ceiling applies. Stills and sound are
@@ -340,6 +481,36 @@ app.post("/api/drive/import", async (c) => {
   );
   const row = await get<Asset>("SELECT * FROM assets WHERE rowid = ?", [res.lastInsertRowid]);
   return c.json(row, 201);
+});
+
+app.get("/api/drive/imports", async (c) => c.json({ imports: await listImports(c.env, new URL(c.req.url).origin) }));
+app.get("/api/drive/imports/:id", async (c) => {
+  const row = await readImport(c.req.param("id"));
+  return row ? c.json(importView(row)) : c.json({ error: "not_found" }, 404);
+});
+app.post("/api/drive/imports/:id/cancel", async (c) => {
+  const row = await cancelImport(c.env, new URL(c.req.url).origin, c.req.param("id"));
+  return row ? c.json(row) : c.json({ error: "not_found" }, 404);
+});
+app.post("/api/drive/imports/:id/retry", async (c) => {
+  try {
+    const row = await retryImport(c.env, new URL(c.req.url).origin, c.req.param("id"));
+    return row ? c.json(row) : c.json({ error: "not_found" }, 404);
+  } catch (e) {
+    return c.json({ error: e instanceof ImportError ? e.code : "retry_unavailable", detail: e instanceof ImportError ? e.message : "The previous upload is still being cleaned up. Try again shortly." }, 409);
+  }
+});
+// Public only at the perimeter. No transfer or state access without a valid
+// queue signature; the signature covers the whole body and expires in minutes.
+app.post("/api/drive/imports/step", async (c) => {
+  const raw = await c.req.text();
+  if (!(await verifyDelivery(raw, { signature: c.req.header("X-Queue-Signature"), timestamp: c.req.header("X-Queue-Timestamp"), keyId: c.req.header("X-Queue-Key-Id") }))) {
+    return c.json({ error: "unauthorized" }, 401);
+  }
+  const body = JSON.parse(raw) as { import_id?: unknown };
+  if (typeof body.import_id !== "string") return c.json({ error: "invalid_request" }, 400);
+  await stepImport(c.env, new URL(c.req.url).origin, body.import_id);
+  return c.json({ ok: true });
 });
 
 /**
@@ -402,35 +573,102 @@ app.get("/api/assets/:id/source", async (c) => {
  * service transcribes.
  */
 app.get("/api/assets/:id/transcript", async (c) => {
-  const asked = c.req.query("lang") ?? "en";
-  const lang = /^[a-z]{2}(-[A-Z]{2})?$/.test(asked) ? asked : "en";
-  const asset = await get<Asset & { transcript: string | null; transcript_lang: string | null }>(
-    "SELECT * FROM assets WHERE id = ?",
+  const out = await assetTranscript(c.env, c.req.param("id"), transcriptLang(c.req.query("lang")));
+  return "code" in out ? c.json(out.body, out.code) : c.json(out);
+});
+
+/** The language a transcript request names, or English. */
+const transcriptLang = (asked: string | undefined) => (asked && /^[a-z]{2}(-[A-Z]{2})?$/.test(asked) ? asked : "en");
+
+/**
+ * The transcript as a text file, one line per cue with the time it is said:
+ * something to read, send to a client, or hand to another tool to pick moments.
+ */
+app.get("/api/assets/:id/transcript/text", async (c) => {
+  // With no language named, the one already kept: asking for another would replace it.
+  const kept = await get<{ transcript_lang: string | null }>("SELECT transcript_lang FROM assets WHERE id = ? AND transcript IS NOT NULL", [c.req.param("id")]);
+  const out = await assetTranscript(c.env, c.req.param("id"), transcriptLang(c.req.query("lang") ?? kept?.transcript_lang ?? undefined));
+  if ("code" in out) return c.json(out.body, out.code);
+  if (out.status !== "ready") {
+    const error =
+      out.status === "no_speech"
+        ? "No speech was found in this video."
+        : out.status === "unavailable"
+          ? "This video is kept in the app's own storage, which has no transcripts. Upload it again to get one."
+          : "The transcript is being made. Try again in a few minutes.";
+    return c.json({ error, status: out.status }, 409);
+  }
+  const asset = await get<{ name: string }>("SELECT name FROM assets WHERE id = ?", [c.req.param("id")]);
+  const name = (asset?.name ?? "video").replace(/\.[^.]+$/, "").replace(/[^\w .-]+/g, "_") || "video";
+  return c.body(transcriptText(parseVtt(out.vtt)) + "\n", 200, {
+    "Content-Type": "text/plain; charset=utf-8",
+    "Content-Disposition": `attachment; filename="${name} transcript.txt"`,
+  });
+});
+
+/**
+ * Correct what one cue says: a misheard word, a brand name's spelling. The
+ * fix is made in the kept transcript, so captions, exports and everything
+ * else read from it carry it, in every video cut from this clip. `start` names
+ * the cue by the second it begins.
+ */
+app.put("/api/assets/:id/transcript/cues", async (c) => {
+  const body = (await c.req.json().catch(() => null)) as { lang?: string; start?: number; text?: string } | null;
+  const text = typeof body?.text === "string" ? body.text.replace(/\s+/g, " ").trim() : "";
+  if (!body || typeof body.start !== "number" || !text || text.length > 500) {
+    return c.json({ error: "Send the cue's start and its new text, up to 500 characters." }, 400);
+  }
+  const asset = await get<{ id: string; transcript: string | null; transcript_lang: string | null }>(
+    "SELECT id, transcript, transcript_lang FROM assets WHERE id = ?",
     [c.req.param("id")],
   );
   if (!asset) return c.json({ error: "Not found" }, 404);
+  if (!asset.transcript || asset.transcript_lang !== transcriptLang(body.lang)) {
+    return c.json({ error: "This video has no transcript in that language yet." }, 409);
+  }
+  const cues = parseVtt(asset.transcript);
+  const cue = cues.find((x) => Math.abs(x.start - body.start!) < 0.0015);
+  if (!cue) return c.json({ error: "No cue starts there." }, 404);
+  cue.text = text;
+  const vtt = toVtt(cues);
+  await run("UPDATE assets SET transcript = ? WHERE id = ?", [vtt, asset.id]);
+  return c.json({ status: "ready", vtt });
+});
+
+type TranscriptState =
+  | { status: "ready" | "no_speech"; vtt: string }
+  | { status: "unavailable" | "preparing" | "transcribing" }
+  | { code: 404 | 502; body: unknown };
+
+/** A video's transcript in `lang`, asked for the first time it is wanted and kept once ready. */
+async function assetTranscript(env: Bindings, assetId: string, lang: string): Promise<TranscriptState> {
+  const asset = await get<Asset & { transcript: string | null; transcript_lang: string | null }>(
+    "SELECT * FROM assets WHERE id = ?",
+    [assetId],
+  );
+  if (!asset) return { code: 404, body: { error: "Not found" } };
 
   if (asset.transcript !== null && asset.transcript_lang === lang) {
-    return c.json({ status: asset.transcript ? "ready" : "no_speech", vtt: asset.transcript });
+    return { status: asset.transcript ? "ready" : "no_speech", vtt: asset.transcript };
   }
-  if (!asset.media_uid) return c.json({ status: "unavailable" });
+  if (!asset.media_uid) return { status: "unavailable" };
 
-  const cfg = { servicesUrl: c.env.SERVICES_URL, token: c.env.CLAWNIFY_TOKEN };
+  const cfg = { servicesUrl: env.SERVICES_URL, token: env.CLAWNIFY_TOKEN };
   // Idempotent: asks for the transcript the first time, reports on it after.
   const prepared = await prepareMedia(cfg, asset.media_uid, lang);
   if ("failure" in prepared) {
-    if (prepared.failure.error === "not_ready") return c.json({ status: "preparing" });
-    return c.json(prepared.failure, 502);
+    if (prepared.failure.error === "not_ready") return { status: "preparing" };
+    return { code: 502, body: prepared.failure };
   }
   if (prepared.media.no_audio) {
     await run("UPDATE assets SET transcript = '', transcript_lang = ? WHERE id = ?", [lang, asset.id]);
-    return c.json({ status: "no_speech", vtt: "" });
+    return { status: "no_speech", vtt: "" };
   }
   const vtt = await mediaTranscript(cfg, asset.media_uid, lang);
-  if (vtt === null) return c.json({ status: "transcribing" });
+  if (vtt === null) return { status: "transcribing" };
   await run("UPDATE assets SET transcript = ?, transcript_lang = ? WHERE id = ?", [vtt, lang, asset.id]);
-  return c.json({ status: "ready", vtt });
-});
+  return { status: "ready", vtt };
+}
 
 /** One frame of a media-backed asset, for covers and the timeline. */
 app.get("/api/assets/:id/frame", async (c) => {
@@ -441,6 +679,25 @@ app.get("/api/assets/:id/frame", async (c) => {
   if ("failure" in play) return c.json(play.failure, 502);
   const at = Number(c.req.query("t") ?? 0);
   return c.redirect(frameUrl(play.playback, Number.isFinite(at) ? at : 0), 302);
+});
+
+/**
+ * The same frame from this app's own origin, so a canvas can read its pixels:
+ * aiming a 360 render, and every 360 frame the editor draws flat. `h` asks
+ * for a smaller one (a thumbnail), 720 by default.
+ */
+app.get("/api/assets/:id/still", async (c) => {
+  const asset = await get<Asset>("SELECT * FROM assets WHERE id = ?", [c.req.param("id")]);
+  if (!asset?.media_uid) return c.json({ error: "Not found" }, 404);
+  const play = await mediaPlayback(mediaCfg(c.env), asset.media_uid);
+  if ("failure" in play) return c.json(play.failure, 502);
+  const at = Number(c.req.query("t") ?? 0);
+  const url = new URL(frameUrl(play.playback, Number.isFinite(at) ? at : 0));
+  const h = Number(c.req.query("h"));
+  if (url.searchParams.has("height")) url.searchParams.set("height", String(Number.isFinite(h) ? Math.round(Math.min(720, Math.max(90, h))) : 720));
+  const res = await fetch(url);
+  if (!res.ok || !res.body) return c.json({ error: "frame_unavailable", detail: "The video host didn't return this frame." }, 502);
+  return new Response(res.body, { headers: { "Content-Type": res.headers.get("Content-Type") ?? "image/jpeg", "Cache-Control": "private, max-age=3600" } });
 });
 
 // Backfill a probed duration onto a legacy asset (self-healing library).
@@ -457,7 +714,37 @@ app.patch("/api/assets/:id", async (c) => {
   return c.json(row);
 });
 
+// Bring a library video's file in again from the Drive file it came from,
+// under the same video: every timeline and project that names it plays the new
+// file. An Insta360 preview comes in with its picture's timing put right
+// (preview-timing.ts), so one imported before that is corrected this way.
+app.post("/api/assets/:id/reimport", async (c) => {
+  const id = c.req.param("id");
+  const asset = await get<Asset>("SELECT * FROM assets WHERE id = ? AND deleting = 0", [id]);
+  if (!asset) return c.json({ error: "not_found", detail: "This video isn't in the library." }, 404);
+  if (!asset.media_uid) return c.json({ error: "not_supported", detail: "Only a video on the video host can be imported again." }, 422);
+  const from = await get<Pick<ImportRow, "file_id" | "service" | "account">>(
+    `SELECT file_id, service, account FROM drive_imports WHERE asset_id = ? AND state = 'ready'
+     UNION ALL SELECT drive_file_id, NULL, NULL FROM project_footage WHERE asset_id = ? AND source_kind = 'drive' LIMIT 1`,
+    [id, id],
+  );
+  if (!from) return c.json({ error: "not_from_drive", detail: "This video didn't come from Google Drive, so there is nothing to import again." }, 422);
+  const limit = await driveFolder();
+  if (limit && !(await withinFolder(c.env, from.file_id, limit.id))) {
+    return c.json({ error: `that file is outside ${limit.name}` }, 403);
+  }
+  try {
+    const source = asVideo(await driveImportSource(c.env, from.file_id, from.service ? { service: from.service, account: from.account } : undefined));
+    if (!source.mimeType.startsWith("video/")) return c.json({ error: "not_supported", detail: "Its Drive file isn't a video." }, 422);
+    return c.json({ import: await createImport(c.env, new URL(c.req.url).origin, source, id) }, 202);
+  } catch (e) {
+    if (e instanceof ImportError) return c.json({ error: e.code, detail: e.message }, e.code === "queue_unavailable" ? 503 : 422);
+    return c.json({ error: "import_unavailable", detail: "Could not start the import. Check your Drive connection and try again." }, 503);
+  }
+});
+
 app.delete("/api/assets/:id", async (c) => {
+  await backfillHighlights();
   const row = await get<Asset & { proxy_key?: string | null }>("SELECT * FROM assets WHERE id = ?", [
     c.req.param("id"),
   ]);
@@ -465,8 +752,9 @@ app.delete("/api/assets/:id", async (c) => {
     // Deleting footage a project still uses would leave that project with a
     // clip pointing at nothing, which fails at export. Say where it is used.
     const users = await query<{ name: string }>(
-      "SELECT name FROM edit_projects WHERE edl LIKE ?",
-      [`%"asset:${row.id}"%`],
+      `SELECT name FROM edit_projects p WHERE edl LIKE ? OR EXISTS
+        (SELECT 1 FROM project_footage f WHERE f.project_id = p.id AND f.source_kind = 'library' AND f.asset_id = ? AND f.status != 'removed')`,
+      [`%"asset:${row.id}"%`, row.id],
     );
     if (users.length > 0) {
       return c.json(
@@ -477,10 +765,26 @@ app.delete("/api/assets/:id", async (c) => {
         409,
       );
     }
+    if (await get("SELECT 1 FROM library_highlights WHERE asset_id = ? AND deleted_at IS NULL LIMIT 1", [row.id])) {
+      return c.json({ error: "in_use", detail: "Still used by shared Highlights. Remove those highlights before deleting this video." }, 409);
+    }
+    // Atomically exclude new library references before external deletion.
+    // Leave the intent on a failed cleanup: retry DELETE to finish it.
+    const claimed = await run(`UPDATE assets SET deleting = 1 WHERE id = ?
+      AND NOT EXISTS (SELECT 1 FROM library_highlights h WHERE h.asset_id = assets.id AND h.deleted_at IS NULL)
+      AND NOT EXISTS (SELECT 1 FROM project_footage f WHERE f.asset_id = assets.id AND f.source_kind = 'library' AND f.status != 'removed')
+      AND NOT EXISTS (SELECT 1 FROM edit_projects WHERE edl LIKE ?)`, [row.id, `%"asset:${row.id}"%`]);
+    if (!claimed.changes) return c.json({ error: "in_use", detail: "This video was added to a project. Remove it from that project before deleting it." }, 409);
     // Footage on the media service counts against the org's storage minutes
     // until it is deleted there; dropping only our row left it counting.
     if (row.media_uid) {
-      await deleteMedia({ servicesUrl: c.env.SERVICES_URL, token: c.env.CLAWNIFY_TOKEN }, row.media_uid);
+      // Not deleted on the service: the asset stays, so deleting it again
+      // finishes the job, instead of an ok that leaves the copy counting.
+      try {
+        await deleteMedia({ servicesUrl: c.env.SERVICES_URL, token: c.env.CLAWNIFY_TOKEN }, row.media_uid);
+      } catch (e) {
+        return c.json({ error: "delete_failed", detail: `the video could not be deleted from storage, try again: ${(e as Error).message}` }, 502);
+      }
     } else {
       await deleteUpload(row.key);
     }
@@ -543,14 +847,14 @@ app.get("/api/uploads/:key", async (c) => {
 // main track, with overlay and audio tracks. See agent.md for the format.
 
 interface EditProject {
+  revision: number;
+  parent_id: string | null;
   id: string;
   name: string;
   edl: string;
   brief: string;
   created_at: string;
   updated_at: string;
-  /** Adds one on every write; a guarded write names the revision it read. */
-  revision: number;
 }
 
 interface ExportJob {
@@ -563,12 +867,14 @@ interface ExportJob {
   size: number | null;
   /** The render's job on the edit service; null until it is submitted. */
   service_job_id: string | null;
+  /** Which of the project's formats it renders: a ratio such as "9:16", or null for the main one. */
+  format: string | null;
   created_at: string;
   updated_at: string;
 }
 
 /** Project row with the EDL parsed for the response. */
-function projectOut(row: EditProject) {
+function projectOut<T extends { edl: string }>(row: T) {
   return { ...row, edl: JSON.parse(row.edl) as Edl };
 }
 
@@ -581,44 +887,115 @@ app.get("/api/projects", async (c) => {
   >(
     `SELECT p.id, p.name, p.created_at, p.updated_at,
             (SELECT COUNT(*) FROM project_footage f WHERE f.project_id = p.id AND f.status != 'removed') AS footage,
+            (SELECT json_group_array(v.id) FROM edit_projects v WHERE v.parent_id = p.id) AS video_ids,
             a.key AS cover_key, a.content_type AS cover_type,
             a.id AS cover_asset, a.media_uid AS cover_media,
             json_extract(p.edl, '$.main.elements[0].trimStart') AS cover_at
        FROM edit_projects p
        LEFT JOIN assets a ON a.id = substr(json_extract(p.edl, '$.main.elements[0].src'), 7)
+      WHERE p.parent_id IS NULL
       ORDER BY p.updated_at DESC`,
   );
-  return c.json(rows);
+  // A project's other videos live inside it, not in this list.
+  return c.json(rows.map((r) => {
+    const ids = JSON.parse((r as { video_ids?: string }).video_ids ?? "[]") as string[];
+    return { ...r, video_ids: ids, videos: ids.length + 1 };
+  }));
 });
 
 app.get("/api/projects/:id", async (c) => {
-  const row = await get<EditProject>("SELECT * FROM edit_projects WHERE id = ?", [c.req.param("id")]);
+  const id = c.req.param("id");
+  // The editor watches just the document. Job timestamps and other project
+  // metadata can change independently and belong to the full response.
+  if (c.req.query("view") === "document") {
+    const watch = await get<{ revision: number }>("SELECT revision FROM edit_projects WHERE id = ?", [id]);
+    if (!watch) return c.json({ error: "Not found" }, 404);
+    c.header("Cache-Control", "no-store");
+    if (etagMatches(c.req.header("If-None-Match"), `"${watch.revision}"`)) {
+      c.header("ETag", `"${watch.revision}"`);
+      return c.body(null, 304);
+    }
+    const row = await get<Pick<EditProject, "id" | "name" | "edl" | "brief" | "revision">>("SELECT id, name, edl, brief, revision FROM edit_projects WHERE id = ?", [id]);
+    if (!row) return c.json({ error: "Not found" }, 404);
+    c.header("ETag", `"${row.revision}"`);
+    return c.json(projectOut(row));
+  }
+  const row = await get<EditProject>("SELECT * FROM edit_projects WHERE id = ?", [id]);
   if (!row) return c.json({ error: "Not found" }, 404);
-  // The revision is the ETag, so an open editor can ask "anything new?" every
-  // few seconds and get an empty 304 back instead of the whole document.
-  const etag = `"${row.revision}"`;
-  c.header("ETag", etag);
-  c.header("Cache-Control", "no-store");
-  if (etagMatches(c.req.header("If-None-Match"), etag)) return c.body(null, 304);
   return c.json(projectOut(row));
 });
 
-/** 409 for a write based on a revision the project has moved past. */
-function conflict(c: Context, revision: number, detail: string) {
-  return c.json({ error: "conflict", detail, revision }, 409);
+/** The project a video belongs to: its own id for a project's first video. */
+async function projectOf(id: string): Promise<string | null> {
+  const row = await get<{ id: string; parent_id: string | null }>("SELECT id, parent_id FROM edit_projects WHERE id = ?", [id]);
+  return row ? (row.parent_id ?? row.id) : null;
 }
 
+/** Every video of the project this one belongs to: the first, then the rest as they were made. */
+app.get("/api/projects/:id/videos", async (c) => {
+  const root = await projectOf(c.req.param("id"));
+  if (!root) return c.json({ error: "Not found" }, 404);
+  const rows = await query<{ id: string; name: string; edl: string; parent_id: string | null; created_at: string; updated_at: string }>(
+    "SELECT id, name, edl, parent_id, created_at, updated_at FROM edit_projects WHERE id = ? OR parent_id = ? ORDER BY parent_id IS NOT NULL, created_at, rowid",
+    [root, root],
+  );
+  return c.json({
+    project: root,
+    videos: rows.map((r) => {
+      const edl = JSON.parse(r.edl) as Edl;
+      const seconds = edl.main.elements.reduce((n, el) => n + (("duration" in el && el.duration) || 0), 0);
+      return {
+        id: r.id,
+        name: r.name,
+        first: r.parent_id === null,
+        shapes: [edl.output, ...(edl.formats ?? [])].map((f) => `${f.width}x${f.height}`),
+        seconds: Math.round(seconds * 10) / 10,
+        updated_at: r.updated_at,
+      };
+    }),
+  });
+});
+
+/** A new video in this project: empty, or a copy of one of its videos (`from`), to cut differently. */
+app.post("/api/projects/:id/videos", async (c) => {
+  const root = await projectOf(c.req.param("id"));
+  if (!root) return c.json({ error: "Not found" }, 404);
+  const b = await c.req.json<{ name?: string; from?: string }>().catch(() => ({}) as { name?: string; from?: string });
+  const name = b.name?.trim();
+  if (!name) return c.json({ error: "invalid_request", detail: "name is required" }, 400);
+  let edl: Edl = { ...starterEdl(), output: { width: 1080, height: 1920, fps: 30, background: "#000000" } };
+  if (b.from) {
+    const src = await get<{ edl: string }>("SELECT edl FROM edit_projects WHERE id = ? AND (id = ? OR parent_id = ?)", [b.from, root, root]);
+    if (!src) return c.json({ error: "not_found", detail: "that video is not in this project" }, 404);
+    edl = JSON.parse(src.edl) as Edl;
+  }
+  const id = crypto.randomUUID();
+  await run("INSERT INTO edit_projects (id, name, edl, brief, parent_id) SELECT ?, ?, ?, brief, id FROM edit_projects WHERE id = ?", [
+    id,
+    name.slice(0, 200),
+    JSON.stringify(edl),
+    root,
+  ]);
+  return c.json(projectOut((await get<EditProject>("SELECT * FROM edit_projects WHERE id = ?", [id]))!), 201);
+});
+
 app.post("/api/projects", async (c) => {
-  const b = await c.req.json<{ name?: string; edl?: unknown; brief?: string; folder?: string; language?: string }>();
-  // A project can start from a Drive folder shared with the link: every video
-  // in it, and in the folders inside it, becomes this project's footage.
-  let folder: { id: string; name: string; videos: FolderVideo[]; truncated: boolean } | null = null;
-  if (b.folder !== undefined) {
+  const b = await c.req.json<{ name?: string; edl?: unknown; brief?: string; folder?: string; driveFolder?: string; language?: string }>();
+  // A project can start from a Drive folder, picked in the org's connected
+  // Drive (`driveFolder`, its id) or shared with the link (`folder`, the
+  // link): every video in it, and in the folders inside it, becomes this
+  // project's footage.
+  let folder: PickedFolder | null = null;
+  if (b.driveFolder !== undefined) {
+    const read = await readPickedFolder(c.env, String(b.driveFolder));
+    if ("failure" in read) return c.json({ error: "folder_unreadable", detail: read.failure }, read.status);
+    folder = { id: String(b.driveFolder), ...read, via: "drive" };
+  } else if (b.folder !== undefined) {
     const link = parseDriveLink(String(b.folder));
     if (link?.kind !== "folder") return c.json({ error: "invalid_request", detail: "that isn't a Google Drive folder link" }, 400);
     const walk = await readFolder(link.id);
     if ("failure" in walk) return c.json({ error: "folder_unreadable", detail: walk.failure }, 422);
-    folder = { id: link.id, ...walk };
+    folder = { id: link.id, ...walk, via: "link" };
   }
   const name = b.name?.trim() || folder?.name;
   if (!name) return c.json({ error: "name is required" }, 400);
@@ -645,20 +1022,37 @@ app.post("/api/projects", async (c) => {
   return c.json({ ...projectOut(row!), ...(footage ? { footage } : {}) }, 201);
 });
 
+function revisionConflict(c: Context, revision: number) {
+  return c.json({ error: "conflict", revision, detail: "The project changed. Read the saved version and reapply your edit." }, 409);
+}
+
+async function projectChanged(c: Context, id: string) {
+  const row = await get<{ revision: number }>("SELECT revision FROM edit_projects WHERE id = ?", [id]);
+  return row ? revisionConflict(c, row.revision) : c.json({ error: "Not found" }, 404);
+}
+
+function revisionRequired(c: Context) {
+  return c.json({ error: "revision_required", detail: "Read the project and send its revision with your edit." }, 428);
+}
+
 app.put("/api/projects/:id", async (c) => {
   const id = c.req.param("id");
   const existing = await get<EditProject>("SELECT * FROM edit_projects WHERE id = ?", [id]);
   if (!existing) return c.json({ error: "Not found" }, 404);
 
-  const b = await c.req.json<{ name?: string; edl?: unknown; brief?: string; revision?: unknown }>();
-  // `revision` is optional: without it the write wins, as it always did.
-  // With it, the write only lands on the version the writer read.
-  if (b.revision !== undefined && b.revision !== existing.revision) {
-    return conflict(
-      c,
-      existing.revision,
-      `The project changed since you read it: it is at revision ${existing.revision}. Read it again and redo your change on that.`,
+  const b = await c.req.json<{ name?: string; edl?: unknown; brief?: string; parent_id?: string; revision?: number }>();
+  if (b.revision === undefined && (b.name !== undefined || b.edl !== undefined || b.brief !== undefined)) return revisionRequired(c);
+  if (b.revision !== undefined && b.revision !== existing.revision) return revisionConflict(c, existing.revision);
+  // Move a project in as a video of another one: only a project with no
+  // footage and no videos of its own, into a project (never into a video).
+  if (b.parent_id !== undefined && b.parent_id !== existing.parent_id) {
+    const into = await get<{ id: string }>("SELECT id FROM edit_projects WHERE id = ? AND parent_id IS NULL AND id != ?", [b.parent_id, id]);
+    const own = await get<{ n: number }>(
+      "SELECT (SELECT COUNT(*) FROM edit_projects WHERE parent_id = ?) + (SELECT COUNT(*) FROM project_footage WHERE project_id = ?) AS n",
+      [id, id],
     );
+    if (!into) return c.json({ error: "invalid_request", detail: "parent_id must be a project" }, 422);
+    if (own && own.n > 0) return c.json({ error: "conflict", detail: "this project has footage or videos of its own" }, 409);
   }
   let edlJson = existing.edl;
   if (b.edl !== undefined) {
@@ -666,15 +1060,13 @@ app.put("/api/projects/:id", async (c) => {
     if ("invalid" in v) return c.json(v.invalid, 422);
     edlJson = JSON.stringify(v.edl);
   }
-  // Guarded on the revision read above, so fields this request left out are
-  // never filled from a version another write has already replaced.
-  const [row] = await guardedWrite<EditProject>(
-    `UPDATE edit_projects SET name = ?, edl = ?, brief = ?, revision = revision + 1, updated_at = datetime('now')
-      WHERE id = ? AND revision = ? RETURNING *`,
-    [b.name?.trim() || existing.name, edlJson, b.brief !== undefined ? b.brief.trim() : existing.brief, id, existing.revision],
+  const row = await get<EditProject>(
+    `UPDATE edit_projects SET name = ?, edl = ?, brief = ?, parent_id = ?, revision = revision + 1, updated_at = datetime('now')
+     WHERE id = ? AND revision = ? RETURNING *`,
+    [b.name?.trim() || existing.name, edlJson, b.brief !== undefined ? b.brief.trim() : existing.brief,
+      b.parent_id ?? existing.parent_id, id, existing.revision],
   );
-  if (!row) return changedWhileRunning(c, id, "The project changed while this was being saved. Read it again and redo your change on that.");
-  return c.json(projectOut(row));
+  return row ? c.json(projectOut(row)) : projectChanged(c, id);
 });
 
 // Auto-cut: assemble the project's main track from several clips in ONE model
@@ -687,17 +1079,32 @@ app.put("/api/projects/:id", async (c) => {
  * operations rather than writing the document, and the whole instruction
  * lands as one edit, so the editor can undo it in one step.
  */
-/** The project's highlights for the AI editor: never a dropped one; kept first, then the best. */
-async function instructHighlights(projectId: string): Promise<InstructHighlight[]> {
-  const rows = await query<{ id: string; asset_id: string; kind: HighlightKind; src_in: number; src_out: number; text: string; speaker: string; score: number; pick: string | null }>(
-    `SELECT h.id, f.asset_id, h.kind, h.src_in, h.src_out, h.text, h.speaker, h.score, h.pick
+/**
+ * The project's highlights for the AI editor: never a dropped one; kept
+ * first, then the best, in the order the model put them when the project
+ * asked for a number of them (the first that many are marked best).
+ */
+async function instructHighlights(videoId: string): Promise<InstructHighlight[]> {
+  // Footage and its highlights belong to the project, whichever of its videos asks.
+  const projectId = (await projectOf(videoId)) ?? videoId;
+  const rows = await query<{ id: string; asset_id: string; kind: HighlightKind; src_in: number; src_out: number; text: string; speaker: string; score: number; pick: string | null; search_id: string | null }>(
+    `SELECT h.id, f.asset_id, h.kind, h.src_in, h.src_out, h.text, h.speaker, h.score, h.pick, h.search_id
        FROM footage_highlights h JOIN project_footage f ON f.id = h.footage_id
       WHERE h.project_id = ? AND f.status = 'ready' AND f.asset_id IS NOT NULL AND (h.pick IS NULL OR h.pick = 'keep')
-      ORDER BY h.pick IS NULL, h.score DESC, f.folder, f.name, h.src_in
+      ORDER BY h.pick IS NULL, COALESCE(h.rank, 1000000000), h.score DESC, f.folder, f.name, h.src_in
       LIMIT 120`,
     [projectId],
   );
+  // Each search's best set, for the searches that asked for a number.
+  const searches = await searchesOf(projectId);
+  const best = new Set<string>();
+  for (const s of searches) {
+    if (!s.wanted) continue;
+    for (const r of await query<{ id: string }>(BEST_PICKS, [s.id, s.wanted])) best.add(r.id);
+  }
+  const titles = new Map(searches.map((s) => [s.id, s.title || fallbackTitle(s.brief)]));
   return rows.map((r) => ({
+    best: best.has(r.id),
     id: r.id,
     src: `asset:${r.asset_id}`,
     kind: r.kind,
@@ -707,48 +1114,116 @@ async function instructHighlights(projectId: string): Promise<InstructHighlight[
     speaker: r.speaker,
     score: r.score,
     kept: r.pick === "keep",
+    ...(r.search_id && titles.has(r.search_id) ? { search: titles.get(r.search_id)! } : {}),
   }));
 }
 
-app.post("/api/projects/:id/instruct", async (c) => {
-  const project = await get<EditProject>("SELECT * FROM edit_projects WHERE id = ?", [c.req.param("id")]);
-  if (!project) return c.json({ error: "Project not found" }, 404);
+/** How many videos the model is shown it may add. */
+const MAX_LISTED_VIDEOS = 40;
 
-  const b = await c.req
-    .json<{ instruction?: string; revision?: unknown }>()
-    .catch(() => ({}) as { instruction?: string; revision?: unknown });
-  const instruction = b.instruction?.trim();
-  if (!instruction) return c.json({ error: "invalid_request", detail: "instruction is required" }, 422);
-  // The caller names the version it is looking at, so the model never edits
-  // one it has not seen.
-  if (b.revision !== undefined && b.revision !== project.revision) {
-    return conflict(c, project.revision, "The project changed since you read it. Read it again, then ask.");
-  }
+/**
+ * Videos the model may add to the cut: this project's footage first, then the
+ * library, newest first. Reading only: nothing is attached or analysed here.
+ */
+async function instructVideos(projectId: string): Promise<InstructVideo[]> {
+  const rows = await query<{ id: string; name: string; duration: number | null; in_project: number }>(
+    `SELECT a.id, a.name, a.duration,
+            EXISTS (SELECT 1 FROM project_footage f WHERE f.project_id = COALESCE((SELECT parent_id FROM edit_projects WHERE id = ?), ?) AND f.asset_id = a.id AND f.status = 'ready') AS in_project
+       FROM assets a
+      WHERE a.content_type LIKE 'video/%' AND a.deleting = 0 AND ${notClipRender("a")}
+      ORDER BY in_project DESC, a.created_at DESC, a.id
+      LIMIT ?`,
+    [projectId, projectId, MAX_LISTED_VIDEOS],
+  );
+  return rows.map((r, i) => ({ id: `v${i + 1}`, src: `asset:${r.id}`, name: r.name, seconds: r.duration ?? null, inProject: r.in_project === 1 }));
+}
 
-  const current = validateEdl(JSON.parse(project.edl));
-  if ("invalid" in current) return c.json(current.invalid, 422);
-
-  // The model reads clip names, not asset ids; lengths say where a clip ends.
-  const names = new Map<string, string>();
-  const lengths = new Map<string, number>();
-  for (const row of await query<Asset>("SELECT id, name, duration FROM assets")) {
-    names.set(`asset:${row.id}`, row.name);
-    if (row.duration) lengths.set(`asset:${row.id}`, row.duration);
-  }
-
-  const analysisCfg = {
-    servicesUrl: c.env.SERVICES_URL,
-    token: c.env.CLAWNIFY_TOKEN ?? "",
-    openrouterKey: c.env.OPENROUTER_API_KEY,
+/** Auto-cut, for the conversation: the project's brief comes first, the request's after it. */
+function assembler(env: Bindings, projectBrief: string | null): Assembler | undefined {
+  if (!env.CLAWNIFY_TOKEN) return undefined;
+  return async (clips, brief) => {
+    const cut = await autocutAssets(clips, [projectBrief, brief].filter((x) => x?.trim()).join(" — "), {
+      servicesUrl: env.SERVICES_URL,
+      token: env.CLAWNIFY_TOKEN!,
+      openrouterKey: env.OPENROUTER_API_KEY,
+    });
+    if ("failure" in cut) return { error: cut.failure.detail ?? cut.failure.error };
+    return { edl: (current) => autocutEdl(current, clips.map((x) => x.id), cut.result), notes: cut.result.notes };
   };
-  const out = await instructEdit(
-    current.edl,
-    instruction,
-    names,
-    { openrouterKey: c.env.OPENROUTER_API_KEY, servicesUrl: c.env.SERVICES_URL },
-    lengths,
+}
+
+/** Who asked, as the conversation shows it: a person's name, or what kind of caller. */
+function askAuthor(c: Context): string | null {
+  const u = user(c);
+  if (u) return u.name ?? u.email ?? null;
+  const who = caller(c);
+  return who === "agent" || who === "agent-browser" ? "Agent" : null;
+}
+
+/** The project's AI conversation, oldest first (the last 100 messages), and its recent background jobs. */
+app.get("/api/projects/:id/ask", async (c) => {
+  // First, so what follows reads it: a job whose next step was lost is booked
+  // again, and one that stopped is marked so (with its message).
+  await reviveJobs(c.req.param("id"), (job) => bookJob(c.env, new URL(c.req.url).origin, job));
+  const id = c.req.param("id");
+  const rows = await query<{ id: string; role: string; text: string; author: string | null; applied: string | null; asked: number; failed: number; job_id: string | null; made: string | null; created_at: string }>(
+    `SELECT * FROM (SELECT id, role, text, author, applied, asked, failed, job_id, made, created_at, rowid AS r FROM ask_messages
+      WHERE project_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 100) ORDER BY created_at, r`,
+    [id],
+  );
+  return c.json({
+    messages: rows.map((m) => ({
+      id: m.id,
+      role: m.role,
+      text: m.text,
+      author: m.author,
+      applied: m.applied ? (JSON.parse(m.applied) as string[]) : [],
+      asked: m.asked === 1,
+      failed: m.failed === 1,
+      job_id: m.job_id,
+      made: m.made ? (JSON.parse(m.made) as { id: string; name: string }[]) : [],
+      created_at: m.created_at,
+    })),
+    jobs: (await listJobs(id)).map((j) => jobView(j)),
+  });
+});
+
+/** Start the conversation over: the cut and its undo history are untouched. Running jobs carry on. */
+app.delete("/api/projects/:id/ask", async (c) => {
+  await run("DELETE FROM ask_messages WHERE project_id = ?", [c.req.param("id")]);
+  await dropProposals(c.req.param("id"));
+  return c.json({ ok: true });
+});
+
+/** The last turns the model reads, oldest first; `before` limits them to what came before a job. */
+async function askHistory(projectId: string, before?: string): Promise<InstructTurn[]> {
+  return (
+    await query<{ role: "user" | "assistant"; text: string }>(
+      `SELECT role, text FROM (SELECT role, text, created_at, rowid AS r FROM ask_messages
+        WHERE project_id = ? AND failed = 0 ${before ? "AND created_at < ?" : ""}
+        ORDER BY created_at DESC, rowid DESC LIMIT ?) ORDER BY created_at, r`,
+      before ? [projectId, before, HISTORY_TURNS] : [projectId, HISTORY_TURNS],
+    )
+  ).map((m) => ({ role: m.role, text: m.text }));
+}
+
+/** What a request needs from this app: clip names and lengths, the footage analysis, Auto-cut. */
+async function instructContext(env: Bindings, projectId: string): Promise<InstructContext & { assetNames: Map<string, string> }> {
+  // The model reads clip names, not asset ids; lengths say where a clip ends.
+  const assetNames = new Map<string, string>();
+  const sourceSeconds = new Map<string, number>();
+  for (const row of await query<Asset>("SELECT id, name, duration FROM assets")) {
+    assetNames.set(`asset:${row.id}`, row.name);
+    if (row.duration) sourceSeconds.set(`asset:${row.id}`, row.duration);
+  }
+  const analysisCfg = { servicesUrl: env.SERVICES_URL, token: env.CLAWNIFY_TOKEN ?? "", openrouterKey: env.OPENROUTER_API_KEY };
+  const brief = (await get<{ brief: string | null }>("SELECT brief FROM edit_projects WHERE id = ?", [projectId]))?.brief ?? null;
+  return {
+    cfg: { openrouterKey: env.OPENROUTER_API_KEY, servicesUrl: env.SERVICES_URL },
+    assetNames,
+    sourceSeconds,
     // What the model uses to act on what is in the footage.
-    async (assetId, window, focus) => {
+    analyze: async (assetId, window, focus) => {
       const r = await analyzeAsset(assetId, { mode: "cuts", prompt: focus, window }, analysisCfg);
       if ("failure" in r) return { error: r.failure.detail };
       return {
@@ -759,18 +1234,270 @@ app.post("/api/projects/:id/instruct", async (c) => {
         notes: r.result.notes,
       };
     },
-    await instructHighlights(project.id),
-  );
-  if ("failure" in out) return c.json(out.failure, 422);
+    assemble: assembler(env, brief),
+    // Clips become videos of the project this one belongs to.
+    clips: env.CLAWNIFY_TOKEN ? clipDeps(env, (await projectOf(projectId)) ?? projectId) : undefined,
+  };
+}
 
-  // The model worked on the version read at the start, which can be a minute
-  // old by now: write only if nothing else saved in between.
-  const [saved] = await guardedWrite(
-    "UPDATE edit_projects SET edl = ?, revision = revision + 1, updated_at = datetime('now') WHERE id = ? AND revision = ? RETURNING revision",
-    [JSON.stringify(out.edl), project.id, project.revision],
+/** What making clips and framing need from this app: transcripts, the model, projects, framing analysis. */
+function clipDeps(env: Bindings, project: string): ClipDeps {
+  return {
+    async transcript(assetId) {
+      // A transcript already made is used in whatever language it is in.
+      const kept = await get<{ transcript_lang: string | null }>("SELECT transcript_lang FROM assets WHERE id = ? AND transcript IS NOT NULL", [assetId]);
+      const lang = kept?.transcript_lang ?? "en";
+      const t = await assetTranscript(env, assetId, lang);
+      if ("code" in t) return { error: t.code === 404 ? "the video was removed" : "the transcript could not be read; try again" };
+      if (t.status === "unavailable") return { error: "only videos kept on the media service have a transcript; this one is in app storage" };
+      if (t.status === "preparing" || t.status === "transcribing") return { wait: t.status };
+      return { cues: t.status === "ready" ? parseVtt(t.vtt) : [], lang };
+    },
+    ask: (prompt, schema) => modelJson(env.OPENROUTER_API_KEY, prompt, schema),
+    async createProject(id, name, edl, brief) {
+      const checked = validateEdl(edl);
+      if ("invalid" in checked) throw new Error(checked.invalid.detail);
+      await run("INSERT OR IGNORE INTO edit_projects (id, name, edl, brief, parent_id) VALUES (?, ?, ?, ?, ?)", [
+        id,
+        name.slice(0, 100),
+        JSON.stringify(checked.edl),
+        brief.slice(0, 1000),
+        project,
+      ]);
+    },
+    frame: async (assetId, start, end) => (await requestFraming(env, { asset_id: assetId, start, end })).body,
+    check: async (id) => (await readFraming(env, id)).body,
+    async saveFramed(projectId, before, after) {
+      const was = validateEdl(before);
+      const next = validateEdl(after);
+      if ("invalid" in was || "invalid" in next) return false;
+      // Only over the cut as it was made: a person who already edited it keeps their edit.
+      const written = await get<{ id: string }>(
+        "UPDATE edit_projects SET edl = ?, revision = revision + 1, updated_at = datetime('now') WHERE id = ? AND edl = ? RETURNING id",
+        [JSON.stringify(next.edl), projectId, JSON.stringify(was.edl)],
+      );
+      return !!written;
+    },
+    newId: () => crypto.randomUUID(),
+    now: () => Date.now(),
+  };
+}
+
+/** One model call that answers in JSON of `schema`, on the org's own key. */
+async function modelJson(key: string | undefined, prompt: string, schema: object): Promise<{ json: unknown } | { error: string }> {
+  if (!key) return { error: "no OpenRouter key available to this app — add one in the dashboard's API Keys settings" };
+  const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: "google/gemini-3.7-flash",
+      messages: [{ role: "user", content: prompt }],
+      temperature: 0.3,
+      response_format: { type: "json_schema", json_schema: { name: "answer", strict: true, schema } },
+    }),
+  });
+  if (!res.ok) return { error: `the model call failed (${res.status})` };
+  const body = (await res.json().catch(() => null)) as { choices?: { message?: { content?: string } }[] } | null;
+  try {
+    return { json: JSON.parse(body?.choices?.[0]?.message?.content ?? "") };
+  } catch {
+    return { error: "the model's answer could not be read" };
+  }
+}
+
+/** What a background job needs from this app, and how it books its next delivery. */
+function jobDeps(c: Context<{ Bindings: Bindings }>, book?: JobDeps["book"]): JobDeps {
+  return {
+    context: (projectId) => instructContext(c.env, projectId),
+    highlights: instructHighlights,
+    videos: instructVideos,
+    history: askHistory,
+    book: book ?? ((job) => bookJob(c.env, new URL(c.req.url).origin, job)),
+  };
+}
+
+/** Queue a job; with no queue to take it (local development), run its steps after the response. */
+async function startJob(c: Context<{ Bindings: Bindings }>, job: AskJobRow): Promise<boolean> {
+  if (await bookJob(c.env, new URL(c.req.url).origin, job)) return true;
+  if (c.env.CLAWNIFY_TOKEN) return false;
+  const local: JobDeps = jobDeps(c, async (next) => {
+    c.executionCtx.waitUntil(runJobStep(next.id, local).then(() => {}));
+    return true;
+  });
+  c.executionCtx.waitUntil(runJobStep(job.id, local).then(() => {}));
+  return true;
+}
+
+app.post("/api/projects/:id/instruct", async (c) => {
+  const project = await get<EditProject>("SELECT * FROM edit_projects WHERE id = ?", [c.req.param("id")]);
+  if (!project) return c.json({ error: "Project not found" }, 404);
+
+  const b = await c.req
+    .json<{ instruction?: string; background?: boolean; revision?: number }>()
+    .catch(() => ({}) as { instruction?: string; background?: boolean; revision?: number });
+  const instruction = b.instruction?.trim();
+  if (!instruction) return c.json({ error: "invalid_request", detail: "instruction is required" }, 422);
+
+  if (b.revision !== undefined && b.revision !== project.revision) return revisionConflict(c, project.revision);
+  const current = validateEdl(JSON.parse(project.edl));
+  if ("invalid" in current) return c.json(current.invalid, 422);
+
+  const author = askAuthor(c);
+  // A new request replaces a proposal nobody answered.
+  await dropProposals(project.id);
+  const userSays = (failed: boolean) =>
+    run("INSERT INTO ask_messages (project_id, role, text, author, failed) VALUES (?, 'user', ?, ?, ?)", [
+      project.id,
+      instruction,
+      author,
+      failed ? 1 : 0,
+    ]);
+
+  // A caller that already knows it wants the background (an agent) skips the proposal.
+  if (b.background === true) {
+    await userSays(false);
+    const job = await createJob(project.id, instruction, author, "queued", null);
+    if (!(await startJob(c, job))) {
+      await run("UPDATE ask_jobs SET status = 'failed', error = ? WHERE id = ?", ["the queue could not take it", job.id]);
+      return c.json({ error: "queue_unavailable", detail: "The background queue could not take this request. Try again in a minute." }, 503);
+    }
+    const said = "Running this in the background. It applies as one step you can undo when it is done.";
+    await run("INSERT INTO ask_messages (project_id, role, text, job_id) VALUES (?, 'assistant', ?, ?)", [project.id, said, job.id]);
+    return c.json({ edl: current.edl, said, applied: [], asked: false, job: jobView(job) }, 202);
+  }
+
+  const ctx = await instructContext(c.env, project.id);
+  const out = await instructEdit(
+    current.edl,
+    instruction,
+    ctx.assetNames,
+    ctx.cfg,
+    ctx.sourceSeconds,
+    ctx.analyze,
+    await instructHighlights(project.id),
+    await askHistory(project.id),
+    { videos: await instructVideos(project.id), assemble: ctx.assemble, clips: ctx.clips, watchBudget: QUICK_WATCH_SECONDS },
   );
-  if (!saved) return changedWhileRunning(c, project.id);
-  return c.json({ edl: out.edl, said: out.said, applied: out.applied, revision: project.revision + 1 });
+  // A failed exchange stays on screen but out of what the model reads next.
+  await userSays("failure" in out);
+  if ("failure" in out) {
+    await run("INSERT INTO ask_messages (project_id, role, text, failed) VALUES (?, 'assistant', ?, 1)", [
+      project.id,
+      out.failure.detail,
+    ]);
+    return c.json(out.failure, 422);
+  }
+  // Too much to watch for a quick answer: say what it would take, change nothing.
+  if ("background" in out) {
+    const job = await createJob(project.id, instruction, author, "proposed", out.background);
+    const said = proposalText(out.background);
+    await run("INSERT INTO ask_messages (project_id, role, text, asked, job_id) VALUES (?, 'assistant', ?, 1, ?)", [project.id, said, job.id]);
+    return c.json({ edl: current.edl, said, applied: [], asked: true, job: jobView(job) });
+  }
+  // A question back, or nothing changed: only the conversation records it.
+  if (out.asked || out.applied.length === 0 || unchanged(project.edl, JSON.stringify(out.edl))) {
+    await run("INSERT INTO ask_messages (project_id, role, text, applied, asked) VALUES (?, 'assistant', ?, ?, ?)", [
+      project.id,
+      out.said,
+      JSON.stringify(out.asked ? [] : out.applied),
+      out.asked ? 1 : 0,
+    ]);
+    return c.json({ edl: current.edl, said: out.said, applied: [], asked: out.asked === true });
+  }
+  // Written only over the cut it read, and kept with the cut before it, so it
+  // can be put back later from anywhere.
+  const job = await recordQuick(project.id, instruction, author, project.edl, project.revision, out);
+  const stale = job.status === "stale";
+  const said = stale ? `${out.said} The cut changed while this ran, so it was kept aside instead of applied.` : out.said;
+  await run("INSERT INTO ask_messages (project_id, role, text, applied, asked, job_id) VALUES (?, 'assistant', ?, ?, 0, ?)", [
+    project.id,
+    said,
+    JSON.stringify(out.applied),
+    job.id,
+  ]);
+  return c.json(
+    stale
+      ? { edl: current.edl, said, applied: [], asked: false, job: jobView(job) }
+      : { edl: out.edl, said, applied: out.applied, asked: false, job: jobView(job) },
+  );
+});
+
+/** Put an AI change back: the cut before it returns, while the cut is still what the change made. */
+app.post("/api/projects/:id/ask/jobs/:job/revert", async (c) => {
+  const { revision } = await c.req.json<{ revision?: number }>().catch(() => ({} as { revision?: number }));
+  const out = await revertJob(c.req.param("id"), c.req.param("job"), revision);
+  if ("refused" in out) {
+    const detail =
+      out.refused === "changed"
+        ? "The cut has changed since this was applied, so putting it back would undo those changes too. Undo it in the editor instead."
+        : "There is no applied change to put back.";
+    return c.json({ error: out.refused, detail }, out.refused === "not_found" ? 404 : 409);
+  }
+  return c.json(jobView(out.job, true));
+});
+
+/** One background job, with the cut it started from and its result. */
+app.get("/api/projects/:id/ask/jobs/:job", async (c) => {
+  const job = await get<AskJobRow>("SELECT * FROM ask_jobs WHERE id = ? AND project_id = ?", [c.req.param("job"), c.req.param("id")]);
+  if (!job) return c.json({ error: "not_found" }, 404);
+  return c.json(jobView(job, true));
+});
+
+/** Yes to a proposal: queue it. */
+app.post("/api/projects/:id/ask/jobs/:job/run", async (c) => {
+  const job = await get<AskJobRow>(
+    "UPDATE ask_jobs SET status = 'queued', updated_at = datetime('now') WHERE id = ? AND project_id = ? AND status = 'proposed' RETURNING *",
+    [c.req.param("job"), c.req.param("id")],
+  );
+  if (!job) return c.json({ error: "not_proposed", detail: "This request is no longer waiting for a yes. Ask again." }, 409);
+  if (!(await startJob(c, job))) {
+    await run("UPDATE ask_jobs SET status = 'proposed', updated_at = datetime('now') WHERE id = ?", [job.id]);
+    return c.json({ error: "queue_unavailable", detail: "The background queue could not take this request. Try again in a minute." }, 503);
+  }
+  return c.json(jobView(job), 202);
+});
+
+/** Stop a job: a proposal is dropped, a running one finishes but is not applied, a kept result is let go. */
+app.post("/api/projects/:id/ask/jobs/:job/cancel", async (c) => {
+  const job = await get<AskJobRow>(
+    `UPDATE ask_jobs SET status = 'cancelled', updated_at = datetime('now')
+      WHERE id = ? AND project_id = ? AND status IN ('proposed', 'queued', 'running', 'stale') RETURNING *`,
+    [c.req.param("job"), c.req.param("id")],
+  );
+  if (!job) return c.json({ error: "not_running", detail: "This request has already finished." }, 409);
+  return c.json(jobView(job));
+});
+
+/** Apply a result that was kept aside because the cut changed while it ran. */
+app.post("/api/projects/:id/ask/jobs/:job/apply", async (c) => {
+  const { revision } = await c.req.json<{ revision?: number }>().catch(() => ({} as { revision?: number }));
+  if (revision === undefined) return revisionRequired(c);
+  const out = await applyKept(c.req.param("id"), c.req.param("job"), revision);
+  if ("refused" in out && out.refused === "changed") return projectChanged(c, c.req.param("id"));
+  if ("refused" in out) return c.json({ error: out.refused, detail: "There is no kept result to apply." }, out.refused === "not_found" ? 404 : 409);
+  return c.json(jobView(out.job, true));
+});
+
+// The platform queue's call to run a background AI request. Public, because
+// the queue calls from outside the app's sign-in; the signature is the check.
+app.post("/api/ask/step", async (c) => {
+  const body = await c.req.text();
+  const signed = await verifyDelivery(body, {
+    signature: c.req.header("X-Queue-Signature") ?? null,
+    timestamp: c.req.header("X-Queue-Timestamp") ?? null,
+    keyId: c.req.header("X-Queue-Key-Id") ?? null,
+  }).catch(() => false);
+  if (!signed) return c.json({ error: "unauthorized" }, 401);
+  let jobId = "";
+  try {
+    jobId = String((JSON.parse(body) as { job_id?: unknown }).job_id ?? "");
+  } catch {
+    /* answered below */
+  }
+  // Always a 2xx: a job that is gone, finished, or held by another delivery
+  // has nothing for this one to do, and a step that runs books the next.
+  const out = await runJobStep(jobId, jobDeps(c));
+  return c.json({ ok: true, status: out.status });
 });
 
 app.post("/api/projects/:id/autocut", async (c) => {
@@ -781,11 +1508,9 @@ app.post("/api/projects/:id/autocut", async (c) => {
   }
 
   const b = await c.req
-    .json<{ asset_ids?: string[]; prompt?: string; revision?: unknown }>()
-    .catch(() => ({}) as { asset_ids?: string[]; prompt?: string; revision?: unknown });
-  if (b.revision !== undefined && b.revision !== project.revision) {
-    return conflict(c, project.revision, "The project changed since you read it. Read it again, then run Auto-cut.");
-  }
+    .json<{ asset_ids?: string[]; prompt?: string; revision?: number }>()
+    .catch(() => ({}) as { asset_ids?: string[]; prompt?: string; revision?: number });
+  if (b.revision !== undefined && b.revision !== project.revision) return revisionConflict(c, project.revision);
   const ids = Array.isArray(b.asset_ids) ? b.asset_ids : [];
   if (ids.length === 0) return c.json({ error: "autocut_failed", detail: "asset_ids is required" }, 422);
 
@@ -807,101 +1532,78 @@ app.post("/api/projects/:id/autocut", async (c) => {
   });
   if ("failure" in cut) return c.json(cut.failure, 422);
 
-  // Sequence → main track (duration = play-window, no source length needed);
-  // captions → one overlay track with cumulative output-time offsets.
-  const edl = JSON.parse(project.edl) as Edl;
-  const rid = () => Math.random().toString(36).slice(2, 10);
-  edl.main.elements = cut.result.sequence.map((s) => ({
-    id: rid(),
-    type: "video" as const,
-    src: `asset:${clips[s.clip_index].id}`,
-    trimStart: Math.round(s.start_ms) / 1000,
-    duration: Math.max(0.05, Math.round(s.end_ms - s.start_ms) / 1000),
-  }));
-  let at = 0;
-  const captions = [];
-  for (const s of cut.result.sequence) {
-    const dur = Math.max(0.05, (s.end_ms - s.start_ms) / 1000);
-    if (s.caption.trim()) {
-      captions.push({
-        id: rid(),
-        type: "text" as const,
-        text: s.caption.trim(),
-        fontSize: Math.round(edl.output.height * 0.055),
-        startTime: Math.round(at * 100) / 100,
-        duration: Math.min(dur, 6),
-        x: 0.5,
-        y: 0.82,
-        align: "center" as const,
-        color: "#ffffff",
-        background: "#000000a0",
-      });
-    }
-    at += dur;
-  }
-  if (captions.length) {
-    edl.overlays = edl.overlays ?? [];
-    edl.overlays.push({ id: rid(), elements: captions });
-  }
+  const edl = autocutEdl(JSON.parse(project.edl) as Edl, clips.map((x) => x.id), cut.result);
 
   const v = validateEdl(edl);
   if ("invalid" in v) return c.json(v.invalid, 422);
-  const [row] = await guardedWrite<EditProject>(
+  const row = await get<EditProject>(
     "UPDATE edit_projects SET edl = ?, revision = revision + 1, updated_at = datetime('now') WHERE id = ? AND revision = ? RETURNING *",
     [JSON.stringify(v.edl), project.id, project.revision],
   );
-  if (!row) return changedWhileRunning(c, project.id);
-  return c.json({ ...projectOut(row), notes: cut.result.notes });
+  return row ? c.json({ ...projectOut(row), notes: cut.result.notes }) : projectChanged(c, project.id);
 });
 
-/**
- * A write guarded by `WHERE ... AND revision = ?`, answered with RETURNING:
- * no row back means it did not land. Read from the rows rather than the
- * `changes` count, because not every storage this app can run on reports
- * one, and a missing count reads as 0, which would refuse every save.
- */
-function guardedWrite<T = { revision: number }>(sql: string, params: unknown[]) {
-  return query<T>(sql, params);
-}
-
-/** A guarded write found the project at another revision; 404 if it is gone. */
-async function changedWhileRunning(
-  c: Context,
-  id: string,
-  detail = "The project was saved somewhere else while this ran, so nothing was applied. Try again on the latest version.",
-) {
-  const row = await get<{ revision: number }>("SELECT revision FROM edit_projects WHERE id = ?", [id]);
-  if (!row) return c.json({ error: "Not found" }, 404);
-  return conflict(c, row.revision, detail);
-}
-
 app.delete("/api/projects/:id", async (c) => {
+  await backfillHighlights();
   const id = c.req.param("id");
+  // A project's other videos go first, so its footage is no longer theirs.
+  for (const v of await query<{ id: string }>("SELECT id FROM edit_projects WHERE parent_id = ?", [id])) await deleteVideoRows(v.id);
   // Its footage from Drive goes first. Each clip is a copy on the media
   // service, counted against the org's storage until it is deleted there, so
   // a big shoot is deleted a batch per call: 202 says how many are left, and
   // calling again carries on. A clip another project uses stays, in the library.
-  const footage = await query<{ id: string; asset_id: string | null; media_uid: string | null; copy_id: string | null }>(
-    `SELECT f.id, f.asset_id, a.media_uid, f.copy_id FROM project_footage f LEFT JOIN assets a ON a.id = f.asset_id
+  const footage = await query<{
+    id: string;
+    asset_id: string | null;
+    source_kind: string;
+    media_uid: string | null;
+    copy_id: string | null;
+    upload_uid: string | null;
+  }>(
+    `SELECT f.id, f.source_kind, f.asset_id, a.media_uid, f.copy_id, f.upload_uid FROM project_footage f LEFT JOIN assets a ON a.id = f.asset_id
       WHERE f.project_id = ? LIMIT ?`,
     [id, FOOTAGE_DELETE_BATCH],
   );
   // A copy made in the connected account's Drive for an import still under
   // way goes too: it is the size of the original.
-  const copies = footage.filter((f) => f.copy_id);
+  // One that can't be deleted keeps its clip for the next call. Without the
+  // connection there is no way to reach it, and the project goes regardless.
+  const copies = footage.filter((f) => f.source_kind === "drive" && f.copy_id);
+  const copyLeft = new Set<string>();
   if (copies.length) {
     const drive = await driveSource(c.env);
-    if (drive) await Promise.all(copies.map((f) => drive.remove(f.copy_id!).catch(() => {})));
+    if (drive) {
+      await Promise.all(
+        copies.map(async (f) => {
+          if (!(await removeCopy(drive, f.copy_id!))) copyLeft.add(f.id);
+        }),
+      );
+    }
   }
   if (footage.length > 0) {
     await Promise.all(
       footage.map(async (f) => {
+        if (f.source_kind === "library") {
+          await run("DELETE FROM project_footage WHERE id = ?", [f.id]);
+          return; // A reference never owns the library video or its media copy.
+        }
+        if (copyLeft.has(f.id)) return;
+        // A file coming in a piece at a time has an upload open, holding
+        // storage until it is deleted.
+        if (f.upload_uid) {
+          try {
+            await deleteMedia(mediaCfg(c.env), f.upload_uid);
+          } catch {
+            return; // kept for the next call
+          }
+        }
         if (f.asset_id) {
-          const usedElsewhere = await get(
-            "SELECT 1 AS used FROM edit_projects WHERE id != ? AND edl LIKE ? LIMIT 1",
-            [id, `%"asset:${f.asset_id}"%`],
-          );
-          if (!usedElsewhere) {
+          const claim = await run(`UPDATE assets SET deleting = 1 WHERE id = ?
+            AND NOT EXISTS (SELECT 1 FROM library_highlights h WHERE h.asset_id = assets.id AND h.deleted_at IS NULL)
+            AND NOT EXISTS (SELECT 1 FROM project_footage f WHERE f.asset_id = assets.id AND f.project_id != ? AND f.status != 'removed')
+            AND NOT EXISTS (SELECT 1 FROM edit_projects WHERE id != ? AND edl LIKE ?)`,
+            [f.asset_id, id, id, `%"asset:${f.asset_id}"%`]);
+          if (claim.changes) {
             try {
               if (f.media_uid) await deleteMedia(mediaCfg(c.env), f.media_uid);
             } catch {
@@ -918,6 +1620,18 @@ app.delete("/api/projects/:id", async (c) => {
   }
   await run("DELETE FROM footage_sources WHERE project_id = ?", [id]);
   await run("DELETE FROM footage_highlights WHERE project_id = ?", [id]);
+  await run("DELETE FROM search_clips WHERE project_id = ?", [id]);
+  await run("DELETE FROM highlight_searches WHERE project_id = ?", [id]);
+  // Its clips' 360 renders are its own, listed nowhere else: they go with it.
+  const rendersLeft = await dropProjectClipRenders(c.env, id);
+  if (rendersLeft > 0) return c.json({ ok: false, remaining: rendersLeft }, 202);
+  await run("DELETE FROM renders_360 WHERE project_id = ?", [id]);
+  await deleteVideoRows(id);
+  return c.json({ ok: true });
+});
+
+/** One video and what is its own: exports and their files, share link, comments, conversation. */
+async function deleteVideoRows(id: string): Promise<void> {
   // Drop each completed export's rendered file from storage before the rows go,
   // otherwise the renders/*.mp4 objects outlive the only rows that point to them
   // and are orphaned forever. Best-effort: a storage hiccup must not strand the
@@ -929,10 +1643,12 @@ app.delete("/api/projects/:id", async (c) => {
   const keys = jobs.map((j) => renderKey(j.output_url)).filter((k): k is string => k !== null);
   if (keys.length) await deleteUpload(keys).catch(() => {});
   await run("DELETE FROM share_links WHERE project_id = ?", [id]);
+  await run("DELETE FROM review_comments WHERE project_id = ?", [id]);
+  await run("DELETE FROM ask_messages WHERE project_id = ?", [id]);
+  await run("DELETE FROM ask_jobs WHERE project_id = ?", [id]);
   await run("DELETE FROM export_jobs WHERE project_id = ?", [id]);
   await run("DELETE FROM edit_projects WHERE id = ?", [id]);
-  return c.json({ ok: true });
-});
+}
 
 // ── Footage from Drive folders ──────────────────────────────────────
 // A project's own clips, from folders shared with the link: imported and
@@ -951,59 +1667,79 @@ interface FolderAdded {
   truncated: boolean;
 }
 
+/** A folder's videos, read, and how its files are to be read from now on. */
+interface PickedFolder {
+  id: string;
+  name: string;
+  videos: FolderVideo[];
+  truncated: boolean;
+  via: FolderVia;
+}
+
 async function addFolder(
   c: Context<{ Bindings: Bindings }>,
   projectId: string,
-  folder: { id: string; name: string; videos: FolderVideo[]; truncated: boolean },
+  folder: PickedFolder,
   language?: string,
 ): Promise<FolderAdded> {
   const lang = language && LANGUAGE.test(language) ? language : "en";
-  const added = await addFolderVideos(projectId, folder, folder.videos, lang);
+  const added = await addFolderVideos(projectId, folder, folder.videos, lang, folder.via);
   if (added > 0) await keepFootageMoving(c, projectId, "read");
   return { folder: { id: folder.id, name: folder.name }, found: folder.videos.length, added, truncated: folder.truncated };
+}
+
+/**
+ * A folder picked in the org's connected Drive, read through the connection.
+ * The org's folder limit is a rule about what this app may read, so it holds
+ * here as it does in the picker.
+ */
+async function readPickedFolder(
+  env: Bindings,
+  folderId: string,
+): Promise<{ name: string; videos: FolderVideo[]; truncated: boolean } | { failure: string; status: 403 | 422 }> {
+  try {
+    const limit = await driveFolder();
+    if (limit && folderId !== limit.id && DRIVE_FILE_ID.test(folderId) && !(await withinFolder(env, folderId, limit.id))) {
+      return { failure: `that folder is outside ${limit.name}, the folder this app is limited to`, status: 403 };
+    }
+    const walk = await walkDriveFolder(env, folderId);
+    return "failure" in walk ? { failure: walk.failure, status: 422 } : walk;
+  } catch (e) {
+    return {
+      failure: /not connected/i.test(String(e)) ? DRIVE_NOT_CONNECTED : "couldn't read that folder in Google Drive. Try again in a minute",
+      status: 422,
+    };
+  }
 }
 
 /** The org's Google Drive connection as a footage source, when it has one. */
 async function driveSource(env: Bindings): Promise<DriveSource | undefined> {
   if (!env.CREDENTIALS) return undefined;
-  const status = await driveStatus(env).catch(() => ({ connected: false }));
-  if (!status.connected) return undefined;
+  const status = await driveStatus(env).catch(() => null);
+  if (!status?.connected || !status.service) return undefined;
+  const service = status.service;
   const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
-  // Copies for import land in one folder of the connected account's Drive,
-  // made the first time one is needed (and again if someone deleted it).
-  const copyFolder = async (fresh: boolean): Promise<string> => {
-    const row = fresh ? null : await get<{ value: string }>("SELECT value FROM app_settings WHERE key = 'drive_copy_folder'");
-    if (row?.value) return row.value;
-    const id = await driveCreateFolder(env, "OpenVideo imports (temporary)");
-    await run(
-      `INSERT INTO app_settings (key, value, updated_at) VALUES ('drive_copy_folder', ?, datetime('now'))
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-      [id],
-    );
-    return id;
-  };
   return {
+    piece: (fileId, start, end, signal) => driveFilePiece(env, service, fileId, start, end, signal),
+    size: (fileId) => driveFileSize(env, service, fileId),
     async download(fileId) {
       try {
-        const file = await driveDownloadLink(env, fileId);
+        const file = await driveFileLink(env, fileId);
+        // Footage always has its shared link: a bigger file comes by that,
+        // a piece at a time when Drive won't hand it over whole.
+        if ("tooBig" in file) return { error: "over what one answer through the connection carries (250 MB)" };
         return { url: file.url, mimeType: file.mimeType };
       } catch (e) {
         return { error: message(e) };
       }
     },
-    async copy(fileId, name) {
-      try {
-        return { fileId: await driveCopyForImport(env, fileId, name, await copyFolder(false)) };
-      } catch {
-        try {
-          return { fileId: await driveCopyForImport(env, fileId, name, await copyFolder(true)) };
-        } catch (e) {
-          return { error: message(e) };
-        }
-      }
-    },
     remove: (fileId) => driveRemove(env, fileId),
   };
+}
+
+/** Clips wait to be read, or the picks to be put in order: model work for a delivery. */
+async function highlightsWork(projectId: string): Promise<boolean> {
+  return (await highlightsPending(projectId)) > 0 || (await rankingDue(projectId));
 }
 
 /** Book the next background step while there is work a step can do. */
@@ -1028,13 +1764,15 @@ async function advanceFootage(
   const outcome = await stepFootage(mediaCfg(c.env), projectId, {
     drive: after === "delivery" ? drive : undefined,
     startImports: !(drive && after === "read"),
+    // Pieces of a file Drive won't hand over whole take a while: deliveries only.
+    relay: after === "delivery",
   });
   // Highlights are read only on a delivery: a model call takes up to half a
   // minute, and a read answers at once. A read still keeps the chain booked.
   const highlightsMoving =
     after === "delivery"
       ? (await stepHighlights(mediaCfg(c.env), c.env.OPENROUTER_API_KEY, projectId)).moving
-      : !!c.env.OPENROUTER_API_KEY && (await highlightsPending(projectId)) > 0;
+      : !!c.env.OPENROUTER_API_KEY && (await highlightsWork(projectId));
   const nextStepAt =
     outcome.moving || highlightsMoving
       ? await keepFootageMoving(c, projectId, after)
@@ -1046,6 +1784,7 @@ async function advanceFootage(
 
 interface FootageItemRow {
   id: string;
+  source_kind: "drive" | "library";
   name: string;
   folder: string;
   status: string;
@@ -1060,6 +1799,10 @@ interface FootageItemRow {
   size: number | null;
   duration: number | null;
   media_uid: string | null;
+  upload_size: number | null;
+  upload_done: number | null;
+  /** Only where the query reads HIGHLIGHT_RANGES. */
+  highlights?: string | null;
 }
 
 function footageOut(r: FootageItemRow) {
@@ -1067,10 +1810,17 @@ function footageOut(r: FootageItemRow) {
     id: r.id,
     name: r.name,
     folder: r.folder,
+    source_kind: r.source_kind,
     status: r.status,
     error: r.error,
     // Set while the clip waits on Google Drive: when it is tried again.
     retry_at: r.retry_at,
+    // Set while a file Drive won't hand over whole comes in a piece at a time;
+    // all of it once in, while the video host processes it.
+    received:
+      r.upload_size && (r.status === "importing" || r.status === "waiting")
+        ? { bytes: r.upload_done ?? 0, size: r.upload_size }
+        : null,
     asset: r.asset_id
       ? {
           id: r.asset_id,
@@ -1080,6 +1830,7 @@ function footageOut(r: FootageItemRow) {
           size: r.size,
           duration: r.duration,
           media_uid: r.media_uid,
+          ...(r.highlights !== undefined && { highlights: highlightRanges(r.highlights) }),
         }
       : null,
     log_status: r.log_status,
@@ -1088,8 +1839,8 @@ function footageOut(r: FootageItemRow) {
   };
 }
 
-const FOOTAGE_COLUMNS = `f.id, f.name, f.folder, f.status, f.error, f.retry_at, f.log_status, f.log_error, f.asset_id,
-       a.key, a.content_type, a.size, a.duration, a.media_uid`;
+const FOOTAGE_COLUMNS = `f.id, f.source_kind, f.name, f.folder, f.status, f.error, f.retry_at, f.log_status, f.log_error, f.asset_id,
+       a.key, a.content_type, a.size, a.duration, a.media_uid, f.upload_size, f.upload_done`;
 
 function intParam(v: string | undefined, fallback: number, min: number, max: number): number {
   const n = Number.parseInt(v ?? "", 10);
@@ -1128,7 +1879,7 @@ app.get("/api/projects/:id/footage", async (c) => {
     params.push(status);
   }
   const rows = await query<FootageItemRow>(
-    `SELECT ${FOOTAGE_COLUMNS},
+    `SELECT ${FOOTAGE_COLUMNS}, ${HIGHLIGHT_RANGES},
             CASE WHEN f.log IS NULL THEN NULL
                  WHEN ? THEN f.log
                  ELSE json_object('summary', json_extract(f.log, '$.summary'),
@@ -1189,34 +1940,113 @@ app.get("/api/projects/:id/footage/:clip", async (c) => {
   return c.json(footageOut(row));
 });
 
-// Add a folder shared with the link: its videos and those in every folder
-// inside it. Adding one again adds only what is new.
+// Existing library videos are references, not copies owned by a project.
+// A bounded, searchable picker; never return playback URLs or project-owned clips.
+app.get("/api/projects/:id/library-videos", async (c) => {
+  const id = c.req.param("id");
+  if (!(await get("SELECT 1 FROM edit_projects WHERE id = ?", [id]))) return c.json({ error: "Not found" }, 404);
+  const search = (c.req.query("search") ?? "").trim().slice(0, 200);
+  const offset = intParam(c.req.query("offset"), 0, 0, 1_000_000);
+  const rows = await query<Asset & { attached: number }>(
+    `SELECT a.id, a.name, a.duration, a.size, a.media_uid, a.deleting,
+            EXISTS (SELECT 1 FROM project_footage f WHERE f.project_id = ? AND f.asset_id = a.id AND f.source_kind = 'library' AND f.status != 'removed') AS attached
+       FROM assets a WHERE a.content_type LIKE 'video/%' AND ${notClipRender("a")}
+        AND (? = '' OR instr(lower(a.name), lower(?)) > 0)
+        AND (NOT EXISTS (SELECT 1 FROM project_footage f WHERE f.asset_id = a.id AND f.source_kind = 'drive')
+      OR EXISTS (SELECT 1 FROM library_highlights h WHERE h.asset_id = a.id AND h.deleted_at IS NULL))
+      ORDER BY a.created_at DESC, a.id LIMIT 51 OFFSET ?`, [id, search, search, offset]);
+  return c.json({ items: rows.slice(0, 50).map((a) => ({ id: a.id, name: a.name, duration: a.duration, attached: !!a.attached,
+    supported: !!a.media_uid && !a.deleting, unavailable_reason: a.deleting ? "This video is being removed from the library." : !a.media_uid ? "This older upload supports timeline editing only." : null })), next_offset: rows.length > 50 ? offset + 50 : null });
+});
+
+app.post("/api/projects/:id/footage/assets", async (c) => {
+  const id = c.req.param("id");
+  if (!(await get("SELECT 1 FROM edit_projects WHERE id = ?", [id]))) return c.json({ error: "Not found" }, 404);
+  const b = await c.req.json<{ asset_id?: unknown; language?: unknown }>().catch(() => ({} as { asset_id?: unknown; language?: unknown }));
+  if (!b || Array.isArray(b) || typeof b.asset_id !== "string" || b.asset_id.length > 100 || (b.language !== undefined && (typeof b.language !== "string" || !LANGUAGE.test(b.language))))
+    return c.json({ error: "invalid_request", detail: "Choose a library video and a two-letter speech language." }, 400);
+  const asset = await get<Asset>(`SELECT a.* FROM assets a WHERE a.id = ? AND a.deleting = 0 AND ${notClipRender("a")}
+    AND (NOT EXISTS (SELECT 1 FROM project_footage f WHERE f.asset_id = a.id AND f.source_kind = 'drive')
+      OR EXISTS (SELECT 1 FROM library_highlights h WHERE h.asset_id = a.id AND h.deleted_at IS NULL))`, [b.asset_id]);
+  if (!asset) return c.json({ error: "not_found", detail: "This video is not in the shared library." }, 404);
+  if (!asset.content_type.startsWith("video/") || !asset.media_uid)
+    return c.json({ error: "unsupported_video", detail: "Highlights needs a video uploaded through the editor or imported from Drive. This older storage-only file can still be edited on the timeline." }, 422);
+  const existing = await get<{ id: string }>("SELECT id FROM project_footage WHERE project_id = ? AND source_kind = 'library' AND asset_id = ? AND status != 'removed'", [id, asset.id]);
+  if (existing) {
+    await keepFootageMoving(c, id, "read");
+    return c.json({ id: existing.id, added: false });
+  }
+  const state = await mediaState(mediaCfg(c.env), asset.media_uid);
+  if ("failure" in state) return c.json({ error: state.failure.error, detail: state.failure.detail }, 502);
+  if (!state.media.ready) return c.json({ error: "not_ready", detail: state.media.error || "This video is still being prepared. Try again when it can play." }, 409);
+  const language = typeof b.language === "string" ? b.language : "en";
+  // Logs describe the source, while highlights and people's choices belong
+  // to this project. Reuse a completed library log in the same language.
+  const logged = await get<{ log: string }>(`SELECT log FROM project_footage WHERE source_kind = 'library' AND asset_id = ?
+    AND language = ? AND log_status = 'done' AND log IS NOT NULL ORDER BY updated_at DESC LIMIT 1`, [asset.id, language]);
+  const result = await run(`INSERT OR IGNORE INTO project_footage
+    (project_id, drive_file_id, source_kind, name, language, status, asset_id, log_status, log)
+    SELECT ?, ?, 'library', name, ?, 'ready', id, ?, ? FROM assets
+      WHERE id = ? AND deleting = 0 AND EXISTS (SELECT 1 FROM edit_projects WHERE id = ?)`,
+    [id, `asset:${asset.id}`, language, logged ? "done" : null, logged?.log ?? null, asset.id, id]);
+  await run("UPDATE assets SET duration = COALESCE(duration, ?) WHERE id = ?", [state.media.duration, asset.id]);
+  const row = await get<{ id: string; status: string }>("SELECT id, status FROM project_footage WHERE project_id = ? AND source_kind = 'library' AND asset_id = ?", [id, asset.id]);
+  if (!row || row.status !== "ready") return c.json({ error: "not_found", detail: "The project or video was removed. Refresh and try again." }, 404);
+  await keepFootageMoving(c, id, "read");
+  return c.json({ id: row.id, added: result.changes > 0 }, result.changes ? 201 : 200);
+});
+
+// Removing a reference never removes media or changes a timeline. Stop work
+// first so an in-flight analysis cannot make this reference ready again.
+app.delete("/api/projects/:id/footage/assets/:asset", async (c) => {
+  await backfillHighlights();
+  const id = c.req.param("id"), asset = c.req.param("asset");
+  const row = await get<{ id: string }>("SELECT id FROM project_footage WHERE project_id = ? AND source_kind = 'library' AND asset_id = ?", [id, asset]);
+  if (row) {
+    await run("UPDATE project_footage SET status = 'removed' WHERE id = ?", [row.id]);
+    await run("DELETE FROM footage_highlights WHERE footage_id = ? AND project_id = ?", [row.id, id]);
+    await run("DELETE FROM search_clips WHERE footage_id = ?", [row.id]);
+    await run("DELETE FROM project_footage WHERE id = ?", [row.id]);
+    await run("UPDATE highlight_searches SET rank_status = 'waiting', rank_at = NULL WHERE project_id = ? AND wanted IS NOT NULL", [id]);
+  }
+  return c.json({ ok: true });
+});
+
+// Add a folder, picked in the connected Drive (`folderId`) or shared with
+// the link (`url`): its videos and those in every folder inside it. Adding
+// one again adds only what is new.
 app.post("/api/projects/:id/footage/folders", async (c) => {
   const id = c.req.param("id");
   if (!(await get("SELECT 1 AS found FROM edit_projects WHERE id = ?", [id]))) return c.json({ error: "Not found" }, 404);
-  const b = await c.req.json<{ url?: string; language?: string }>().catch(() => ({}) as { url?: string; language?: string });
+  type Body = { url?: string; folderId?: string; language?: string };
+  const b = await c.req.json<Body>().catch(() => ({}) as Body);
+  if (b.folderId !== undefined) {
+    const read = await readPickedFolder(c.env, String(b.folderId));
+    if ("failure" in read) return c.json({ error: "folder_unreadable", detail: read.failure }, read.status);
+    return c.json(await addFolder(c, id, { id: String(b.folderId), ...read, via: "drive" }, b.language), 201);
+  }
   const link = parseDriveLink(b.url ?? "");
   if (link?.kind !== "folder") return c.json({ error: "invalid_request", detail: "that isn't a Google Drive folder link" }, 400);
   const walk = await readFolder(link.id);
   if ("failure" in walk) return c.json({ error: "folder_unreadable", detail: walk.failure }, 422);
-  return c.json(await addFolder(c, id, { id: link.id, ...walk }, b.language), 201);
+  return c.json(await addFolder(c, id, { id: link.id, ...walk, via: "link" }, b.language), 201);
 });
 
 // Look in the project's folders again and take in what has been added since.
 app.post("/api/projects/:id/footage/sync", async (c) => {
   const id = c.req.param("id");
-  const sources = await query<{ folder_id: string; language: string }>(
-    "SELECT folder_id, language FROM footage_sources WHERE project_id = ?",
+  const sources = await query<{ folder_id: string; language: string; via: FolderVia }>(
+    "SELECT folder_id, language, via FROM footage_sources WHERE project_id = ?",
     [id],
   );
   if (sources.length === 0) return c.json({ error: "not_found", detail: "this project has no Drive folder" }, 404);
   const folders: (FolderAdded | { folder: { id: string }; error: string })[] = [];
   for (const s of sources) {
-    const walk = await readFolder(s.folder_id);
+    const walk = s.via === "drive" ? await readPickedFolder(c.env, s.folder_id) : await readFolder(s.folder_id);
     folders.push(
       "failure" in walk
         ? { folder: { id: s.folder_id }, error: walk.failure }
-        : await addFolder(c, id, { id: s.folder_id, ...walk }, s.language),
+        : await addFolder(c, id, { id: s.folder_id, ...walk, via: s.via }, s.language),
     );
   }
   return c.json({ added: folders.reduce((n, f) => n + ("added" in f ? f.added : 0), 0), folders });
@@ -1228,9 +2058,11 @@ app.post("/api/projects/:id/footage/retry", async (c) => {
   const imports = await run(
     `UPDATE project_footage SET status = 'waiting', error = NULL, retry_at = NULL, drive_tries = 0,
             transcode = CASE WHEN error LIKE '%bitrate exceeded%' THEN 1 ELSE transcode END, updated_at = datetime('now')
-      WHERE project_id = ? AND (status = 'failed' OR (status = 'waiting' AND retry_at IS NOT NULL))`,
+      WHERE project_id = ? AND source_kind = 'drive' AND (status = 'failed' OR (status = 'waiting' AND retry_at IS NOT NULL))`,
     [id],
   );
+  // Asking Drive again means its shared links too, held or not.
+  await run("UPDATE edit_projects SET link_held_until = NULL WHERE id = ?", [id]);
   const logs = await run(
     `UPDATE project_footage SET log_status = NULL, log_error = NULL, log_job = NULL, updated_at = datetime('now')
       WHERE project_id = ? AND log_status = 'failed'`,
@@ -1259,6 +2091,7 @@ interface HighlightListRow {
   reason: string;
   pick: "keep" | "drop" | null;
   origin: string;
+  search_id: string | null;
   name: string;
   folder: string;
   drive_file_id: string;
@@ -1283,16 +2116,35 @@ function highlightOut(r: HighlightListRow) {
     reason: r.reason,
     pick: r.pick,
     origin: r.origin,
+    // The search that found it (or a person added it to).
+    search: r.search_id,
   };
 }
 
-const PICKS = ["open", "keep", "drop", "not_dropped", "all"] as const;
+const PICKS = ["open", "keep", "drop", "not_dropped", "all", "best"] as const;
 type PickFilter = (typeof PICKS)[number];
 
-/** The WHERE for a project's highlights, narrowed by the list's and export's shared filters. */
-function highlightFilter(projectId: string, q: (k: string) => string | undefined, defaultPick: PickFilter) {
+/**
+ * A search's best `wanted` picks: the kept ones first, then the first in
+ * the order the model put them in (src/server/highlights.ts), then by score
+ * for any it hasn't placed yet. Dropping one brings in the next.
+ */
+const BEST_PICKS = `SELECT b.id FROM footage_highlights b JOIN project_footage bf ON bf.id = b.footage_id
+   WHERE b.search_id = ? AND bf.status != 'removed' AND (b.pick IS NULL OR b.pick = 'keep')
+   ORDER BY b.pick IS NULL, COALESCE(b.rank, 1000000000), b.score DESC, bf.folder, bf.name, b.src_in, b.id
+   LIMIT ?`;
+
+/**
+ * The WHERE for one search's highlights (null: every search's), narrowed by
+ * the list's and export's shared filters.
+ */
+function highlightFilter(projectId: string, searchId: string | null, q: (k: string) => string | undefined, defaultPick: PickFilter, wanted: number | null) {
   const where = ["h.project_id = ?", "f.status != 'removed'"];
   const params: unknown[] = [projectId];
+  if (searchId) {
+    where.push("h.search_id = ?");
+    params.push(searchId);
+  }
   const kind = q("kind");
   if (kind === "soundbite" || kind === "broll") {
     where.push("h.kind = ?");
@@ -1303,11 +2155,17 @@ function highlightFilter(projectId: string, q: (k: string) => string | undefined
     where.push("h.score >= ?");
     params.push(min);
   }
-  const pick = (PICKS as readonly string[]).includes(q("pick") ?? "") ? (q("pick") as PickFilter) : defaultPick;
+  let pick = (PICKS as readonly string[]).includes(q("pick") ?? "") ? (q("pick") as PickFilter) : defaultPick;
+  // Without a number asked for (or across searches), there is no best set: everything not dropped.
+  if (pick === "best" && (!wanted || !searchId)) pick = "not_dropped";
   if (pick === "open") where.push("h.pick IS NULL");
   else if (pick === "keep") where.push("h.pick = 'keep'");
   else if (pick === "drop") where.push("h.pick = 'drop'");
   else if (pick === "not_dropped") where.push("(h.pick IS NULL OR h.pick = 'keep')");
+  else if (pick === "best") {
+    where.push(`h.id IN (${BEST_PICKS})`);
+    params.push(searchId, wanted);
+  }
   const folder = q("folder")?.replace(/\/+$/, "");
   if (folder) {
     where.push("(f.folder = ? OR substr(f.folder, 1, ?) = ?)");
@@ -1316,115 +2174,281 @@ function highlightFilter(projectId: string, q: (k: string) => string | undefined
   return { where: where.join(" AND "), params, pick };
 }
 
-const HIGHLIGHT_COLUMNS = `h.id, h.footage_id, h.kind, h.src_in, h.src_out, h.text, h.speaker, h.score, h.reason, h.pick, h.origin,
-       f.name, f.folder, f.drive_file_id, f.asset_id, f.fps, f.width, f.height, a.media_uid, a.duration`;
+const HIGHLIGHT_COLUMNS = `h.id, h.footage_id, h.kind, h.src_in, h.src_out, h.text, h.speaker, h.score, h.reason, h.pick, h.origin, h.search_id,
+       f.name, f.folder, f.source_kind, f.drive_file_id, f.asset_id, f.fps, f.width, f.height, a.media_uid, a.duration`;
 
-// Ask for highlights, or ask again. Without `again`, only clips not yet read
-// (and ones that failed) are read; with it, every logged clip is read again,
-// and what a person kept or dropped stays as it is. `brief`, when given,
-// becomes the project's brief: what the video is for.
+/** `wanted` as a request gives it: a whole number of highlights, null for no number, undefined when left out. */
+function wantedOf(v: unknown): number | null | undefined | "invalid" {
+  if (v === undefined) return undefined;
+  if (v === null) return null;
+  return Number.isInteger(v) && (v as number) >= 1 && (v as number) <= MAX_WANTED ? (v as number) : "invalid";
+}
+const WANTED_INVALID = `wanted is a whole number of highlights from 1 to ${MAX_WANTED}, or null for every pick worth a look`;
+
+// Ask for highlights, as a search. With `search` (one of the project's), that
+// search: a new `brief` changes its prompt and title and reads every clip
+// again, `again` reads every clip again, and neither reads only the clips it
+// hasn't (and ones that failed) and resumes it if it was stopped. Without
+// `search`, a `brief` starts a new search; `again`, or no brief, acts on the
+// latest one (a project with none starts its first from the project's brief).
+// What a person kept or dropped always stays. `wanted`, when given, is how
+// many highlights the search wants (null: no number). No search writes the
+// project's brief: that is the editor's.
 app.post("/api/projects/:id/highlights", async (c) => {
   const id = c.req.param("id");
-  if (!(await get("SELECT 1 AS found FROM edit_projects WHERE id = ?", [id]))) return c.json({ error: "Not found" }, 404);
-  const b = await c.req.json<{ brief?: unknown; again?: unknown }>().catch(() => ({}) as { brief?: unknown; again?: unknown });
+  const project = await get<{ brief: string }>("SELECT brief FROM edit_projects WHERE id = ?", [id]);
+  if (!project) return c.json({ error: "Not found" }, 404);
+  type Body = { brief?: unknown; again?: unknown; wanted?: unknown; search?: unknown };
+  const b = await c.req.json<Body>().catch(() => ({}) as Body);
   const brief = typeof b.brief === "string" ? b.brief.trim().slice(0, 2000) : null;
+  const wanted = wantedOf(b.wanted);
+  if (wanted === "invalid") return c.json({ error: "invalid_request", detail: WANTED_INVALID }, 400);
+  const named = b.search !== undefined && b.search !== null;
+  let search = named ? await searchIn(id, String(b.search)) : null;
+  if (named && !search) return c.json({ error: "not_found", detail: "no such search in this project" }, 404);
+  if (!search && (b.again === true || brief === null)) search = await latestSearch(id);
+  const all = await searchesOf(id);
+  // The same prompt again (an agent asking twice) is the search it made, not a copy.
+  if (!search && brief) search = all.find((s) => s.brief.trim() === brief) ?? null;
+  let again = b.again === true;
+  const others = all.filter((s) => s.id !== search?.id).map((s) => s.title || fallbackTitle(s.brief));
+  if (!search) {
+    const text = brief ?? project.brief;
+    const sid = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
+    const title = await writeTitle(c.env.OPENROUTER_API_KEY, text, others);
+    // Milliseconds: two searches started in one second still keep their order.
+    await run("INSERT INTO highlight_searches (id, project_id, title, brief, created_at) VALUES (?, ?, ?, ?, strftime('%Y-%m-%d %H:%M:%f', 'now'))", [
+      sid,
+      id,
+      title,
+      text,
+    ]);
+    search = (await searchIn(id, sid))!;
+  } else if (brief !== null && brief !== search.brief) {
+    // A new prompt: a new title, and every clip read again against it.
+    const title = await writeTitle(c.env.OPENROUTER_API_KEY, brief, others);
+    await run("UPDATE highlight_searches SET brief = ?, title = ?, updated_at = datetime('now') WHERE id = ?", [brief, title, search.id]);
+    again = true;
+  }
+  if (wanted !== undefined) await setWanted(search.id, wanted);
+  await run("UPDATE highlight_searches SET stopped_at = NULL WHERE id = ?", [search.id]);
+  // Every clip it hasn't read waits in line now, so the page shows the reading at once.
   await run(
-    // A new brief is a write to the project like any other: it adds a revision,
-    // so an open editor picks it up instead of saving its old brief over it.
-    `UPDATE edit_projects SET highlights_at = COALESCE(highlights_at, datetime('now')), highlights_stopped_at = NULL,
-            brief = COALESCE(?, brief), revision = revision + (? IS NOT NULL AND ? IS NOT brief)
-      WHERE id = ?`,
-    [brief, brief, brief, id],
+    `INSERT OR IGNORE INTO search_clips (search_id, footage_id, project_id)
+     SELECT ?, id, project_id FROM project_footage WHERE project_id = ? AND status = 'ready' AND log_status = 'done'`,
+    [search.id, id],
   );
+  // (Picks this reading finds put the best in order again, as they land.)
   await run(
-    `UPDATE project_footage SET highlights_status = 'waiting', highlights_error = NULL
-      WHERE project_id = ? AND status = 'ready' AND log_status = 'done'
-        AND (highlights_status IS NULL OR highlights_status = 'failed' OR (? AND highlights_status = 'done'))`,
-    [id, b.again === true ? 1 : 0],
+    `UPDATE search_clips SET status = 'waiting', error = NULL, updated_at = datetime('now')
+      WHERE search_id = ? AND (status = 'failed' OR (? AND status = 'done'))`,
+    [search.id, again ? 1 : 0],
   );
-  const pending = await highlightsPending(id);
-  const nextStepAt = pending > 0 && c.env.OPENROUTER_API_KEY ? await keepFootageMoving(c, id, "read") : null;
-  return c.json({ ok: true, pending, next_step_at: nextStepAt, paused: c.env.OPENROUTER_API_KEY ? null : HIGHLIGHTS_NO_KEY }, 202);
+  const pending = await highlightsPending(id, search.id);
+  const nextStepAt = c.env.OPENROUTER_API_KEY && (await highlightsWork(id)) ? await keepFootageMoving(c, id, "read") : null;
+  const saved = (await searchIn(id, search.id))!;
+  return c.json(
+    {
+      ok: true,
+      search: { id: saved.id, title: saved.title, brief: saved.brief },
+      pending,
+      next_step_at: nextStepAt,
+      paused: c.env.OPENROUTER_API_KEY ? null : HIGHLIGHTS_NO_KEY,
+    },
+    202,
+  );
 });
 
-// Stop reading. Clips in line go back to how they were (read before: their
-// picks stay; never read: not asked), and clips logged later don't join until
-// highlights are asked for again. A batch already with the model still lands.
+/** The search a request names, or the latest when it names none; never another project's. */
+async function targetSearch(projectId: string, raw: unknown): Promise<Search | null> {
+  return raw === undefined || raw === null ? latestSearch(projectId) : searchIn(projectId, String(raw));
+}
+
+/** Set how many highlights a search wants; with a number, its picks wait to be put in order. */
+async function setWanted(searchId: string, wanted: number | null): Promise<void> {
+  // A person's number is put in order at once: no wait for footage still coming.
+  await run(
+    `UPDATE highlight_searches SET wanted = ?, rank_error = NULL, rank_at = NULL,
+        rank_status = CASE WHEN ? IS NULL THEN NULL ELSE 'waiting' END
+      WHERE id = ?`,
+    [wanted, wanted, searchId],
+  );
+  // No number, no order: the AI editor goes back to kept first, then score.
+  if (wanted === null) await run("UPDATE footage_highlights SET rank = NULL WHERE search_id = ? AND rank IS NOT NULL", [searchId]);
+}
+
+// How many highlights a search wants (`search`, else the latest), changed on
+// its own: the picks found so far are put in order again (one model call, in
+// the background), and nothing is read again. null: no number, every pick
+// worth a look.
+app.put("/api/projects/:id/highlights/wanted", async (c) => {
+  const id = c.req.param("id");
+  if (!(await get("SELECT 1 AS found FROM edit_projects WHERE id = ?", [id]))) return c.json({ error: "Not found" }, 404);
+  const b = await c.req.json<{ wanted?: unknown; search?: unknown }>().catch(() => ({}) as { wanted?: unknown; search?: unknown });
+  const wanted = wantedOf(b.wanted);
+  if (wanted === "invalid" || wanted === undefined) return c.json({ error: "invalid_request", detail: WANTED_INVALID }, 400);
+  const search = await targetSearch(id, b.search);
+  if (!search) return c.json({ error: "not_found", detail: "no such search in this project: ask for highlights first" }, 404);
+  await setWanted(search.id, wanted);
+  const due = await rankingDue(id, search.id);
+  const nextStepAt = c.env.OPENROUTER_API_KEY && due ? await keepFootageMoving(c, id, "read") : null;
+  return c.json({ ok: true, wanted, next_step_at: nextStepAt, paused: due && !c.env.OPENROUTER_API_KEY ? HIGHLIGHTS_NO_KEY : null });
+});
+
+// Stop a search's reading (`search`, else the latest). Clips in line go back
+// to how they were (read before: their picks stay; never read: not asked), and
+// clips logged later don't join it until it is asked again. A batch already
+// with the model still lands.
 app.post("/api/projects/:id/highlights/stop", async (c) => {
   const id = c.req.param("id");
   if (!(await get("SELECT 1 AS found FROM edit_projects WHERE id = ?", [id]))) return c.json({ error: "Not found" }, 404);
-  await run("UPDATE edit_projects SET highlights_stopped_at = datetime('now') WHERE id = ? AND highlights_at IS NOT NULL", [id]);
+  const b = await c.req.json<{ search?: unknown }>().catch(() => ({}) as { search?: unknown });
+  const search = await targetSearch(id, b.search);
+  if (!search) return c.json({ ok: true, pending: 0 });
+  await run("UPDATE highlight_searches SET stopped_at = datetime('now') WHERE id = ?", [search.id]);
   await run(
-    `UPDATE project_footage SET highlights_status = CASE
-        WHEN skip_reason IS NOT NULL OR EXISTS (SELECT 1 FROM footage_highlights h WHERE h.footage_id = project_footage.id) THEN 'done'
-        ELSE NULL END
-      WHERE project_id = ? AND highlights_status IN ('waiting', 'running')`,
-    [id],
+    `UPDATE search_clips SET status = 'done'
+      WHERE search_id = ? AND status IN ('waiting', 'running')
+        AND (skip_reason IS NOT NULL OR EXISTS (SELECT 1 FROM footage_highlights h WHERE h.footage_id = search_clips.footage_id AND h.search_id = search_clips.search_id))`,
+    [search.id],
   );
-  return c.json({ ok: true, pending: await highlightsPending(id) });
+  await run("DELETE FROM search_clips WHERE search_id = ? AND status = 'waiting'", [search.id]);
+  return c.json({ ok: true, pending: await highlightsPending(id, search.id) });
 });
 
-// The highlights, best first by default. Filters: kind=soundbite|broll,
-// min_score=2..5, pick=open|keep|drop|not_dropped|all (default all),
-// folder= (a folder and everything inside it), sort=score|clip. Pages of 100,
-// at most 1000. skipped=1 adds the clips judged not worth using, and why.
+// Delete a search, with its picks and its reading. Clips already on a
+// timeline stay, and so does the library's copy of each pick.
+app.delete("/api/projects/:id/highlights/searches/:sid", async (c) => {
+  const id = c.req.param("id");
+  const search = await searchIn(id, c.req.param("sid"));
+  if (!search) return c.json({ error: "Not found" }, 404);
+  await run("DELETE FROM footage_highlights WHERE project_id = ? AND search_id = ?", [id, search.id]);
+  await run("DELETE FROM search_clips WHERE search_id = ?", [search.id]);
+  await run("DELETE FROM highlight_searches WHERE id = ?", [search.id]);
+  return c.json({ ok: true });
+});
+
+// One search's highlights (`search`, else the latest), best first by
+// default, with the project's searches for choosing among them. Filters:
+// kind=soundbite|broll, min_score=2..5,
+// pick=best|open|keep|drop|not_dropped|all (default all), folder= (a folder
+// and everything inside it), sort=score|clip. Pages of 100, at most 1000.
+// skipped=1 adds the clips the search judged not worth using, and why.
+// pick=best is the search's best `wanted`: which they are is the model's
+// call; they are listed best scored first like the rest (the model's order
+// breaks ties; it lists a set as it read it, not by strength).
 app.get("/api/projects/:id/highlights", async (c) => {
   const id = c.req.param("id");
-  const project = await get<{ brief: string; highlights_at: string | null; highlights_stopped_at: string | null }>(
-    "SELECT brief, highlights_at, highlights_stopped_at FROM edit_projects WHERE id = ?",
-    [id],
-  );
+  const project = await get<{ brief: string }>("SELECT brief FROM edit_projects WHERE id = ?", [id]);
   if (!project) return c.json({ error: "Not found" }, 404);
   const q = (k: string) => c.req.query(k);
-  const { where, params } = highlightFilter(id, q, "all");
+  const all = await searchesOf(id);
+  const named = q("search");
+  // search=all: every search's picks together, each naming its search.
+  const allView = named === "all";
+  const search = allView ? undefined : named ? all.find((s) => s.id === named) : all[all.length - 1];
+  if (named && !allView && !search) return c.json({ error: "not_found", detail: "no such search in this project" }, 404);
+  // Searches moved from before titles existed get theirs, once, in the background.
+  if (all.some((s) => !s.title)) {
+    c.executionCtx.waitUntil(fillTitles(c.env.OPENROUTER_API_KEY, id).catch((err) => console.error("search titles:", String(err))));
+  }
   const limit = intParam(q("limit"), 100, 1, 1000);
   const offset = intParam(q("offset"), 0, 0, 1_000_000);
-  const order = q("sort") === "clip" ? "f.folder, f.name, h.src_in" : "h.score DESC, f.folder, f.name, h.src_in";
-  const rows = await query<HighlightListRow>(
-    `SELECT ${HIGHLIGHT_COLUMNS}
-       FROM footage_highlights h JOIN project_footage f ON f.id = h.footage_id LEFT JOIN assets a ON a.id = f.asset_id
-      WHERE ${where}
-      ORDER BY ${order}, h.id
-      LIMIT ? OFFSET ?`,
-    [...params, limit, offset],
-  );
-  const clips = await query<{ highlights_status: string | null; skipped: number; n: number }>(
-    `SELECT highlights_status, skip_reason IS NOT NULL AS skipped, COUNT(*) AS n FROM project_footage
-      WHERE project_id = ? AND status = 'ready' AND log_status = 'done' GROUP BY highlights_status, skipped`,
+  const wanted = search?.wanted ?? null;
+  let rows: HighlightListRow[] = [];
+  if (search || (allView && all.length)) {
+    const { where, params, pick } = highlightFilter(id, search?.id ?? null, q, "all", wanted);
+    const order =
+      q("sort") === "clip"
+        ? "f.folder, f.name, h.src_in"
+        : pick === "best"
+          ? "h.score DESC, COALESCE(h.rank, 1000000000), f.folder, f.name, h.src_in"
+          : "h.score DESC, f.folder, f.name, h.src_in";
+    rows = await query<HighlightListRow>(
+      `SELECT ${HIGHLIGHT_COLUMNS}
+         FROM footage_highlights h JOIN project_footage f ON f.id = h.footage_id LEFT JOIN assets a ON a.id = f.asset_id
+        WHERE ${where}
+        ORDER BY ${order}, h.id
+        LIMIT ? OFFSET ?`,
+      [...params, limit, offset],
+    );
+  }
+  const sid = search?.id ?? "";
+  // Across searches a clip counts once: read by any of them, failed in any.
+  const reads = allView
+    ? await query<{ status: string; skipped: number; n: number }>(
+        `SELECT sc.status, 0 AS skipped, COUNT(DISTINCT sc.footage_id) AS n
+           FROM search_clips sc JOIN project_footage f ON f.id = sc.footage_id
+          WHERE sc.project_id = ? AND sc.status IN ('done', 'failed') AND f.status = 'ready' AND f.log_status = 'done' GROUP BY sc.status`,
+        [id],
+      )
+    : await query<{ status: string; skipped: number; n: number }>(
+        `SELECT sc.status, sc.skip_reason IS NOT NULL AS skipped, COUNT(*) AS n
+           FROM search_clips sc JOIN project_footage f ON f.id = sc.footage_id
+          WHERE sc.search_id = ? AND f.status = 'ready' AND f.log_status = 'done' GROUP BY sc.status, skipped`,
+        [sid],
+      );
+  const picks = await query<{ search_id: string; kind: string; pick: string | null; n: number }>(
+    `SELECT h.search_id, h.kind, h.pick, COUNT(*) AS n FROM footage_highlights h JOIN project_footage f ON f.id = h.footage_id
+      WHERE h.project_id = ? AND f.status != 'removed' GROUP BY h.search_id, h.kind, h.pick`,
     [id],
   );
-  const picks = await query<{ kind: string; pick: string | null; n: number }>(
-    `SELECT h.kind, h.pick, COUNT(*) AS n FROM footage_highlights h JOIN project_footage f ON f.id = h.footage_id
-      WHERE h.project_id = ? AND f.status != 'removed' GROUP BY h.kind, h.pick`,
-    [id],
-  );
-  const clipCount = (pick: (r: { highlights_status: string | null; skipped: number }) => boolean) =>
-    clips.filter(pick).reduce((sum, r) => sum + r.n, 0);
-  const pickCount = (pick: (r: { kind: string; pick: string | null }) => boolean) =>
-    picks.filter(pick).reduce((sum, r) => sum + r.n, 0);
-  const pending = clipCount((r) => r.highlights_status === "waiting" || r.highlights_status === "running");
-  const nextStepAt = pending > 0 && c.env.OPENROUTER_API_KEY ? await keepFootageMoving(c, id, "read") : null;
+  const preparation = await get<{ total: number; preparing: number; logging: number; failed: number; logged: number }>(
+    `SELECT COUNT(*) AS total,
+      COALESCE(SUM(status IN ('waiting', 'importing') OR (status = 'ready' AND (log_status IS NULL OR log_status IN ('preparing', 'running')))), 0) AS preparing,
+      COALESCE(SUM(status = 'ready' AND (log_status IS NULL OR log_status IN ('preparing', 'running'))), 0) AS logging,
+      COALESCE(SUM(status = 'failed' OR log_status = 'failed'), 0) AS failed,
+      COALESCE(SUM(status = 'ready' AND log_status = 'done'), 0) AS logged
+     FROM project_footage WHERE project_id = ? AND status != 'removed'`, [id]);
+  const readCount = (pick: (r: { status: string; skipped: number }) => boolean) => reads.filter(pick).reduce((sum, r) => sum + r.n, 0);
+  const pickCount = (pick: (r: { search_id: string; kind: string; pick: string | null }) => boolean) =>
+    picks.filter((r) => (allView || r.search_id === sid) && pick(r)).reduce((sum, r) => sum + r.n, 0);
+  const logged = preparation?.logged ?? 0;
+  // A search not stopped takes in every logged clip: one with no row yet is
+  // waiting for the next step to add it (highlightsPending counts it too).
+  const pendingOf = new Map<string, number>();
+  for (const s of all) pendingOf.set(s.id, await highlightsPending(id, s.id));
+  const pending = search ? (pendingOf.get(search.id) ?? 0) : allView ? [...pendingOf.values()].reduce((a, b) => a + b, 0) : 0;
+  const rankDue = search ? await rankingDue(id, search.id) : false;
+  const nextStepAt = (preparation?.logging ?? 0) > 0 || (c.env.OPENROUTER_API_KEY && (await highlightsWork(id)))
+    ? await keepFootageMoving(c, id, "read") : null;
   const skipped =
-    q("skipped") === "1"
+    search && q("skipped") === "1"
       ? await query<{ id: string; name: string; folder: string; skip_reason: string; asset_id: string | null; media_uid: string | null; duration: number | null }>(
-          `SELECT f.id, f.name, f.folder, f.skip_reason, f.asset_id, a.media_uid, a.duration
-             FROM project_footage f LEFT JOIN assets a ON a.id = f.asset_id
-            WHERE f.project_id = ? AND f.status = 'ready' AND f.skip_reason IS NOT NULL
+          `SELECT f.id, f.name, f.folder, sc.skip_reason, f.asset_id, a.media_uid, a.duration
+             FROM search_clips sc JOIN project_footage f ON f.id = sc.footage_id LEFT JOIN assets a ON a.id = f.asset_id
+            WHERE sc.search_id = ? AND f.status = 'ready' AND sc.skip_reason IS NOT NULL
             ORDER BY f.folder, f.name`,
-          [id],
+          [search.id],
         )
       : undefined;
   return c.json({
-    asked: !!project.highlights_at,
-    stopped: !!project.highlights_stopped_at,
-    brief: project.brief,
+    // The project's searches, oldest first, each with how many picks it has
+    // and whether it is still reading; `search` is the one shown.
+    searches: all.map((s) => ({
+      id: s.id,
+      title: s.title || fallbackTitle(s.brief),
+      brief: s.brief,
+      picks: picks.filter((r) => r.search_id === s.id).reduce((sum, r) => sum + r.n, 0),
+      reading: (pendingOf.get(s.id) ?? 0) > 0,
+    })),
+    search: search ? { id: search.id, title: search.title || fallbackTitle(search.brief), brief: search.brief } : null,
+    all: allView,
+    asked: allView ? all.length > 0 : !!search,
+    stopped: !!search?.stopped_at,
+    // The shown search's prompt; before any search, the project's brief, to start from.
+    brief: search?.brief ?? project.brief,
     clips: {
-      logged: clipCount(() => true),
-      done: clipCount((r) => r.highlights_status === "done"),
+      total: preparation?.total ?? 0,
+      preparing: preparation?.preparing ?? 0,
+      preparation_failed: preparation?.failed ?? 0,
+      logged,
+      done: readCount((r) => r.status === "done"),
       pending,
-      failed: clipCount((r) => r.highlights_status === "failed"),
-      skipped: clipCount((r) => r.highlights_status === "done" && r.skipped === 1),
-      not_asked: clipCount((r) => r.highlights_status === null),
+      failed: readCount((r) => r.status === "failed"),
+      skipped: readCount((r) => r.status === "done" && r.skipped === 1),
+      // Logged clips a stopped search never took in.
+      not_asked: search?.stopped_at ? Math.max(0, logged - readCount(() => true)) : 0,
     },
     counts: {
       total: pickCount(() => true),
@@ -1433,8 +2457,14 @@ app.get("/api/projects/:id/highlights", async (c) => {
       kept: pickCount((r) => r.pick === "keep"),
       dropped: pickCount((r) => r.pick === "drop"),
       open: pickCount((r) => r.pick === null),
+      best: wanted ? Math.min(wanted, pickCount((r) => r.pick !== "drop")) : 0,
     },
-    paused: project.highlights_at && pending > 0 && !c.env.OPENROUTER_API_KEY ? HIGHLIGHTS_NO_KEY : null,
+    // How many the search wants (null: every pick worth a look), and where
+    // putting them in order stands: `due`, it runs on the next step; waiting
+    // and not due, footage is still coming in and it runs again shortly.
+    wanted,
+    ranking: search && wanted ? { status: search.rank_status, error: search.rank_error, due: rankDue } : null,
+    paused: (search || allView) && (pending > 0 || rankDue) && !c.env.OPENROUTER_API_KEY ? HIGHLIGHTS_NO_KEY : null,
     next_step_at: nextStepAt,
     highlights: rows.map(highlightOut),
     next_offset: rows.length === limit ? offset + limit : null,
@@ -1486,12 +2516,12 @@ app.patch("/api/projects/:id/highlights/:hid", async (c) => {
   return c.json(highlightOut(updated!));
 });
 
-// A person's own pick, for a part the model passed over or a clip it skipped.
-// It starts out kept.
+// A person's own pick, for a part the model passed over or a clip it skipped,
+// in a search (`search`, else the latest). It starts out kept.
 app.post("/api/projects/:id/highlights/items", async (c) => {
   const id = c.req.param("id");
   const b = await c.req
-    .json<{ clip?: unknown; start?: unknown; end?: unknown; kind?: unknown; text?: unknown }>()
+    .json<{ clip?: unknown; start?: unknown; end?: unknown; kind?: unknown; text?: unknown; search?: unknown }>()
     .catch(() => ({}) as Record<string, unknown>);
   const clip = await get<{ id: string; duration: number | null }>(
     `SELECT f.id, a.duration FROM project_footage f JOIN assets a ON a.id = f.asset_id WHERE f.project_id = ? AND f.id = ? AND f.status = 'ready'`,
@@ -1505,11 +2535,24 @@ app.post("/api/projects/:id/highlights/items", async (c) => {
   if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end > length + 0.05 || end - start < 0.2) {
     return c.json({ error: "invalid_request", detail: "start and end must lie inside the clip, end after start" }, 400);
   }
+  let search = await targetSearch(id, b.search);
+  if (!search && (b.search === undefined || b.search === null)) {
+    // A pick added before any search: it gets one of its own, stopped, so
+    // nothing is read until someone asks.
+    const sid = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
+    await run(
+      "INSERT INTO highlight_searches (id, project_id, title, created_at, stopped_at) VALUES (?, ?, 'Your picks', strftime('%Y-%m-%d %H:%M:%f', 'now'), datetime('now'))",
+      [sid, id],
+    );
+    search = await searchIn(id, sid);
+  }
+  if (!search) return c.json({ error: "not_found", detail: "no such search in this project" }, 404);
   const hid = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
   await run(
-    `INSERT INTO footage_highlights (id, project_id, footage_id, kind, src_in, src_out, text, score, reason, pick, origin)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 3, '', 'keep', 'person')`,
-    [hid, id, clip.id, kind, Math.round(start * 100) / 100, Math.round(Math.min(end, length) * 100) / 100, typeof b.text === "string" ? b.text.trim().slice(0, 1000) : ""],
+    `INSERT INTO footage_highlights (id, project_id, search_id, footage_id, kind, src_in, src_out, text, score, reason, pick, origin)
+     SELECT ?, ?, ?, ?, ?, ?, ?, ?, 3, '', 'keep', 'person'
+       WHERE EXISTS (SELECT 1 FROM project_footage WHERE id = ? AND project_id = ? AND status = 'ready')`,
+    [hid, id, search.id, clip.id, kind, Math.round(start * 100) / 100, Math.round(Math.min(end, length) * 100) / 100, typeof b.text === "string" ? b.text.trim().slice(0, 1000) : "", clip.id, id],
   );
   const row = await get<HighlightListRow>(
     `SELECT ${HIGHLIGHT_COLUMNS}
@@ -1517,18 +2560,24 @@ app.post("/api/projects/:id/highlights/items", async (c) => {
       WHERE h.id = ?`,
     [hid],
   );
-  return c.json(highlightOut(row!), 201);
+  if (!row) return c.json({ error: "not_found", detail: "The video was removed from this project." }, 404);
+  return c.json(highlightOut(row), 201);
 });
 
 // The highlights as a file for an editor's own software. format=csv (a sheet)
 // or xml (a Premiere Pro / DaVinci Resolve timeline). Same filters as the
-// list; by default everything not dropped.
+// list, for one search (`search`, else the latest; pick=best: its best
+// `wanted`); by default everything not dropped.
 app.get("/api/projects/:id/highlights/export", async (c) => {
   const id = c.req.param("id");
   const project = await get<{ name: string }>("SELECT name FROM edit_projects WHERE id = ?", [id]);
   if (!project) return c.json({ error: "Not found" }, 404);
   const q = (k: string) => c.req.query(k);
-  const { where, params } = highlightFilter(id, q, "not_dropped");
+  // search=all: every search's picks in one file.
+  const allView = q("search") === "all";
+  const search = allView ? null : await targetSearch(id, q("search"));
+  if (!search && !allView) return c.json({ error: "not_found", detail: "no such search in this project: ask for highlights first" }, 404);
+  const { where, params } = highlightFilter(id, search?.id ?? null, q, "not_dropped", search?.wanted ?? null);
   const rows = await query<HighlightListRow>(
     `SELECT ${HIGHLIGHT_COLUMNS}
        FROM footage_highlights h JOIN project_footage f ON f.id = h.footage_id LEFT JOIN assets a ON a.id = f.asset_id
@@ -1537,7 +2586,9 @@ app.get("/api/projects/:id/highlights/export", async (c) => {
       LIMIT 5000`,
     params,
   );
-  const base = `${project.name.replace(/[^\w .-]+/g, "").trim() || "highlights"} highlights`;
+  // "Kite trip Clean landings": a file per search, told apart by its title.
+  const title = search ? search.title || fallbackTitle(search.brief) : "All highlights";
+  const base = `${`${project.name} - ${title}`.replace(/[^\w .-]+/g, "").trim() || "highlights"}`;
   const format = q("format") === "xml" ? "xml" : "csv";
   if (format === "csv") {
     return new Response(highlightsCsv(rows), {
@@ -1552,7 +2603,7 @@ app.get("/api/projects/:id/highlights/export", async (c) => {
   // found without relinking; fps= sets the timeline's rate.
   const fps = Number(q("fps"));
   const xml = highlightsXml(
-    `${project.name.trim() || "Highlights"} highlights`,
+    `${project.name.trim() || "Highlights"}: ${title}`,
     rows.map((r) => ({
       kind: r.kind,
       src_in: r.src_in,
@@ -1684,12 +2735,49 @@ app.post("/api/projects/:id/export", async (c) => {
     );
   }
 
-  const b = (await c.req.json<{ quality?: string }>().catch(() => ({}))) as { quality?: string };
+  // A 360 clip exports from its render (shared/render360.ts). One never
+  // rendered, still rendering, failed, trimmed past its render or aimed again
+  // since is named, never exported as the camera's preview.
+  const named = renderIds(parsed.edl);
+  const unnamed = [...new Set(parsed.edl.main.elements.flatMap((el) => (el.type === "video" && !el.render360 && el.src.startsWith("asset:") ? [el.src.slice(6)] : [])))];
+  const previews = new Set<string>();
+  // In chunks: D1 binds at most 100 values a statement.
+  for (let k = 0; k < unnamed.length; k += 90) {
+    const ids = unnamed.slice(k, k + 90);
+    for (const a of await query<{ id: string; name: string }>(`SELECT id, name FROM assets WHERE id IN (${ids.map(() => "?").join(",")})`, ids)) {
+      if (isInsta360Preview(a.name)) previews.add(`asset:${a.id}`);
+    }
+  }
+  if (named.length || previews.size) {
+    const moments = named.length
+      ? await renderedMoments(c.env, new URL(c.req.url).origin, (await projectOf(project.id)) ?? project.id, named)
+      : new Map();
+    const swapped = withRenders(parsed.edl, moments, (src) => previews.has(src));
+    if (swapped.notRendered.length) {
+      // Said in the clips' own words; the editor shows each clip's state on the timeline.
+      return c.json({ error: "render_360_not_ready", detail: swapped.notRendered.map(({ i, why }) => notRenderedLine(i, why)).join(" ") }, 422);
+    }
+    parsed.edl = swapped.edl;
+  }
+  parsed.edl = withoutAims(parsed.edl);
+
+  const b = (await c.req.json<{ quality?: string; format?: string | null }>().catch(() => ({}))) as {
+    quality?: string;
+    format?: string | null;
+  };
   const quality = ["draft", "standard", "high"].includes(b.quality ?? "") ? b.quality! : "standard";
+  const format = b.format ?? null;
+  if (format !== null && !findFormat(parsed.edl, format)) {
+    return c.json(
+      { error: "format_unknown", detail: `${format} is not one of this project's formats`, path: "/formats" },
+      422,
+    );
+  }
   const cfg = { servicesUrl: c.env.SERVICES_URL, token: c.env.CLAWNIFY_TOKEN };
 
-  const res = await run("INSERT INTO export_jobs (project_id, status) VALUES (?, 'exporting')", [
+  const res = await run("INSERT INTO export_jobs (project_id, status, format) VALUES (?, 'exporting', ?)", [
     project.id,
+    format,
   ]);
   const jobId = res.lastInsertRowid as number;
 
@@ -1699,9 +2787,10 @@ app.post("/api/projects/:id/export", async (c) => {
   // with no render at all, failing only when a read noticed, 15 minutes on.
   const handover: Promise<{ ok: true } | ExportFailure> = (async () => {
     try {
-      const resolved = await resolveEdlSources(parsed.edl, cfg);
+      const resolved = await resolveEdlSources(renderDoc(parsed.edl, format), cfg);
       if ("failure" in resolved) return resolved.failure;
-      const started = await startEdit(resolved.edl, { quality, filename: `${makeKey(project.name)}.mp4` }, cfg);
+      const name = format ? `${project.name} ${format.replace(":", "x")}` : project.name;
+      const started = await startEdit(resolved.edl, { quality, filename: `${makeKey(name)}.mp4` }, cfg);
       if ("failure" in started) return started.failure;
       // The render is on its way; reads of this job settle it (settleExport).
       await run("UPDATE export_jobs SET service_job_id = ?, updated_at = datetime('now') WHERE id = ?", [
@@ -1742,6 +2831,8 @@ interface ShareLink {
   token: string;
   project_id: string;
   export_id: number;
+  /** 1: viewers can comment. */
+  comments: number;
   created_at: string;
 }
 
@@ -1767,6 +2858,7 @@ async function shareOut(c: { req: { url: string } }, projectId: string) {
     exported_at: link.exported_at,
     // A finished export newer than the one viewers see.
     newer_export: latest && latest.id !== link.export_id ? latest.id : null,
+    comments: link.comments === 1,
     created_at: link.created_at,
   };
 }
@@ -1791,9 +2883,67 @@ app.put("/api/projects/:id/share", async (c) => {
   return c.json(await shareOut(c, id));
 });
 
+// Lets viewers comment, or stops new comments (the ones left stay).
+app.patch("/api/projects/:id/share", async (c) => {
+  const id = c.req.param("id");
+  const body = await c.req.json().catch(() => null);
+  if (typeof body?.comments !== "boolean") return c.json({ error: "comments: true or false" }, 400);
+  const res = await run("UPDATE share_links SET comments = ? WHERE project_id = ?", [body.comments ? 1 : 0, id]);
+  if (!res.changes) return c.json({ error: "no_link", detail: "create a link first" }, 404);
+  return c.json(await shareOut(c, id));
+});
+
 app.delete("/api/projects/:id/share", async (c) => {
   await run("DELETE FROM share_links WHERE project_id = ?", [c.req.param("id")]);
   return c.json({ url: null, can_share: true });
+});
+
+// ── Review comments (comments.ts) ────────────────────────────────────
+
+interface ReviewComment {
+  id: string;
+  project_id: string;
+  export_id: number;
+  at: number | null;
+  body: string;
+  author: string;
+  resolved_at: string | null;
+  created_at: string;
+}
+
+// Every comment on the project, newest first, with when each one's export
+// read the cut (`cut_at`, the export's request: the EDL is read then, and a
+// render can take minutes): a comment's time is in that export, and the cut
+// may have changed since. `shared_export_id` is the export the link plays now.
+app.get("/api/projects/:id/comments", async (c) => {
+  const id = c.req.param("id");
+  const project = await get<{ updated_at: string }>("SELECT updated_at FROM edit_projects WHERE id = ?", [id]);
+  if (!project) return c.json({ error: "Project not found" }, 404);
+  const comments = await query<ReviewComment & { cut_at: string | null }>(
+    `SELECT r.*, e.created_at AS cut_at FROM review_comments r
+       LEFT JOIN export_jobs e ON e.id = r.export_id
+      WHERE r.project_id = ? ORDER BY r.created_at DESC, r.id LIMIT ?`,
+    [id, MAX_PROJECT_COMMENTS],
+  );
+  const link = await get<{ export_id: number }>("SELECT export_id FROM share_links WHERE project_id = ?", [id]);
+  return c.json({ comments, shared_export_id: link?.export_id ?? null, project_updated_at: project.updated_at });
+});
+
+app.patch("/api/projects/:id/comments/:cid", async (c) => {
+  const body = await c.req.json().catch(() => null);
+  if (typeof body?.resolved !== "boolean") return c.json({ error: "resolved: true or false" }, 400);
+  const res = await run(
+    `UPDATE review_comments SET resolved_at = ${body.resolved ? "COALESCE(resolved_at, datetime('now'))" : "NULL"}
+      WHERE id = ? AND project_id = ?`,
+    [c.req.param("cid"), c.req.param("id")],
+  );
+  if (!res.changes) return c.json({ error: "Comment not found" }, 404);
+  return c.json({ ok: true });
+});
+
+app.delete("/api/projects/:id/comments/:cid", async (c) => {
+  await run("DELETE FROM review_comments WHERE id = ? AND project_id = ?", [c.req.param("cid"), c.req.param("id")]);
+  return c.json({ ok: true });
 });
 
 // The public half: the only routes reachable without signing in (clawnify.json
@@ -1802,8 +2952,8 @@ app.delete("/api/projects/:id/share", async (c) => {
 
 /** The link's project and the export it is pinned to, if the link is live. */
 async function sharedExport(token: string) {
-  return get<{ name: string; export_id: number; output_url: string | null }>(
-    `SELECT p.name, s.export_id, e.output_url
+  return get<{ name: string; project_id: string; export_id: number; output_url: string | null; duration: number | null; comments: number }>(
+    `SELECT p.name, s.project_id, s.export_id, e.output_url, e.duration, s.comments
        FROM share_links s
        JOIN edit_projects p ON p.id = s.project_id
        JOIN export_jobs e ON e.id = s.export_id AND e.status = 'completed'
@@ -1821,7 +2971,74 @@ app.get("/s/:token", async (c) => {
   if (!shared) {
     return c.html(notePage("This link doesn't work", "It may have been turned off. Ask whoever sent it for a new one."), 404);
   }
-  return c.html(sharePage(shared.name, `/s/${encodeURIComponent(c.req.param("token"))}/video?v=${shared.export_id}`));
+  const base = `/s/${encodeURIComponent(c.req.param("token"))}`;
+  const review = shared.comments
+    ? { comments: await linkComments(shared.project_id, shared.export_id), post: `${base}/comments`, v: shared.export_id }
+    : undefined;
+  return c.html(sharePage(shared.name, `${base}/video?v=${shared.export_id}`, review));
+});
+
+/** The comments viewers of a link see: those on the export it plays. */
+async function linkComments(projectId: string, exportId: number): Promise<PublicComment[]> {
+  const rows = await query<ReviewComment>(
+    "SELECT * FROM review_comments WHERE project_id = ? AND export_id = ? ORDER BY created_at, id LIMIT ?",
+    [projectId, exportId, MAX_PROJECT_COMMENTS],
+  );
+  return rows.map((r) => ({
+    id: r.id,
+    at: r.at,
+    body: r.body,
+    author: r.author,
+    resolved: r.resolved_at !== null,
+    created_at: r.created_at,
+  }));
+}
+
+// A viewer's comment. Answers with the link's comments, so the page shows
+// what others left meanwhile too.
+app.post("/s/:token/comments", async (c) => {
+  for (const [k, v] of Object.entries(PUBLIC_HEADERS)) c.header(k, v);
+  c.header("Cache-Control", "no-store");
+  const shared = await sharedExport(c.req.param("token"));
+  if (!shared) return c.json({ error: "not_found", detail: "This link doesn't work any more." }, 404);
+  if (!shared.comments) return c.json({ error: "comments_off", detail: "Comments are turned off for this video." }, 403);
+  if (Number(c.req.header("Content-Length") ?? 0) > 8192) {
+    return c.json({ error: "too_large", detail: "That comment is too long." }, 413);
+  }
+  const text = await c.req.text();
+  if (text.length > 8192) return c.json({ error: "too_large", detail: "That comment is too long." }, 413);
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    raw = null;
+  }
+  const parsed = parseComment(raw, shared.duration);
+  if (!parsed.ok) return c.json({ error: "invalid", detail: parsed.detail }, 400);
+  const { v, at, body, author } = parsed.value;
+  if (v !== shared.export_id) {
+    return c.json({ error: "moved", detail: "This link now plays a newer version. Reload the page to comment on it." }, 409);
+  }
+  const counts = await get<{ total: number; recent: number }>(
+    `SELECT COUNT(*) AS total,
+            COALESCE(SUM(created_at >= datetime('now', '-1 minute')), 0) AS recent
+       FROM review_comments WHERE project_id = ?`,
+    [shared.project_id],
+  );
+  if ((counts?.recent ?? 0) >= COMMENTS_PER_MINUTE) {
+    return c.json({ error: "busy", detail: "Too many comments at once. Wait a minute and send it again." }, 429);
+  }
+  if ((counts?.total ?? 0) >= MAX_PROJECT_COMMENTS) {
+    return c.json({ error: "full", detail: "This video has as many comments as it can take." }, 429);
+  }
+  await run("INSERT INTO review_comments (project_id, export_id, at, body, author) VALUES (?, ?, ?, ?, ?)", [
+    shared.project_id,
+    v,
+    at,
+    body,
+    author,
+  ]);
+  return c.json({ comments: await linkComments(shared.project_id, v) }, 201);
 });
 
 // `v` names the export the page was rendered with. Only the pinned one is

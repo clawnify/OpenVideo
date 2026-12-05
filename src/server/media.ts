@@ -17,6 +17,8 @@ const DEFAULT_SERVICES_URL = "https://services.clawnify.com";
 export interface MediaConfig {
   servicesUrl?: string;
   token?: string;
+  /** Background steps must not keep a lease alive on an unbounded HTTP call. */
+  timeoutMs?: number;
 }
 
 export interface MediaFailure {
@@ -67,6 +69,7 @@ async function call<T>(
   }
   const res = await fetch(`${cfg.servicesUrl || DEFAULT_SERVICES_URL}/media${path}`, {
     ...init,
+    signal: init.signal ?? (cfg.timeoutMs ? AbortSignal.timeout(cfg.timeoutMs) : undefined),
     headers: {
       Authorization: `Bearer ${cfg.token}`,
       ...(init.body ? { "Content-Type": "application/json" } : {}),
@@ -144,12 +147,65 @@ export async function openMediaUpload(
   size: number,
   name: string,
   maxDurationSeconds?: number,
-): Promise<{ id: string; uploadUrl: string } | { failure: MediaFailure }> {
-  const res = await call<{ id: string; upload_url: string }>(cfg, "/uploads", {
+): Promise<{ id: string; uploadUrl: string; expiresAt: string | null } | { failure: MediaFailure }> {
+  const res = await call<{ id: string; upload_url: string; expires_at?: string }>(cfg, "/uploads", {
     method: "POST",
     body: JSON.stringify({ size, name, ...(maxDurationSeconds ? { max_duration_seconds: maxDurationSeconds } : {}) }),
   });
-  return "failure" in res ? res : { id: res.data.id, uploadUrl: res.data.upload_url };
+  return "failure" in res ? res : { id: res.data.id, uploadUrl: res.data.upload_url, expiresAt: res.data.expires_at ?? null };
+}
+
+// ── Originals: footage above 1080p ──────────────────────────────────────────
+// Every copy the service makes of a video stops at 1080p, so a larger source
+// is sent in parts to the service's own storage, which keeps it as sent for
+// exports above 1080p, and the service makes its playable copy from there.
+
+export interface OriginalUpload {
+  id: string;
+  upload_id: string;
+  part_size: number;
+  parts: number;
+}
+
+export async function openOriginal(
+  cfg: MediaConfig,
+  file: { size: number; width: number; height: number; name: string },
+): Promise<{ upload: OriginalUpload } | { failure: MediaFailure }> {
+  const res = await call<OriginalUpload>(cfg, "/originals", { method: "POST", body: JSON.stringify(file) });
+  return "failure" in res ? res : { upload: res.data };
+}
+
+/** A link to PUT each of these parts to. */
+export async function originalPartLinks(
+  cfg: MediaConfig,
+  id: string,
+  uploadId: string,
+  partNumbers: number[],
+): Promise<{ urls: Record<string, string> } | { failure: MediaFailure }> {
+  const res = await call<{ urls: Record<string, string> }>(cfg, `/originals/${id}/parts`, {
+    method: "POST",
+    body: JSON.stringify({ upload_id: uploadId, part_numbers: partNumbers }),
+  });
+  return "failure" in res ? res : { urls: res.data.urls };
+}
+
+/** Join the parts. The answer is the video the service now makes from the original. */
+export async function finishOriginal(
+  cfg: MediaConfig,
+  id: string,
+  uploadId: string,
+  parts: { part_number: number; etag: string }[],
+  name: string,
+): Promise<{ media: MediaState } | { failure: MediaFailure }> {
+  const res = await call<MediaState>(cfg, `/originals/${id}/complete`, {
+    method: "POST",
+    body: JSON.stringify({ upload_id: uploadId, parts, name }),
+  });
+  return "failure" in res ? res : { media: res.data };
+}
+
+export async function abandonOriginal(cfg: MediaConfig, id: string, uploadId: string): Promise<void> {
+  await call(cfg, `/originals/${id}?upload_id=${encodeURIComponent(uploadId)}`, { method: "DELETE" });
 }
 
 export async function mediaState(cfg: MediaConfig, uid: string): Promise<{ media: MediaState } | { failure: MediaFailure }> {
@@ -213,6 +269,12 @@ export async function mediaFacts(
   return { fps: rates.length ? Math.max(...rates) : null, width: state.media.width, height: state.media.height };
 }
 
+/**
+ * Delete a video on the media service. One already gone counts as deleted.
+ * Any other refusal throws: the caller keeps its row and tries again, rather
+ * than forgetting a copy that still counts against the org's storage.
+ */
 export async function deleteMedia(cfg: MediaConfig, uid: string): Promise<void> {
-  await call(cfg, `/${uid}`, { method: "DELETE" });
+  const res = await call(cfg, `/${uid}`, { method: "DELETE" });
+  if ("failure" in res && res.failure.error !== "not_found") throw new Error(res.failure.detail);
 }

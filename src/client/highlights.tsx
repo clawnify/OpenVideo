@@ -11,15 +11,21 @@ import {
   Check,
   ChevronRight,
   Download,
+  Film,
+  ListOrdered,
   Loader2,
+  Plus,
   RotateCcw,
+  Pencil,
   Sparkles,
   Square,
   Star,
+  Trash2,
   X,
 } from "lucide-react";
 import { api, frameUrl, MediaVideo, type Asset } from "./edit";
-import { EmptyState, Kbd, Popover, PopoverContent, PopoverTrigger, SelectTrigger, btnGhost, btnIcon, btnPrimary, btnSecondary, card } from "./ui";
+import { isPreview360, Render360 } from "./render360";
+import { EmptyState, Kbd, Popover, PopoverContent, PopoverTrigger, Segmented, SelectTrigger, btnDanger, btnGhost, btnIcon, btnPrimary, btnSecondary, card } from "./ui";
 
 type Kind = "soundbite" | "broll";
 type Pick = "keep" | "drop" | null;
@@ -45,6 +51,8 @@ interface Highlight {
   reason: string;
   pick: Pick;
   origin: string;
+  /** The search that found it. */
+  search: string | null;
 }
 
 interface SkippedClip {
@@ -56,12 +64,33 @@ interface SkippedClip {
   duration: number | null;
 }
 
+/** One prompt read against every clip, with its own picks (src/server/searches.ts). */
+interface SearchSummary {
+  id: string;
+  /** Short, written from the prompt. */
+  title: string;
+  brief: string;
+  /** How many picks it has, as the line above the searches counts them. */
+  picks: number;
+  /** Clips are still being read for it. */
+  reading: boolean;
+}
+
 interface HighlightList {
+  /** The project's searches, oldest first; `search` is the one shown. */
+  searches: SearchSummary[];
+  search: { id: string; title: string; brief: string } | null;
+  /** Every search's picks together (search=all), each naming its search. */
+  all: boolean;
   asked: boolean;
   stopped: boolean;
   brief: string;
-  clips: { logged: number; done: number; pending: number; failed: number; skipped: number; not_asked: number };
-  counts: { total: number; soundbites: number; broll: number; kept: number; dropped: number; open: number };
+  clips: { total: number; preparing: number; preparation_failed: number; logged: number; done: number; pending: number; failed: number; skipped: number; not_asked: number };
+  counts: { total: number; soundbites: number; broll: number; kept: number; dropped: number; open: number; best: number };
+  /** How many highlights the video wants; null: every pick worth a look. */
+  wanted: number | null;
+  /** Choosing the best `wanted`: `due`, it runs on the next step. */
+  ranking: { status: "waiting" | "running" | "done" | "failed" | null; error: string | null; due: boolean } | null;
   paused: string | null;
   highlights: Highlight[];
   next_offset: number | null;
@@ -71,12 +100,24 @@ interface HighlightList {
 interface Filters {
   kind: "" | Kind;
   min: number;
-  pick: "all" | "open" | "keep" | "drop";
+  pick: "best" | "all" | "open" | "keep" | "drop";
   folder: string;
   sort: "score" | "clip";
 }
 
 const PAGE = 200;
+/** The most highlights a project can ask for (MAX_WANTED on the server). */
+const MAX_WANTED = 200;
+
+/** A typed number of highlights: null for none, NaN when it isn't one. */
+function wantedValue(text: string): number | null {
+  if (!text.trim()) return null;
+  const n = Number(text);
+  return Number.isInteger(n) && n >= 1 && n <= MAX_WANTED ? n : Number.NaN;
+}
+
+/** Choosing the best is under way, or will be shortly. */
+const choosing = (l: HighlightList) => !!l.ranking && (l.ranking.status === "running" || (l.ranking.status === "waiting" && l.ranking.due));
 
 /** Seconds → "M:SS.s": a position in a clip. */
 function clock(t: number): string {
@@ -84,8 +125,9 @@ function clock(t: number): string {
   return `${m}:${(t - m * 60).toFixed(1).padStart(4, "0")}`;
 }
 
-function query(f: Filters, offset: number, extra = ""): string {
+function query(f: Filters, offset: number, search: string, extra = ""): string {
   const p = new URLSearchParams({ limit: String(PAGE), offset: String(offset), sort: f.sort, pick: f.pick });
+  if (search) p.set("search", search);
   if (f.kind) p.set("kind", f.kind);
   if (f.min > 1) p.set("min_score", String(f.min));
   if (f.folder) p.set("folder", f.folder);
@@ -117,7 +159,12 @@ export function HighlightsRoute({ id, navigate }: { id: string; navigate: (to: s
   const [nextOffset, setNextOffset] = useState<number | null>(null);
   const [filters, setFilters] = useState<Filters>({ kind: "", min: 1, pick: "all", folder: "", sort: "score" });
   const [selected, setSelected] = useState<string | null>(null);
+  // The search shown: "all" (every search's picks, where the page opens) or one search's id.
+  const [searchId, setSearchId] = useState<string>("all");
   const [folders, setFolders] = useState<string[]>([]);
+  // The first clips, as the editor lists them, for the stack beside the count.
+  const [preview, setPreview] = useState<(Asset | null)[]>([]);
+  const [footageRev, setFootageRev] = useState(0);
   const [err, setErr] = useState("");
   const [showSkipped, setShowSkipped] = useState(false);
 
@@ -126,16 +173,24 @@ export function HighlightsRoute({ id, navigate }: { id: string; navigate: (to: s
       .get<{ name: string }>(`/api/projects/${id}`)
       .then((p) => setName(p.name))
       .catch((e) => setErr(String(e.message || e)));
+  }, [id]);
+
+  useEffect(() => {
     // The folders, for the camera filter: the short list form of the footage.
     api
-      .get<{ items: { folder: string }[] }>(`/api/projects/${id}/footage?logs=0&step=0&limit=3000`)
-      .then((f) => setFolders([...new Set(f.items.map((i) => i.folder))].sort()))
+      .get<{ items: { folder: string; status: string; asset: Asset | null }[] }>(`/api/projects/${id}/footage?logs=0&step=0&limit=3000`)
+      .then((f) => {
+        setFolders([...new Set(f.items.map((i) => i.folder))].sort());
+        // Ready clips first: one still importing has no picture to show yet.
+        const ready = (i: { status: string; asset: Asset | null }) => i.status === "ready" && !!i.asset;
+        setPreview([...f.items].sort((a, b) => Number(ready(b)) - Number(ready(a))).slice(0, 3).map((i) => (ready(i) ? i.asset : null)));
+      })
       .catch(() => {});
-  }, [id]);
+  }, [id, footageRev]);
 
   const load = useCallback(
     async (keep: boolean) => {
-      const r = await api.get<HighlightList>(`/api/projects/${id}/highlights${query(filters, 0, showSkipped ? "&skipped=1" : "")}`);
+      const r = await api.get<HighlightList>(`/api/projects/${id}/highlights${query(filters, 0, searchId, showSkipped ? "&skipped=1" : "")}`);
       setList(r);
       setItems((prev) => {
         if (!keep) return r.highlights;
@@ -147,24 +202,49 @@ export function HighlightsRoute({ id, navigate }: { id: string; navigate: (to: s
       setNextOffset(r.next_offset);
       return r;
     },
-    [id, filters, showSkipped],
+    [id, filters, showSkipped, searchId],
   );
 
   useEffect(() => {
     load(false).catch((e) => setErr(String(e.message || e)));
   }, [load]);
 
-  // While clips are still being read, new picks arrive: look again now and then.
-  const pending = list?.clips.pending ?? 0;
+  // A search that asked for a number of highlights opens on the best of them;
+  // one that didn't has no best to show.
+  const opened = useRef<string | null>(null);
   useEffect(() => {
-    if (!pending || list?.paused) return;
+    const shown = list?.all ? "all" : list?.search?.id;
+    if (!list || !shown || opened.current === shown) return;
+    opened.current = shown;
+    if (list.wanted && filters.pick === "all") setFilters((f) => ({ ...f, pick: "best" }));
+    else if (!list.wanted && filters.pick === "best") setFilters((f) => ({ ...f, pick: "all" }));
+  }, [list, filters.pick]);
+
+  /** Show a search (a new one, another, or the one just asked again), or with null, all of them. */
+  const showSearch = (sid: string | null) => {
+    const next = sid ?? "all";
+    setSelected(null);
+    if (next === searchId) load(false).catch((e) => setErr(String(e.message || e)));
+    else setSearchId(next);
+  };
+  // In All, each pick names its search, once there is more than one.
+  const titles = useMemo(() => new Map((list?.searches ?? []).map((s) => [s.id, s.title])), [list?.searches]);
+  const labelled = !!list?.all && (list?.searches.length ?? 0) > 1;
+
+  // While clips are still being read, new picks arrive, and the best are
+  // chosen once they are: look again now and then.
+  const pending = list?.clips.pending ?? 0;
+  // Another search still reading counts too: its chip shows how far it is.
+  const busy = pending > 0 || (list?.clips.preparing ?? 0) > 0 || (!!list && (choosing(list) || list.searches.some((s) => s.reading)));
+  useEffect(() => {
+    if (!busy) return;
     const t = setInterval(() => load(true).catch(() => {}), 8000);
     return () => clearInterval(t);
-  }, [pending, list?.paused, load]);
+  }, [busy, list?.paused, load]);
 
   const more = async () => {
     if (nextOffset === null) return;
-    const r = await api.get<HighlightList>(`/api/projects/${id}/highlights${query(filters, nextOffset)}`);
+    const r = await api.get<HighlightList>(`/api/projects/${id}/highlights${query(filters, nextOffset, searchId)}`);
     setItems((prev) => [...prev, ...r.highlights.filter((h) => !prev.some((p) => p.id === h.id))]);
     setNextOffset(r.next_offset);
   };
@@ -177,6 +257,8 @@ export function HighlightsRoute({ id, navigate }: { id: string; navigate: (to: s
       try {
         const updated = await api.send<Highlight>("PATCH", `/api/projects/${id}/highlights/${h.id}`, { pick });
         setItems((prev) => prev.map((x) => (x.id === h.id ? updated : x)));
+        // Dropping one of the best brings in the next: show it.
+        if (filters.pick === "best") load(true).catch(() => {});
         setList((l) => {
           if (!l) return l;
           const counts = { ...l.counts };
@@ -194,7 +276,7 @@ export function HighlightsRoute({ id, navigate }: { id: string; navigate: (to: s
         setErr(String((e as Error).message || e));
       }
     },
-    [id],
+    [id, filters.pick, load],
   );
 
   // A person's correction: who says it, as they know it ("Name, Title").
@@ -274,33 +356,72 @@ export function HighlightsRoute({ id, navigate }: { id: string; navigate: (to: s
           <h1 className="text-heading-2 min-w-0 truncate">Highlights{name && <span className="text-muted font-normal"> · {name}</span>}</h1>
           {list.asked && list.counts.total > 0 && (
             <div className="ml-auto">
-              <ExportMenu projectId={id} counts={list.counts} filters={filters} />
+              <ExportMenu key={searchId} projectId={id} searchId={list.all ? "all" : (list.search?.id ?? null)} counts={list.counts} wanted={list.wanted} filters={filters} />
             </div>
           )}
         </div>
 
+        <LibrarySources
+          projectId={id}
+          total={list.clips.total}
+          analysed={list.clips.logged}
+          preparing={list.clips.preparing}
+          preview={preview}
+          onChanged={() => {
+            setFootageRev((r) => r + 1);
+            load(false);
+          }}
+        />
+        {(list.clips.preparing ?? 0) > 0 && (
+          <p className="mb-3 text-body-sm text-muted" role="status"><Loader2 className="inline w-4 h-4 animate-spin mr-1" />
+            Preparing and analysing {plural(list.clips.preparing, "video", "videos")}. You can leave this page while it runs.
+          </p>
+        )}
+        {(list.clips.preparation_failed ?? 0) > 0 && (
+          <p className="mb-3 text-body-sm text-danger">
+            {plural(list.clips.preparation_failed, "video needs", "videos need")} attention. Open the editor’s “This project” panel to see the error or retry.
+          </p>
+        )}
         {!list.asked ? (
-          <AskPanel projectId={id} brief={list.brief} logged={list.clips.logged} onAsked={() => load(false)} />
+          <AskPanel projectId={id} brief={list.brief} logged={list.clips.logged} total={list.clips.total} onAsked={showSearch} />
         ) : (
           <>
-            <Progress list={list} projectId={id} onAgain={() => load(false)} />
-            <FilterBar filters={filters} setFilters={setFilters} folders={folders} counts={list.counts} />
+            <Progress
+              list={list}
+              projectId={id}
+              onAgain={() => load(false)}
+              onSearch={showSearch}
+              onWanted={(wanted) => {
+                // A new number: show its best. No number: everything.
+                if (wanted && filters.pick !== "best") setFilters({ ...filters, pick: "best" });
+                else if (!wanted && filters.pick === "best") setFilters({ ...filters, pick: "all" });
+                else load(false).catch(() => {});
+              }}
+            />
+            <FilterBar filters={filters} setFilters={setFilters} folders={folders} counts={list.counts} wanted={list.wanted} />
             {err && <p className="mb-2 text-fine text-danger">{err}</p>}
             {items.length === 0 ? (
               <EmptyState
                 icon={<Sparkles className="w-8 h-8" />}
-                title={pending ? "Reading the clips" : "No picks here"}
+                title={busy ? "Reading the clips" : "No picks here"}
                 body={
-                  pending
-                    ? "Picks appear here as each folder of clips is read. You can leave this page: it carries on without you."
+                  busy
+                    ? "Picks appear here as each video is read. You can leave this page: it carries on without you."
                     : "Nothing matches these filters. Widen them to see more."
                 }
               />
             ) : (
-              <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,26rem)] items-start">
+              <div className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,26rem)] items-start">
                 <div className="order-2 lg:order-1 space-y-1">
                   {items.map((h) => (
-                    <PickRow key={h.id} h={h} selected={current?.id === h.id} onSelect={() => setSelected(h.id)} onPick={(p) => setPick(h, h.pick === p ? null : p)} />
+                    <PickRow
+                      key={h.id}
+                      h={h}
+                      search={labelled && h.search ? titles.get(h.search) : undefined}
+                      selected={current?.id === h.id}
+                      onSelect={() => setSelected(h.id)}
+                      onPick={(p) => setPick(h, h.pick === p ? null : p)}
+                    />
                   ))}
                   {nextOffset !== null && (
                     <button onClick={more} className={`${btnSecondary} mt-2`}>
@@ -309,7 +430,7 @@ export function HighlightsRoute({ id, navigate }: { id: string; navigate: (to: s
                   )}
                 </div>
                 <div className="order-1 lg:order-2 lg:sticky lg:top-4">
-                  {current && <Viewer h={current} onPick={decide} onSpeaker={(name) => setSpeaker(current, name)} />}
+                  {current && <Viewer projectId={id} h={current} onPick={decide} onSpeaker={(name) => setSpeaker(current, name)} />}
                 </div>
               </div>
             )}
@@ -319,6 +440,7 @@ export function HighlightsRoute({ id, navigate }: { id: string; navigate: (to: s
               count={list.clips.skipped}
               clips={list.skipped}
               projectId={id}
+              searchId={list.search?.id ?? null}
               onUsed={() => load(false)}
             />
           </>
@@ -328,16 +450,154 @@ export function HighlightsRoute({ id, navigate }: { id: string; navigate: (to: s
   );
 }
 
-function AskPanel({ projectId, brief, logged, onAsked }: { projectId: string; brief: string; logged: number; onAsked: () => void }) {
+interface LibraryVideo { id: string; name: string; duration: number | null; attached: boolean; supported: boolean; unavailable_reason: string | null }
+
+/** Each card's tilt, so the stack reads as a pile of clips rather than a row. */
+const STACK_TILT = [-8, 1, 9];
+/** How far each card sits from the one under it: enough that every one shows. */
+const STACK_STEP = 34;
+
+/** The project's first clips as a small fanned pile, and how many more there are. */
+function ClipStack({ preview, more }: { preview: (Asset | null)[]; more: number }) {
+  return (
+    <div className="flex items-center shrink-0" aria-hidden="true">
+      <div className="relative h-12" style={{ width: `${60 + (preview.length - 1) * STACK_STEP}px` }}>
+        {preview.map((asset, i) => (
+          <div
+            key={i}
+            className="absolute top-1.5 w-15 h-10 rounded-sm overflow-hidden border-2 border-surface bg-surface-sunken shadow-raised grid place-items-center text-faint"
+            style={{ left: `${i * STACK_STEP}px`, zIndex: i, transform: `rotate(${STACK_TILT[i]}deg)` }}
+          >
+            {asset ? (
+              <img src={frameUrl(asset, 1)} alt="" loading="lazy" onError={hideImage} className="w-full h-full object-cover bg-black" />
+            ) : (
+              <Film className="w-4 h-4" />
+            )}
+          </div>
+        ))}
+      </div>
+      {more > 0 && (
+        <span className="ml-3 inline-grid place-items-center h-7 min-w-7 px-2 rounded-full bg-surface-sunken text-fine text-muted shadow-edge">
+          +{more}
+        </span>
+      )}
+    </div>
+  );
+}
+
+function LibrarySources({
+  projectId,
+  total,
+  analysed,
+  preparing,
+  preview,
+  onChanged,
+}: {
+  projectId: string;
+  total: number;
+  analysed: number;
+  /** Still importing or being analysed; a clip that failed is neither. */
+  preparing: number;
+  preview: (Asset | null)[];
+  onChanged: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [search, setSearch] = useState("");
+  const [offset, setOffset] = useState(0);
+  const [items, setItems] = useState<LibraryVideo[]>([]);
+  const [next, setNext] = useState<number | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState("");
+  const [revision, setRevision] = useState(0);
+  const [removing, setRemoving] = useState<string | null>(null);
+  useEffect(() => {
+    if (!open) return;
+    let current = true;
+    setLoading(true);
+    const timer = setTimeout(() => {
+      api.get<{ items: LibraryVideo[]; next_offset: number | null }>(`/api/projects/${projectId}/library-videos?${new URLSearchParams({ search, offset: String(offset) })}`)
+        .then((r) => { if (current) { setItems(r.items); setNext(r.next_offset); setError(""); } })
+        .catch((e) => { if (current) setError(String(e.message || e)); })
+        .finally(() => { if (current) setLoading(false); });
+    }, 200);
+    return () => { current = false; clearTimeout(timer); };
+  }, [open, projectId, search, offset, revision]);
+  const change = async (video: LibraryVideo) => {
+    setBusy(video.id); setError("");
+    try {
+      if (video.attached) await api.send("DELETE", `/api/projects/${projectId}/footage/assets/${encodeURIComponent(video.id)}`);
+      else await api.send("POST", `/api/projects/${projectId}/footage/assets`, { asset_id: video.id });
+      setRemoving(null);
+      setRevision((r) => r + 1);
+      onChanged();
+    } catch (e) { setError(String((e as Error).message || e)); }
+    finally { setBusy(null); }
+  };
+  return <div className="mb-4">
+    <div className="flex flex-wrap items-center gap-x-4 gap-y-3 max-w-2xl">
+      {total > 0 && preview.length > 0 && <ClipStack preview={preview} more={total - preview.length} />}
+      <div className="min-w-0">
+        <p className="text-body-sm text-foreground">{total > 0 ? `${plural(total, "video", "videos")} in this project` : "No videos in this project yet"}</p>
+        <p className="text-fine text-muted">
+          {total === 0
+            ? "Add one from your library, or add a Drive folder in the editor."
+            : preparing > 0
+              ? `${analysed} of ${total} analysed, ${preparing} still on the way.`
+              : analysed < total
+                ? `${analysed} of ${total} analysed.`
+                : "All of them are read for highlights."}
+        </p>
+      </div>
+      <button className={btnSecondary} onClick={() => setOpen(!open)} aria-expanded={open}>
+        {!open && <Plus className="w-4 h-4" />} {open ? "Close library" : total > 0 ? "Add other videos" : "Choose library videos"}
+      </button>
+    </div>
+    {open && <div className={`${card} p-4 mt-3 max-w-2xl`}>
+      <p className="text-body-sm text-muted mb-3">
+        Add a video from your library for analysis, with no upload needed. Its highlights and your selections belong to this project.
+      </p>
+      <input className="field w-full mb-3" aria-label="Search library videos" placeholder="Search videos, e.g. talk 1" value={search}
+        onChange={(e) => { setSearch(e.target.value); setOffset(0); setRemoving(null); }} />
+      {error && <p className="text-fine text-danger mb-2" role="alert">{error}</p>}
+      {loading ? <p className="text-fine text-muted" role="status">Loading videos…</p> : <>
+        {items.length === 0 && <p className="text-body-sm text-muted">No library videos match. Upload a video in the editor’s Media panel first.</p>}
+        <ul className="space-y-2">
+          {items.map((v) => <li key={v.id} className="flex flex-wrap items-center gap-2">
+            <div className="flex-1 min-w-0"><p className="text-body-sm truncate">{v.name}</p>
+              <p className="text-fine text-muted">{v.attached ? "In this project" : !v.supported ? v.unavailable_reason : v.duration ? clock(v.duration) : "Library video"}</p>
+            </div>
+            {removing === v.id ? <div className="w-full text-fine text-muted">
+              Remove this video’s analysis and highlights from this project? The library video and timeline stay.
+              <div className="flex gap-2 mt-1"><button className={btnSecondary} disabled={busy !== null} onClick={() => change(v)}>Remove from Highlights</button>
+              <button className={btnGhost} onClick={() => setRemoving(null)}>Cancel</button></div>
+            </div> : <button className={btnSecondary} disabled={busy !== null || !v.supported} onClick={() => v.attached ? setRemoving(v.id) : change(v)}
+              aria-label={`${v.attached ? "Remove" : "Analyse"} ${v.name}`}>
+              {busy === v.id && <Loader2 className="w-3.5 h-3.5 animate-spin" />}{v.attached ? "Remove" : "Add for analysis"}
+            </button>}
+          </li>)}
+        </ul>
+        <div className="flex gap-2 mt-3">
+          {offset > 0 && <button className={btnGhost} onClick={() => setOffset(Math.max(0, offset - 50))}>Previous</button>}
+          {next !== null && <button className={btnGhost} onClick={() => setOffset(next)}>Next</button>}
+        </div>
+      </>}
+    </div>}
+  </div>;
+}
+
+function AskPanel({ projectId, brief, logged, total, onAsked }: { projectId: string; brief: string; logged: number; total: number; onAsked: (search: string) => void }) {
   const [text, setText] = useState(brief);
+  const [count, setCount] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
+  const wanted = wantedValue(count);
   const ask = async () => {
     setBusy(true);
     setErr("");
     try {
-      await api.send("POST", `/api/projects/${projectId}/highlights`, { brief: text });
-      onAsked();
+      const r = await api.send<{ search: { id: string } }>("POST", `/api/projects/${projectId}/highlights`, { brief: text, ...(wanted ? { wanted } : {}) });
+      onAsked(r.search.id);
     } catch (e) {
       setErr(String((e as Error).message || e));
     } finally {
@@ -348,12 +608,13 @@ function AskPanel({ projectId, brief, logged, onAsked }: { projectId: string; br
     <div className={`${card} p-4 sm:p-6 max-w-2xl`}>
       <h2 className="text-heading-3 mb-1">Find the highlights</h2>
       <p className="text-body-sm text-muted mb-4">
-        Every logged clip is read, with its transcript, against what this video is for. You get the soundbites and the b-roll worth an
-        editor's look, each scored with the reason why, and the clips not worth anyone's time are set aside with theirs.{" "}
-        {logged > 0 ? `${logged} clips are logged.` : "No clip is logged yet: they are read as soon as they are."}
+        Every logged clip is read, with its transcript, against what you are looking for. You get the soundbites and the b-roll worth an
+        editor's look, each scored with the reason why, and the clips not worth anyone's time are set aside with theirs. The search is
+        saved, and you can add more later.{" "}
+        {logged > 0 ? `${logged} clips are logged.` : total > 0 ? "Your videos are being analysed first." : "Add a video from your library to get started."}
       </p>
       <label className="block text-fine text-muted mb-1" htmlFor="hl-brief">
-        What is the video for?
+        What are you looking for?
       </label>
       <textarea
         id="hl-brief"
@@ -363,25 +624,149 @@ function AskPanel({ projectId, brief, logged, onAsked }: { projectId: string; br
         placeholder="e.g. A 60 to 90 second sizzle of our presence at the event: soundbites from interviews and panels, b-roll of the booth, people and stage"
         className="field w-full mb-3"
       />
+      <WantedField id="hl-wanted" value={count} onChange={setCount} />
       {err && <p className="mb-2 text-fine text-danger">{err}</p>}
-      <button onClick={ask} disabled={busy} className={btnPrimary}>
+      <button onClick={ask} disabled={busy || total === 0 || Number.isNaN(wanted)} className={btnPrimary}>
         {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />} Find highlights
       </button>
     </div>
   );
 }
 
-function Progress({ list, projectId, onAgain }: { list: HighlightList; projectId: string; onAgain: () => void }) {
-  const { clips, counts } = list;
+/** How many highlights the video wants: a number, or empty for every pick worth a look. */
+function WantedField({ id, value, onChange, autoFocus }: { id: string; value: string; onChange: (v: string) => void; autoFocus?: boolean }) {
+  const bad = Number.isNaN(wantedValue(value));
+  return (
+    <div className="mb-3">
+      <label className="block text-fine text-muted mb-1" htmlFor={id}>
+        How many highlights?
+      </label>
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+        <input
+          id={id}
+          type="number"
+          inputMode="numeric"
+          min={1}
+          max={MAX_WANTED}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          placeholder="All"
+          aria-invalid={bad}
+          aria-describedby={`${id}-help`}
+          autoFocus={autoFocus}
+          className="field w-24 tabular-nums"
+        />
+        <span id={`${id}-help`} className={`text-fine ${bad ? "text-danger" : "text-faint"}`}>
+          {bad
+            ? `A whole number from 1 to ${MAX_WANTED}, or empty.`
+            : "Empty: every pick worth a look. A number: every clip is still read, then the best that many are chosen from all the picks, for this search."}
+        </span>
+      </div>
+    </div>
+  );
+}
+
+/** The best the project asked for: where choosing them stands, and changing how many. */
+function BestLine({
+  list,
+  projectId,
+  searchId,
+  onWanted,
+  editing,
+  setEditing,
+}: {
+  list: HighlightList;
+  projectId: string;
+  searchId: string | null;
+  onWanted: (wanted: number | null) => void;
+  editing: boolean;
+  setEditing: (v: boolean) => void;
+}) {
+  const [count, setCount] = useState(list.wanted ? String(list.wanted) : "");
+  useEffect(() => {
+    if (editing) setCount(list.wanted ? String(list.wanted) : "");
+  }, [editing, list.wanted]);
   const [busy, setBusy] = useState(false);
-  // Finding again is the moment to change what the picks are judged against.
-  const [editing, setEditing] = useState(false);
-  const [brief, setBrief] = useState(list.brief);
-  const again = async (all: boolean) => {
+  const [err, setErr] = useState("");
+  const wanted = wantedValue(count);
+  const save = async (value: number | null) => {
+    setBusy(true);
+    setErr("");
+    try {
+      await api.send("PUT", `/api/projects/${projectId}/highlights/wanted`, { wanted: value, search: searchId });
+      setEditing(false);
+      onWanted(value);
+    } catch (e) {
+      setErr(String((e as Error).message || e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const n = list.wanted;
+  const r = list.ranking;
+  return (
+    <>
+      {n && r && !editing && (
+        <p className="mt-1 tabular-nums">
+          {r.status === "failed" ? (
+            <span className="text-danger">
+              Couldn't choose the best {n}: {r.error}{" "}
+              <button onClick={() => save(n)} disabled={busy} className="underline">
+                Try again
+              </button>
+            </span>
+          ) : list.clips.pending > 0 ? (
+            `Best ${n}: chosen from all the picks once the clips are read.`
+          ) : choosing(list) ? (
+            <>
+              <Loader2 className="inline w-3.5 h-3.5 mr-1 animate-spin align-[-2px]" />
+              Choosing the best {n} of {plural(list.counts.total - list.counts.dropped, "pick", "picks")}…
+            </>
+          ) : r.status === "waiting" ? (
+            `Best ${n}: chosen again as more footage comes in.`
+          ) : (
+            `Best ${list.counts.best} chosen from ${plural(list.counts.total - list.counts.dropped, "pick", "picks")}, for this search. Drop one and the next comes in.`
+          )}
+        </p>
+      )}
+      {editing && (
+        <div className={`${card} mt-2 p-3 max-w-2xl`}>
+          <WantedField id="hl-wanted-again" value={count} onChange={setCount} autoFocus />
+          {err && <p className="mb-2 text-fine text-danger">{err}</p>}
+          <div className="flex gap-2">
+            <button onClick={() => save(wanted)} disabled={busy || Number.isNaN(wanted)} className={btnPrimary}>
+              {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />} Save
+            </button>
+            <button onClick={() => setEditing(false)} disabled={busy} className={btnGhost}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
+function Progress({
+  list,
+  projectId,
+  onAgain,
+  onSearch,
+  onWanted,
+}: {
+  list: HighlightList;
+  projectId: string;
+  onAgain: () => void;
+  onSearch: (id: string | null) => void;
+  onWanted: (wanted: number | null) => void;
+}) {
+  const { clips, counts } = list;
+  const searchId = list.search?.id ?? null;
+  const [busy, setBusy] = useState(false);
+  const again = async () => {
     setBusy(true);
     try {
-      await api.send("POST", `/api/projects/${projectId}/highlights`, all ? { again: true, brief } : {});
-      setEditing(false);
+      await api.send("POST", `/api/projects/${projectId}/highlights`, { search: searchId });
       onAgain();
     } finally {
       setBusy(false);
@@ -390,57 +775,56 @@ function Progress({ list, projectId, onAgain }: { list: HighlightList; projectId
   const stop = async () => {
     setBusy(true);
     try {
-      await api.send("POST", `/api/projects/${projectId}/highlights/stop`, {});
+      await api.send("POST", `/api/projects/${projectId}/highlights/stop`, { search: searchId });
       onAgain();
     } finally {
       setBusy(false);
     }
   };
   const read = clips.done + clips.failed;
+  const [editingWanted, setEditingWanted] = useState(false);
+  const [asking, setAsking] = useState(false);
+  const reading = list.searches.filter((s) => s.reading).map((s) => s.title);
   return (
     <div className="mb-3 text-fine text-muted">
-      <p className="tabular-nums">
-        {clips.pending > 0 ? (
-          <>
-            <Loader2 className="inline w-3.5 h-3.5 mr-1 animate-spin align-[-2px]" />
-            Reading clips: {read} of {read + clips.pending}
-          </>
-        ) : (
-          `${plural(clips.done, "clip", "clips")} read${list.stopped ? " (stopped)" : ""}`
-        )}
-        {" · "}
-        {plural(counts.total, "pick", "picks")} ({plural(counts.soundbites, "soundbite", "soundbites")}, {counts.broll} b-roll) ·{" "}
-        {plural(clips.skipped, "clip", "clips")} set aside
-        {counts.kept + counts.dropped > 0 && ` · ${counts.kept} kept, ${counts.dropped} dropped`}
-      </p>
-      {list.paused && <p className="mt-1 rounded-sm bg-warning-tint px-2 py-1.5 text-foreground">Paused: {list.paused}</p>}
-      {list.brief && !editing && <p className="mt-1 text-faint line-clamp-2" title={list.brief}>For: {list.brief}</p>}
-      {editing && (
-        <div className={`${card} mt-2 p-3 max-w-2xl`}>
-          <label className="block text-fine text-muted mb-1" htmlFor="hl-again-brief">
-            What is the video for? Every clip is read again against this; what you kept or dropped stays as it is.
-          </label>
-          <textarea id="hl-again-brief" value={brief} onChange={(e) => setBrief(e.target.value)} rows={3} className="field w-full mb-2" autoFocus />
-          <div className="flex gap-2">
-            <button onClick={() => again(true)} disabled={busy || !brief.trim()} className={btnPrimary}>
-              {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <RotateCcw className="w-4 h-4" />} Find again
-            </button>
-            <button
-              onClick={() => {
-                setBrief(list.brief);
-                setEditing(false);
-              }}
-              disabled={busy}
-              className={btnGhost}
-            >
-              Cancel
-            </button>
-          </div>
-        </div>
+      {list.all ? (
+        <p className="tabular-nums">
+          {reading.length > 0 && (
+            <>
+              <Loader2 className="inline w-3.5 h-3.5 mr-1 animate-spin align-[-2px]" />
+              Reading clips for {reading.join(", ")} ·{" "}
+            </>
+          )}
+          {plural(counts.total, "pick", "picks")} ({plural(counts.soundbites, "soundbite", "soundbites")}, {counts.broll} b-roll) from{" "}
+          {plural(list.searches.length, "search", "searches")}
+          {counts.kept + counts.dropped > 0 && ` · ${counts.kept} kept, ${counts.dropped} dropped`}
+        </p>
+      ) : (
+        <p className="tabular-nums">
+          {clips.pending > 0 ? (
+            <>
+              <Loader2 className="inline w-3.5 h-3.5 mr-1 animate-spin align-[-2px]" />
+              Reading clips: {read} of {read + clips.pending}
+            </>
+          ) : (
+            `${plural(clips.done, "clip", "clips")} read${list.stopped ? " (stopped)" : ""}`
+          )}
+          {" · "}
+          {plural(counts.total, "pick", "picks")} ({plural(counts.soundbites, "soundbite", "soundbites")}, {counts.broll} b-roll) ·{" "}
+          {plural(clips.skipped, "clip", "clips")} set aside
+          {counts.kept + counts.dropped > 0 && ` · ${counts.kept} kept, ${counts.dropped} dropped`}
+        </p>
       )}
+      {list.paused && <p className="mt-1 rounded-sm bg-warning-tint px-2 py-1.5 text-foreground">Paused: {list.paused}</p>}
+      <Searches list={list} projectId={projectId} onSearch={onSearch} onAsking={setAsking} />
+      {!asking && searchId && (
+        <BestLine list={list} projectId={projectId} searchId={searchId} onWanted={onWanted} editing={editingWanted} setEditing={setEditingWanted} />
+      )}
+      {/* Reading, stopping and how many belong to one search: none in All. */}
+      {searchId && (
       <div className="mt-1 -ml-2 flex flex-wrap gap-1">
         {clips.failed > 0 && (
-          <button onClick={() => again(false)} disabled={busy} className={btnGhost}>
+          <button onClick={again} disabled={busy} className={btnGhost}>
             <RotateCcw className="w-3.5 h-3.5" /> Retry {clips.failed} failed
           </button>
         )}
@@ -449,62 +833,211 @@ function Progress({ list, projectId, onAgain }: { list: HighlightList; projectId
             onClick={stop}
             disabled={busy}
             className={btnGhost}
-            title="Stop reading. The picks found so far stay, and clips logged from now on wait until you ask again."
+            title="Stop reading for this search. The picks found so far stay, and clips logged from now on wait until you ask again."
           >
             <Square className="w-3.5 h-3.5" /> Stop
           </button>
         )}
         {clips.pending === 0 && clips.not_asked > 0 && (
-          <button onClick={() => again(false)} disabled={busy} className={btnGhost}>
-            <Sparkles className="w-3.5 h-3.5" />{" "}
-            {list.stopped
-              ? `Read the ${plural(clips.not_asked, "clip", "clips")} not read`
-              : `Read ${clips.not_asked} new ${clips.not_asked === 1 ? "clip" : "clips"}`}
+          <button onClick={again} disabled={busy} className={btnGhost}>
+            <Sparkles className="w-3.5 h-3.5" /> Read the {plural(clips.not_asked, "clip", "clips")} not read
           </button>
         )}
-        {clips.pending === 0 && !editing && (
+        {!asking && !editingWanted && (
           <button
-            onClick={() => {
-              setBrief(list.brief);
-              setEditing(true);
-            }}
+            onClick={() => setEditingWanted(true)}
             disabled={busy}
             className={btnGhost}
-            title="Change the brief if you like, then read every clip again. What you kept or dropped stays as it is."
+            title="How many highlights this search wants. Nothing is read again: the best are chosen from the picks found."
           >
-            <RotateCcw className="w-3.5 h-3.5" /> Find again
+            <ListOrdered className="w-3.5 h-3.5" /> {list.wanted ? `How many: ${list.wanted}` : "Choose how many"}
           </button>
         )}
       </div>
+      )}
     </div>
   );
 }
 
-function Segmented<T extends string | number>({
-  value,
-  options,
-  onChange,
-  label,
+/**
+ * The project's searches, each one prompt and its picks: choosing one shows
+ * only its picks, the pen (on hover) changes its prompt, and Find more starts
+ * another, with the others left as they are.
+ */
+function Searches({
+  list,
+  projectId,
+  onSearch,
+  onAsking,
 }: {
-  value: T;
-  options: { value: T; label: string }[];
-  onChange: (v: T) => void;
-  label: string;
+  list: HighlightList;
+  projectId: string;
+  onSearch: (id: string | null) => void;
+  onAsking: (open: boolean) => void;
 }) {
+  const shown = list.search?.id ?? null;
+  // The search whose prompt is being changed, "new" for Find more, or neither.
+  const [form, setForm] = useState<{ edit: SearchSummary } | "new" | null>(null);
+  const [text, setText] = useState("");
+  const [count, setCount] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const [err, setErr] = useState("");
+  const wanted = wantedValue(count);
+  const open = (f: { edit: SearchSummary } | "new" | null) => {
+    setForm(f);
+    setText(f && f !== "new" ? f.edit.brief : "");
+    setCount("");
+    setConfirming(false);
+    setErr("");
+    onAsking(f !== null);
+  };
+  const submit = async () => {
+    if (!form) return;
+    setBusy(true);
+    setErr("");
+    try {
+      // The same prompt again is a reread: every clip read once more against it.
+      const body = form === "new" ? { brief: text, ...(wanted ? { wanted } : {}) } : { search: form.edit.id, brief: text, ...(changed ? {} : { again: true }) };
+      const r = await api.send<{ search: { id: string } }>("POST", `/api/projects/${projectId}/highlights`, body);
+      open(null);
+      onSearch(r.search.id);
+    } catch (e) {
+      setErr(String((e as Error).message || e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const remove = async (s: SearchSummary) => {
+    setBusy(true);
+    setErr("");
+    try {
+      await api.send("DELETE", `/api/projects/${projectId}/highlights/searches/${s.id}`);
+      open(null);
+      onSearch(s.id === shown ? null : shown);
+    } catch (e) {
+      setErr(String((e as Error).message || e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const editing = form && form !== "new" ? form.edit : null;
+  const changed = editing ? text.trim() !== editing.brief.trim() : true;
   return (
-    <div role="radiogroup" aria-label={label} className="inline-flex rounded-sm bg-surface-sunken p-0.5">
-      {options.map((o) => (
+    <>
+      <div className="mt-2 flex flex-wrap items-center gap-1.5" role="group" aria-label="Searches">
         <button
-          key={String(o.value)}
-          role="radio"
-          aria-checked={value === o.value}
-          onClick={() => onChange(o.value)}
-          className={`h-6 px-2 rounded-xs text-fine whitespace-nowrap ${value === o.value ? "bg-surface text-foreground shadow-raised" : "text-muted hover:text-foreground"}`}
+          onClick={() => onSearch(null)}
+          aria-pressed={list.all}
+          title="Every search's picks together"
+          className={`inline-flex items-center gap-1.5 h-7 pl-3 pr-2.5 rounded-full ${list.all ? "bg-surface text-foreground shadow-raised" : "bg-surface-sunken text-muted hover:text-foreground"}`}
         >
-          {o.label}
+          All
+          <span className="min-w-4 text-center tabular-nums text-faint">{list.searches.reduce((n, s) => n + s.picks, 0)}</span>
         </button>
-      ))}
-    </div>
+        {list.searches.map((s) => {
+          const on = s.id === shown;
+          return (
+            <div
+              key={s.id}
+              className={`group/chip inline-flex items-center h-7 rounded-full ${on ? "bg-surface text-foreground shadow-raised" : "bg-surface-sunken text-muted hover:text-foreground"}`}
+            >
+              <button
+                onClick={() => onSearch(s.id)}
+                aria-pressed={on}
+                title={s.brief}
+                className="h-full min-w-0 max-w-56 pl-3 pr-1.5 inline-flex items-center gap-1.5 rounded-l-full"
+              >
+                {s.reading && <Loader2 className="w-3 h-3 shrink-0 animate-spin" aria-label="Reading clips" />}
+                <span className="truncate">{s.title}</span>
+              </button>
+              {/* The count, swapped for the pen while the chip is hovered or focused
+                  (and on the shown chip where nothing hovers); both share one cell, so
+                  nothing moves. */}
+              <span className="grid h-full min-w-6 pr-2 place-items-center">
+                <span
+                  className={`[grid-area:1/1] tabular-nums text-faint group-hover/chip:invisible group-focus-within/chip:invisible ${on ? "[@media(hover:none)]:invisible" : ""}`}
+                >
+                  {s.picks}
+                </span>
+                <button
+                  onClick={() => open({ edit: s })}
+                  aria-label={`Edit the search ${s.title}`}
+                  title="Edit this search's prompt"
+                  className={`[grid-area:1/1] invisible grid place-items-center w-6 h-6 rounded-full text-muted hover:text-foreground group-hover/chip:visible group-focus-within/chip:visible ${on ? "[@media(hover:none)]:visible" : ""}`}
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                </button>
+              </span>
+            </div>
+          );
+        })}
+        <button
+          onClick={() => open(form === "new" ? null : "new")}
+          aria-expanded={form === "new"}
+          className="inline-flex items-center gap-1 h-7 pl-2.5 pr-3 rounded-full bg-surface-sunken text-muted hover:text-foreground"
+          title="Start another search. Every clip is read for it, and your other searches stay as they are."
+        >
+          <Plus className="w-3.5 h-3.5" /> Find more
+        </button>
+      </div>
+      {form && (
+        <div className={`${card} mt-2 p-3 max-w-2xl`}>
+          <label className="block text-fine text-muted mb-1" htmlFor="hl-search-brief">
+            {editing
+              ? "What is this search looking for? Every clip is read again against it; what you kept or dropped stays as it is."
+              : "What else are you looking for? Every clip is read for this new search, and your other searches stay as they are."}
+          </label>
+          <textarea
+            id="hl-search-brief"
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            rows={3}
+            placeholder={editing ? undefined : "e.g. Wipeouts and crashes, and the reactions after"}
+            className="field w-full mb-2"
+            autoFocus
+          />
+          {!editing && <WantedField id="hl-search-wanted" value={count} onChange={setCount} />}
+          {err && <p className="mb-2 text-fine text-danger">{err}</p>}
+          <div className="flex flex-wrap items-center gap-2">
+            <button onClick={submit} disabled={busy || !text.trim() || Number.isNaN(wanted)} className={btnPrimary}>
+              {busy ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : editing ? (
+                <RotateCcw className="w-4 h-4" />
+              ) : (
+                <Sparkles className="w-4 h-4" />
+              )}{" "}
+              {editing ? "Find again" : "Find highlights"}
+            </button>
+            <button onClick={() => open(null)} disabled={busy} className={btnGhost}>
+              Cancel
+            </button>
+            {editing &&
+              (confirming ? (
+                <span className="ml-auto inline-flex items-center gap-1 text-foreground">
+                  Delete “{editing.title}” and its picks?
+                  <button onClick={() => remove(editing)} disabled={busy} className={btnDanger}>
+                    Delete
+                  </button>
+                  <button onClick={() => setConfirming(false)} disabled={busy} className={btnGhost}>
+                    Keep
+                  </button>
+                </span>
+              ) : (
+                <button
+                  onClick={() => setConfirming(true)}
+                  disabled={busy}
+                  className={`${btnGhost} ml-auto`}
+                  title="Delete this search and its picks. Clips already on a timeline stay."
+                >
+                  <Trash2 className="w-3.5 h-3.5" /> Delete search
+                </button>
+              ))}
+          </div>
+        </div>
+      )}
+    </>
   );
 }
 
@@ -513,11 +1046,13 @@ function FilterBar({
   setFilters,
   folders,
   counts,
+  wanted,
 }: {
   filters: Filters;
   setFilters: (f: Filters) => void;
   folders: string[];
   counts: HighlightList["counts"];
+  wanted: number | null;
 }) {
   const set = <K extends keyof Filters>(k: K, v: Filters[K]) => setFilters({ ...filters, [k]: v });
   const [open, setOpen] = useState(false);
@@ -549,6 +1084,7 @@ function FilterBar({
         value={filters.pick}
         onChange={(v) => set("pick", v)}
         options={[
+          ...(wanted ? [{ value: "best" as const, label: `Best ${counts.best}` }] : []),
           { value: "all", label: "All" },
           { value: "open", label: `To review (${counts.open})` },
           { value: "keep", label: `Kept (${counts.kept})` },
@@ -638,7 +1174,20 @@ function PickButtons({ pick, onPick, size = "row" }: { pick: Pick; onPick: (p: P
   );
 }
 
-function PickRow({ h, selected, onSelect, onPick }: { h: Highlight; selected: boolean; onSelect: () => void; onPick: (p: Pick) => void }) {
+function PickRow({
+  h,
+  search,
+  selected,
+  onSelect,
+  onPick,
+}: {
+  h: Highlight;
+  /** The title of the search that found it, when the list holds several. */
+  search?: string;
+  selected: boolean;
+  onSelect: () => void;
+  onPick: (p: Pick) => void;
+}) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (selected) ref.current?.scrollIntoView({ block: "nearest" });
@@ -657,6 +1206,7 @@ function PickRow({ h, selected, onSelect, onPick }: { h: Highlight; selected: bo
           <div className="flex flex-wrap items-center gap-x-1.5 text-fine text-muted">
             <Stars n={h.score} />
             <span>{h.kind === "soundbite" ? "Soundbite" : "B-roll"}</span>
+            {search && <span className="truncate">· {search}</span>}
             {h.speaker && <span className="truncate">· {h.speaker}</span>}
             {h.pick === "keep" && <span className="text-success">· Kept</span>}
             {h.pick === "drop" && <span className="text-danger">· Dropped</span>}
@@ -674,7 +1224,7 @@ function PickRow({ h, selected, onSelect, onPick }: { h: Highlight; selected: bo
 }
 
 /** The selected pick, played from its in to its out. Space plays it again. */
-function Viewer({ h, onPick, onSpeaker }: { h: Highlight; onPick: (p: Pick) => void; onSpeaker: (name: string) => void }) {
+function Viewer({ projectId, h, onPick, onSpeaker }: { projectId: string; h: Highlight; onPick: (p: Pick) => void; onSpeaker: (name: string) => void }) {
   const video = useRef<HTMLMediaElement | null>(null);
   const asset = useMemo(() => asAsset({ ...h.clip }), [h.clip]);
   const range = useRef({ start: h.start, end: h.end });
@@ -739,6 +1289,7 @@ function Viewer({ h, onPick, onSpeaker }: { h: Highlight; onPick: (p: Pick) => v
         <Kbd>↑</Kbd>
         <Kbd>↓</Kbd> move · <Kbd>Space</Kbd> play · <Kbd>U</Kbd> undo
       </p>
+      {isPreview360(h.clip.name) && <Render360 key={h.id} projectId={projectId} h={h} />}
     </div>
   );
 }
@@ -777,6 +1328,7 @@ function SkippedClips({
   count,
   clips,
   projectId,
+  searchId,
   onUsed,
 }: {
   open: boolean;
@@ -784,6 +1336,7 @@ function SkippedClips({
   count: number;
   clips: SkippedClip[] | undefined;
   projectId: string;
+  searchId: string | null;
   onUsed: () => void;
 }) {
   const [busy, setBusy] = useState<string | null>(null);
@@ -791,7 +1344,7 @@ function SkippedClips({
   const use = async (c: SkippedClip) => {
     setBusy(c.id);
     try {
-      await api.send("POST", `/api/projects/${projectId}/highlights/items`, { clip: c.id, kind: "broll", text: c.reason ? `Used anyway (${c.reason})` : "Used anyway" });
+      await api.send("POST", `/api/projects/${projectId}/highlights/items`, { clip: c.id, kind: "broll", text: c.reason ? `Used anyway (${c.reason})` : "Used anyway", search: searchId });
       onUsed();
     } finally {
       setBusy(null);
@@ -832,12 +1385,27 @@ function SkippedClips({
   );
 }
 
-function ExportMenu({ projectId, counts, filters }: { projectId: string; counts: HighlightList["counts"]; filters: Filters }) {
-  const [which, setWhich] = useState<"keep" | "not_dropped">(counts.kept > 0 ? "keep" : "not_dropped");
+function ExportMenu({
+  projectId,
+  searchId,
+  counts,
+  wanted,
+  filters,
+}: {
+  projectId: string;
+  searchId: string | null;
+  counts: HighlightList["counts"];
+  wanted: number | null;
+  filters: Filters;
+}) {
+  const [which, setWhich] = useState<"best" | "keep" | "not_dropped">(wanted ? "best" : counts.kept > 0 ? "keep" : "not_dropped");
   const [scope, setScope] = useState<"all" | "filtered">("all");
-  const n = which === "keep" ? counts.kept : counts.kept + counts.open;
+  // The number taken away: the best go back to everything not dropped.
+  const pick = which === "best" && !wanted ? "not_dropped" : which;
+  const n = pick === "best" ? counts.best : pick === "keep" ? counts.kept : counts.kept + counts.open;
   const href = (format: "xml" | "csv") => {
-    const p = new URLSearchParams({ format, pick: which });
+    const p = new URLSearchParams({ format, pick });
+    if (searchId) p.set("search", searchId);
     if (scope === "filtered") {
       if (filters.kind) p.set("kind", filters.kind);
       if (filters.min > 1) p.set("min_score", String(filters.min));
@@ -859,9 +1427,10 @@ function ExportMenu({ projectId, counts, filters }: { projectId: string; counts:
             <p className="text-fine text-muted mb-1">Which picks</p>
             <Segmented
               label="Which picks"
-              value={which}
+              value={pick}
               onChange={setWhich}
               options={[
+                ...(wanted ? [{ value: "best" as const, label: `Best ${counts.best}` }] : []),
                 { value: "keep", label: `Kept (${counts.kept})` },
                 { value: "not_dropped", label: `Kept and to review (${counts.kept + counts.open})` },
               ]}
