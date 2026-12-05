@@ -432,6 +432,22 @@ const call = async (method, path, body) => {
   return { status: res.status, data };
 };
 
+// The same source map is readable across edits and concurrent measurements.
+{
+  db.prepare("INSERT INTO assets (id,key,name,content_type) VALUES ('map-song','song.mp3','Song','audio/mpeg')").run();
+  const path = "/api/assets/map-song/music-map";
+  const map = { version: 1, timebase: "source_seconds", duration: 2, bpm: 120, beats: [0, 0.5, 1, 1.5], cues: [{ at: 0, kind: "pulse_enters" }], sections: [{ start: 0, end: 2, energy: "high" }] };
+  assert.deepEqual((await call("GET", path)).data, { map: null });
+  assert.equal((await call("PUT", path, { ...map, beats: [1, 0.5] })).status, 422);
+  assert.deepEqual((await call("PUT", path, map)).data, { map });
+  assert.deepEqual((await call("PUT", path, { ...map, bpm: 121 })).data, { map });
+  assert.deepEqual((await call("GET", path)).data, { map });
+  assert.equal((await call("PUT", "/api/assets/missing/music-map", map)).status, 404);
+  db.prepare("DELETE FROM assets WHERE id = 'map-song'").run();
+  assert.equal((await call("GET", path)).status, 404);
+}
+
+
 // 1. A project from a folder: every video in every folder inside it, no stills.
 let r = await call("POST", "/api/projects", { folder: `https://drive.google.com/drive/folders/${fid("day1")}?usp=sharing` });
 assert.equal(r.status, 201, JSON.stringify(r.data));

@@ -841,3 +841,9 @@ Limits: 30 GB and four hours. Transfer and processing consume the workspace's
 video storage; this path does not request footage analysis or spend AI credits.
 An import in `failed` keeps cleanup work until its upload is deleted. Retry once
 cleanup completes; for `source_changed`, start a new import of the updated file.
+
+### Cutting to a recording
+
+Choose the exact version of the music first. Select its clip on an audio track and choose **Find beats**. The ruler shows detected attacks, the scissors and right-edge trims snap nearby cuts to output frames, and clicking the tempo turns snapping off. Keep a complete action on screen across as many beats as it needs.
+
+Read the reusable map at `GET /api/assets/{id}/music-map`. The response contains `map`, initially null. Analyze a recording in the editor to save it. For unattended work, fetch the app’s `/music-map.mjs` and the recording from `GET /api/assets/{id}/source`, run `node music-map.mjs recording.mp3` with FFmpeg on the path, and PUT its JSON to the music-map route. The input is the library recording, up to 10 minutes. Positions are seconds from the recording start. Add the clip's timeline start and subtract its source in-point before placing a cut. An empty beat list means the pulse is uncertain. Cues identify the first measured pulse and its return after a gap. Sections describe relative energy and can help choose passages suitable for speech.
