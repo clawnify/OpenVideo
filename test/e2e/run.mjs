@@ -447,6 +447,10 @@ const call = async (method, path, body) => {
   assert.equal((await call("PUT", path, { ...labeled, segments: [{start: 1, end: 2, label: "verse"}] })).status, 422);
   assert.deepEqual((await call("PUT", path, labeled)).data.map, labeled);
   assert.deepEqual((await call("PUT", path, map)).data.map, labeled, "a late beat-only result cannot erase song sections");
+  const bars = { ...labeled, version: 3, downbeats: [0.5] };
+  assert.equal((await call("PUT", path, { ...bars, downbeats: [0.51] })).status, 422);
+  assert.deepEqual((await call("PUT", path, bars)).data.map, bars);
+  assert.deepEqual((await call("PUT", path, labeled)).data.map, bars);
   db.prepare("DELETE FROM assets WHERE id = 'map-song'").run();
   assert.equal((await call("GET", path)).status, 404);
 }
@@ -1793,7 +1797,7 @@ console.log("14 ok: review comments off by default, on per link, pinned to an ex
   const pid = (await call("POST", "/api/projects", { name: "Scored cut" })).data.id;
   db.prepare("INSERT INTO assets (id,key,name,content_type) VALUES ('ask-music','score.mp3','Score','audio/mpeg')").run();
   const map = {
-    version: 2, timebase: "source_seconds", duration: 10, bpm: 120,
+    version: 3, downbeats: [1.5, 3.5], timebase: "source_seconds", duration: 10, bpm: 120,
     beats: [1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5], cues: [{ at: 1.5, kind: "pulse_enters" }],
     sections: [{ start: 0, end: 10, energy: "high" }],
     segments: [{ start: 0, end: 4, label: "intro" }, { start: 4, end: 10, label: "chorus" }],
@@ -1820,6 +1824,7 @@ console.log("14 ok: review comments off by default, on per link, pinned to an ex
   assert.ok(prompt.includes('{"start":4,"end":10,"label":"chorus"}'), prompt);
   assert.ok(prompt.includes('{"start":6,"end":9,"label":"chorus"}'), prompt);
   assert.ok(prompt.includes('"beats":[3,3.5,4,4.5,5,5.5,6,6.5,7]'), prompt);
+  assert.ok(prompt.includes('"downbeats":[3.5,5.5]'), prompt);
   assert.ok(prompt.includes('"cues":[{"at":3.5,"kind":"pulse_enters"}]'), prompt);
   assert.ok(prompt.includes('"energy":[{"start":3,"end":9,"level":"high"}]'), prompt);
   assert.ok(prompt.includes('source audio at 100%'), prompt);

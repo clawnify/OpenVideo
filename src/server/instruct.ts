@@ -650,7 +650,7 @@ function describeEdl(edl: Edl, names: Map<string, string>): string {
     const playing = "duration" in el && el.duration !== undefined ? `${el.duration.toFixed(1)}s` : "the rest";
     const audio = el.type !== "video" ? "" : el.sourceAudio === false || el.volume === 0
       ? ", muted" : `, source audio at ${Math.round((el.volume ?? 1) * 100)}%`;
-    return `  clip ${i}: "${name}" from ${from.toFixed(1)}s, plays ${playing}${audio}${colour(el)}${fades(el)}${joined(el, i)}`;
+    return `  clip ${i}: "${name}" from ${from.toFixed(1)}s, plays ${playing}${el.gapBefore ? `, after a ${el.gapBefore}s gap` : ""}${audio}${colour(el)}${fades(el)}${joined(el, i)}`;
   });
   const texts = (edl.overlays ?? []).flatMap((track, ti) =>
     track.elements.map((el, i) =>

@@ -113,21 +113,23 @@ export function layOut(
   lengths: number[],
   transitions: (Transition | undefined)[],
   fps: number,
+  gapBefore: (number | undefined)[] = [],
 ): { placed: Placed[]; total: number } {
   const frames = lengths.map((l) => (l > 0 ? Math.max(1, Math.round(l * fps)) : 0));
+  const gaps = frames.map((_, i) => Math.round((gapBefore[i] ?? 0) * fps));
   const before: number[] = [];
   const after: number[] = [];
   frames.forEach((f, k) => {
     const t = transitions[k];
-    const want = k > 0 && t ? Math.max(1, Math.round(t.duration * fps)) : 0;
+    const want = k > 0 && !gaps[k] && t ? Math.max(1, Math.round(t.duration * fps)) : 0;
     const d = k === 0 ? 0 : Math.max(0, Math.min(want, 2 * (frames[k - 1] - after[k - 1]), 2 * f));
     before.push(Math.floor(d / 2));
     after.push(d - Math.floor(d / 2));
   });
   let end = 0;
   const placed = frames.map((f, k) => {
-    const start = end;
-    end += f;
+    const start = end + gaps[k];
+    end = start + f;
     return { start: start / fps, dur: f / fps, before: before[k] / fps, after: after[k] / fps };
   });
   return { placed, total: end / fps };

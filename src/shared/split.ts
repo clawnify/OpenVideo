@@ -53,9 +53,10 @@ export function splitClip<T extends SplittableClip>(
  * the fade-in and the transition, the last the fade-out, and the cuts between
  * them are hard. Mutates the pieces, in play order.
  */
-export function keepEdgeFades(pieces: { fadeIn?: number; fadeOut?: number; transition?: unknown }[]): void {
+export function keepEdgeFades(pieces: { gapBefore?: number; fadeIn?: number; fadeOut?: number; transition?: unknown }[]): void {
   pieces.forEach((piece, n) => {
     if (n > 0) {
+      delete piece.gapBefore;
       delete piece.fadeIn;
       delete piece.transition;
     }

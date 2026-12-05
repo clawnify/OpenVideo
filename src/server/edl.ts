@@ -128,6 +128,7 @@ const mainVideo = z
   .object({
     ...clipBase,
     type: z.literal("video"),
+    gapBefore: seconds.max(MAX_OUTPUT_SECONDS).optional(),
     /** Play this many seconds from trimStart (instead of trimming the tail) —
      *  "10s starting at 0:32" without knowing the source's length. Wins over
      *  trimEnd when both are set. */
@@ -178,6 +179,7 @@ const mainImage = z
   .object({
     ...clipBase,
     type: z.literal("image"),
+    gapBefore: seconds.max(MAX_OUTPUT_SECONDS).optional(),
     duration: seconds.min(0.05).max(MAX_OUTPUT_SECONDS),
     fit: fit.optional(),
     anchor: anchor.optional(),

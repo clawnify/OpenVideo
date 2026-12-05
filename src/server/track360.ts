@@ -1,3 +1,4 @@
+import { BAR_BASE, BAR_BYTES, BAR_CHUNK, BAR_FRONT, BAR_FRONT_SHA, BAR_PARTS, barFile } from "../shared/bar-model";
 import { Hono } from "hono";
 import { SECTION_MODEL } from "../shared/section-model";
 import { TRACK_MODEL as MODEL, TRACK_RUNTIME as RUNTIME } from "../shared/track-files";
@@ -12,7 +13,13 @@ import { TRACK_MODEL as MODEL, TRACK_RUNTIME as RUNTIME } from "../shared/track-
 // request is passed on. A file whose bytes aren't the ones pinned here is
 // refused, so a changed upstream can't put other code in the editor.
 
-const FILES: Record<string, { url: string; sha256: string; type: string }> = {
+const FILES: Record<string, { url: string; sha256: string; type: string; range?: string; size?: number }> = {
+  [BAR_FRONT]: { url: BAR_BASE + "/frontend.json", sha256: BAR_FRONT_SHA, type: "application/json" },
+  ...Object.fromEntries(BAR_PARTS.map((sha256, i) => {
+    const start = i * BAR_CHUNK, end = Math.min(start + BAR_CHUNK, BAR_BYTES);
+    return [barFile(i), { url: BAR_BASE + "/beat-this-final0.onnx?part=" + i, sha256,
+      type: "application/octet-stream", range: `bytes=${start}-${end-1}`, size: end - start }];
+  })),
   [SECTION_MODEL.file]: { url: SECTION_MODEL.url, sha256: SECTION_MODEL.sha256, type: "application/octet-stream" },
   [MODEL]: {
     url: "https://huggingface.co/onnx-community/rfdetr_nano-ONNX/resolve/eae21cee0687a91bcf9fa071605c48d7705d2d91/onnx/model_q4.onnx",
@@ -40,7 +47,8 @@ track360.get("/api/track360/*", async (c) => {
   const name = new URL(c.req.url).pathname.slice("/api/track360/".length);
   const file = FILES[name];
   if (!file) return c.json({ error: "not_found", detail: "No such file." }, 404);
-  const res = await fetch(file.url).catch(() => null);
+  const res = await fetch(file.url, file.range ? { headers: { Range: file.range } } : {}).catch(() => null);
+  if (file.range && (res?.status !== 206 || Number(res.headers.get("content-length")) !== file.size)) return c.json({ error: "invalid_model_range" }, 502);
   const bytes = res?.ok ? await res.arrayBuffer().catch(() => null) : null;
   if (!bytes) return c.json({ error: "unavailable", detail: "The file couldn't be fetched from where it is published. Try again in a moment." }, 502);
   if (hex(await crypto.subtle.digest("SHA-256", bytes)) !== file.sha256) {

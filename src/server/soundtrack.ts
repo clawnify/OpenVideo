@@ -37,7 +37,7 @@ async function pictureAudio(edl: Edl) {
     if (length === undefined) break; // Later picture placements have no known output time.
     lengths.push(Math.max(0, length));
   }
-  const { placed, total } = layOut(lengths, elements.map(e => e.transition), edl.output.fps);
+  const { placed, total } = layOut(lengths, elements.map(e => e.transition), edl.output.fps, elements.map(e => e.gapBefore));
   const pictureEnd = elements.length && lengths.length === elements.length ? total : undefined;
   const ranges: { clip: number; start: number; end: number }[] = [];
   for (const [i, place] of placed.entries()) {
@@ -80,12 +80,13 @@ export async function soundtrackBrief(edl: Edl): Promise<string> {
       const cues = map.cues.filter(cue => cue.at >= from && cue.at < end)
         .map(cue => ({ at: at(cue.at), kind: cue.kind }));
       const beats = placedBeats(map, clip, at(end), edl.output.fps).map(b => +b.toFixed(3));
+      const downbeats = placedBeats({ ...map, beats: map.downbeats ?? [] }, clip, at(end), edl.output.fps).map(b => +b.toFixed(3));
       if (from > 0 || end < map.duration) excerptSources.add(clip.src);
       const placement = { recording: name, source: clip.src, sourceIn: from, sourceOut: end, start: clip.startTime, end: at(end), volume: clip.volume ?? 1, bpm: map.bpm };
-      const info = JSON.stringify({ ...placement, segments, beats, cues, energy });
+      const info = JSON.stringify({ ...placement, segments, beats, downbeats, cues, energy });
       if (info.length <= remaining) { lines.push(info); remaining -= info.length; }
       else {
-        const summary = JSON.stringify({ ...placement, segments: segments.slice(0, 40), firstBeats: beats.slice(0, 40),
+        const summary = JSON.stringify({ ...placement, segments: segments.slice(0, 40), firstBeats: beats.slice(0, 40), firstDownbeats: downbeats.slice(0, 40),
           firstCues: cues.slice(0, 40), firstEnergyRanges: energy.slice(0, 40), truncated: true });
         if (summary.length <= remaining) { lines.push(summary); remaining -= summary.length; }
       }
@@ -104,5 +105,5 @@ export async function soundtrackBrief(edl: Edl): Promise<string> {
     if (source.length <= sourceBudget) { lines.push(source); sourceBudget -= source.length; }
   }
   if (picture.ranges.length) lines.push(JSON.stringify({ audibleSourceTranscriptRanges: picture.ranges, truncated: picture.truncated }));
-  return "\n\nSoundtrack on the output timeline, in seconds. Source outlines use seconds from the start of the recording. When fitting music to a finished picture, consider preserving its opening and ending and shortening a middle passage. Section labels suggest joins. Their musical fit needs listening, and beat timestamps alone do not identify bar starts. Preserve complete actions, speech and important location sound even when they cross beats. Use the available footage analysis if the source sound matters and has not been identified. Respect explicit timing and freely timed edits. Empty beat or section lists mean no reliable evidence for that feature.\n" + lines.join("\n");
+  return "\n\nSoundtrack on the output timeline, in seconds. Source outlines use seconds from the start of the recording. When fitting music to a finished picture, consider preserving its opening and ending and shortening a middle passage. Section labels suggest joins. Their musical fit needs listening, and measured downbeats identify the starts of bars. Where downbeats are missing, the bar phase is unknown. Preserve complete actions, speech and important location sound even when they cross beats. Use the available footage analysis if the source sound matters and has not been identified. Respect explicit timing and freely timed edits. Empty beat or section lists mean no reliable evidence for that feature.\n" + lines.join("\n");
 }

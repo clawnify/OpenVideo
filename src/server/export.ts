@@ -193,7 +193,7 @@ export async function expandCaptions(edl: Edl): Promise<Edl> {
     lengths.push(Math.max(0, plays ?? 0));
   }
   // Where each clip sits, in the whole frames the preview and the render use.
-  const { placed: at } = layOut(lengths, edl.main.elements.map((el) => el.transition), edl.output.fps);
+  const { placed: at } = layOut(lengths, edl.main.elements.map((el) => el.transition), edl.output.fps, edl.main.elements.map(e => e.gapBefore));
   for (const [i, el] of edl.main.elements.entries()) {
     if (el.type === "video" && el.src.startsWith("asset:")) {
       placed.push({ src: el.src, start: at[i].start, dur: at[i].dur, trimStart: el.trimStart ?? 0 });
