@@ -407,9 +407,9 @@ export function AssistantPanel({
       aria-label="AI"
       className={`${pane === "inspector" ? "flex" : "hidden"} lg:flex flex-col w-full lg:w-80 shrink-0 border-l border-border bg-surface min-h-0`}
     >
-      <div className="flex items-center gap-2 px-4 h-11 border-b border-border shrink-0">
+      <div className="flex items-center gap-2 px-4 h-10 border-b border-border shrink-0">
         <Sparkles className="w-4 h-4 text-muted" />
-        <h2 className="text-heading-3 flex-1">AI</h2>
+        <h2 className="text-sm font-semibold flex-1">AI</h2>
         {!empty && messages !== null && (
           <button onClick={startOver} disabled={running} className={btnIcon} title="Start a new conversation" aria-label="Start a new conversation">
             <RotateCcw className="w-4 h-4" />

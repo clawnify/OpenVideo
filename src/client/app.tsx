@@ -82,7 +82,7 @@ export function App() {
         <span className="grid place-items-center w-7 h-7 rounded-sm bg-accent text-on-accent shrink-0">
           <Film className="w-4 h-4" />
         </span>
-        <span className="text-heading-3">OpenVideo</span>
+        <span className="text-sm font-semibold">OpenVideo</span>
         <button className={`${btnGhost} ml-auto`} onClick={() => navigate("/highlights")}>Highlights</button>
       </header>
       )} />

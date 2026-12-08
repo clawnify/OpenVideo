@@ -5,4 +5,4 @@ allowBuilds:
 minimumReleaseAgeExclude:
   - '@clawnify/connections@0.7.0'
   - '@clawnify/services@0.7.0 || 0.8.0'
-  - '@clawnify/app@0.4.8'
+  - '@clawnify/app@0.4.8 || 0.4.17'
