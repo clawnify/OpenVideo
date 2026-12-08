@@ -1745,12 +1745,12 @@ export function EditEditor({
     <div className="flex-1 flex flex-col min-h-0">
       {/* Project bar. The name edits in place — there is no edit mode and no
           pencil: the value itself is the control. */}
-      <div className="flex items-center gap-1 sm:gap-3 px-4 h-12 border-b border-border bg-surface shrink-0">
+      <div className="flex items-center gap-1 sm:gap-3 px-4 h-10 border-b border-border bg-surface shrink-0">
         <input
           value={name}
           onChange={(e) => setName(e.target.value)}
           aria-label="Video name"
-          className="min-w-24 flex-1 lg:flex-none lg:w-64 bg-transparent text-heading-3 outline-none rounded-sm h-7 px-1.5 -mx-1.5 hover:bg-surface-sunken focus:bg-surface focus:shadow-edge"
+          className="min-w-24 flex-1 lg:flex-none lg:w-64 bg-transparent text-sm font-semibold outline-none rounded-sm h-7 px-1.5 -mx-1.5 hover:bg-surface-sunken focus:bg-surface focus:shadow-edge"
         />
         <span
           className={`text-fine shrink-0 ${
@@ -4884,7 +4884,7 @@ function FormatBar({
   });
   const whole = wholeShotClips(edl, active);
   return (
-    <div className="flex items-center gap-2 px-3 h-11 shrink-0 border-b border-border bg-surface overflow-x-auto">
+    <div className="flex items-center gap-2 px-3 h-10 shrink-0 border-b border-border bg-surface overflow-x-auto">
       <div role="tablist" aria-label="Formats" className="inline-flex items-center gap-0.5 rounded-full bg-surface-sunken p-0.5 shrink-0">
         {all.map((f) => {
           const on = f.id === active;

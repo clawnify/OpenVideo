@@ -73,7 +73,7 @@ export function App() {
           lives here (plus count badges and the focus ring) and nowhere else.
           The dashboard draws its own, so it is standalone-only. */}
       <HostNav active={editId ? `edits/${editId}` : id} path={path} navigate={navigate} standalone={() => (
-      <header className="flex items-center gap-2 px-5 h-14 border-b border-border bg-surface shrink-0">
+      <header className="flex items-center gap-2 px-5 h-10 border-b border-border bg-surface shrink-0">
         {editId && (
           <button onClick={() => navigate("/")} className={`${btnGhost} -ml-2`}>
             <ArrowLeft className="w-4 h-4" /> Projects
@@ -82,7 +82,7 @@ export function App() {
         <span className="grid place-items-center w-7 h-7 rounded-sm bg-accent text-on-accent shrink-0">
           <Film className="w-4 h-4" />
         </span>
-        <span className="text-heading-3">OpenVideo</span>
+        <span className="text-sm font-semibold">OpenVideo</span>
         <button className={`${btnGhost} ml-auto`} onClick={() => navigate("/highlights")}>Highlights</button>
       </header>
       )} />
