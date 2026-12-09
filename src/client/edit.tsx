@@ -1,7 +1,8 @@
 import { ReframeDialog } from "./reframe";
 import { AssistantPanel, JobStatus, canonical, useAsk } from "./assistant";
 import { VideoSwitcher, useProjectVideos } from "./videos";
-import { embedded, openChat, useChatCommands, useChatContext, useHostChanges } from "@clawnify/app/client";
+import { embedded, openChat, openInDashboard, reportLocation, useChatCommands, useChatContext, useHostChanges } from "@clawnify/app/client";
+import { MOTION_INSTALL_URL, frameDataUri, graphicLength, graphicReturn, withoutGraphicReturn, type MotionApp } from "./motion";
 // Footage edit projects — the timeline editor over EDL documents.
 //
 // Layout (the classic four-region editor grid): left rail (Media / Audio /
@@ -288,6 +289,8 @@ interface OverlayMedia {
   /** Seconds to fade from and to transparent, the out ending where it is last seen. */
   fadeIn?: number;
   fadeOut?: number;
+  /** A graphic made in OpenMotion: that app and its composition (client/motion.ts). */
+  motion?: { app: string; composition: string };
 }
 interface OverlayText {
   id: string;
@@ -1656,6 +1659,126 @@ export function EditEditor({
     });
   };
 
+  // ── motion graphics (OpenMotion, client/motion.ts) ────────────────────────
+  const [motionApps, setMotionApps] = useState<MotionApp[] | null>(null);
+  const [motionBusy, setMotionBusy] = useState(false);
+  const [motionNote, setMotionNote] = useState("");
+  useEffect(() => {
+    api
+      .get<{ apps: MotionApp[] }>("/api/motion/apps")
+      .then((r) => setMotionApps(r.apps))
+      .catch(() => setMotionApps([]));
+  }, []);
+
+  /** Save now what is not saved yet: opening another app may reload this one. */
+  const saveBeforeLeaving = async () => {
+    if (!dirty.current) return;
+    const now = latest.current;
+    await api.send("PUT", `/api/projects/${initial.id}`, now);
+    saved.current = now;
+    dirty.current = false;
+  };
+
+  /** The shot under `t` as a picture, for OpenMotion to show behind the graphic. */
+  const frameAt = async (t: number): Promise<string | null> => {
+    const seg = segments.find((s) => t >= s.start && t < s.start + s.dur);
+    if (!seg || seg.el.type !== "video" || !seg.el.src.startsWith("asset:") || seg.el.view360) return null;
+    const asset = resolveAsset(seg.el.src);
+    if (!asset?.media_uid) return null;
+    const at = (seg.el.trimStart ?? 0) + (t - seg.start);
+    return frameDataUri(`/api/assets/${asset.id}/still?t=${at.toFixed(3)}`);
+  };
+
+  /** Start a graphic in OpenMotion at the playhead, at the cut's size, and open it there. */
+  const addGraphic = async () => {
+    const app = motionApps?.[0];
+    if (!app) return;
+    setMotionBusy(true);
+    setMotionNote("");
+    try {
+      const at = Math.min(playheadRef.current, Math.max(0, total - 0.5));
+      const frame = await frameAt(at);
+      await saveBeforeLeaving();
+      const made = await api.send<{ composition_id: string; app: MotionApp }>("POST", `/api/projects/${initial.id}/motion`, {
+        app_id: app.id,
+        element_id: rid(),
+        at,
+        duration: graphicLength(at, total),
+        width: edl.output.width,
+        height: edl.output.height,
+        fps: edl.output.fps,
+        ...(frame ? { frame } : {}),
+      });
+      openInDashboard({ kind: "app", slug: made.app.slug, path: `/${made.composition_id}` });
+      setMotionNote(`Opening ${made.app.name}. When the graphic is ready, choose Use in edit there.`);
+    } catch (e) {
+      setMotionNote(String((e as Error).message || e));
+    } finally {
+      setMotionBusy(false);
+    }
+  };
+
+  /** Reopen a graphic layer in the OpenMotion that made it. */
+  const editGraphic = async (link: { app: string; composition: string }) => {
+    const app = motionApps?.find((a) => a.id === link.app);
+    if (!app) {
+      setMotionNote("The OpenMotion that made this graphic is no longer in this workspace. The graphic stays as it is.");
+      return;
+    }
+    await saveBeforeLeaving().catch(() => {});
+    openInDashboard({ kind: "app", slug: app.slug, path: `/${link.composition}` });
+  };
+
+  // OpenMotion's "Use in edit" opens this page with the graphic to take
+  // (client/motion.ts). It is copied into this app's storage, then put on its
+  // layer as one undo step: the layer it came from keeps its start and place,
+  // a new one starts where the graphic was asked for, over the whole frame.
+  // A graphic that cannot be had leaves the layer as it was.
+  const tookGraphic = useRef(false);
+  useEffect(() => {
+    if (tookGraphic.current) return;
+    const ret = graphicReturn(window.location.search);
+    if (!ret) return;
+    tookGraphic.current = true;
+    const clean = window.location.pathname + withoutGraphicReturn(window.location.search);
+    window.history.replaceState(window.history.state, "", clean);
+    reportLocation(clean); // the dashboard's address too, so a reload does not take it again
+    setMotionNote("Bringing in the graphic…");
+    api
+      .send<Asset>("POST", "/api/motion/pull", { app_id: ret.app, composition_id: ret.composition, render_id: ret.render })
+      .then((asset) => {
+        setAssets((prev) => (prev.some((x) => x.id === asset.id) ? prev : [asset, ...prev]));
+        const link = { app: ret.app, composition: ret.composition };
+        const length = asset.duration && asset.duration > 0 ? asset.duration : 2;
+        update((d) => {
+          d.overlays = d.overlays ?? [];
+          for (const [ti, track] of d.overlays.entries()) {
+            const i = track.elements.findIndex((x) => x.id === ret.element);
+            const el = track.elements[i];
+            if (el && el.type !== "text") {
+              // Where it starts and sits stay; how long it runs is the graphic's.
+              el.src = `asset:${asset.id}`;
+              el.duration = length;
+              delete el.trimStart;
+              delete el.trimEnd;
+              el.motion = link;
+              setSel({ area: "ovl", ti, i });
+              return;
+            }
+          }
+          if (d.overlays.length === 0) d.overlays.push({ id: rid(), elements: [] });
+          d.overlays[0].elements.push({ id: ret.element, type: "video", src: `asset:${asset.id}`, startTime: ret.at, duration: length, x: 0, y: 0, width: 1, motion: link });
+          setSel({ area: "ovl", ti: 0, i: d.overlays[0].elements.length - 1 });
+        });
+        setMotionNote("");
+      })
+      .catch((e) => {
+        setTab("text");
+        setMotionNote(`The graphic could not be brought in: ${String((e as Error).message || e)}`);
+      });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   /** Cut the main-track clip under `t` in two, both halves the same source. */
   const splitAt = (requested: number) => {
     const t = nearBeat(requested, beats, 0.075);
@@ -1872,6 +1995,7 @@ export function EditEditor({
           setAssets={setAssets}
           onAdd={addAssetToTimeline}
           onAddText={addText}
+          motion={{ apps: motionApps, busy: motionBusy, note: motionNote, onAdd: addGraphic }}
           edl={view}
           update={update}
           transcripts={transcripts}
@@ -1956,6 +2080,7 @@ export function EditEditor({
             renders={renders}
             gone={gone}
             is360={is360}
+            onEditGraphic={motionApps?.length ? editGraphic : undefined}
           />
         )}
       </div>
@@ -2104,6 +2229,7 @@ function LeftPanel({
   setAssets,
   onAdd,
   onAddText,
+  motion,
   edl,
   update,
   transcripts,
@@ -2129,6 +2255,8 @@ function LeftPanel({
   setAssets: React.Dispatch<React.SetStateAction<Asset[]>>;
   onAdd: (a: Asset, range?: Range) => void;
   onAddText: () => void;
+  /** Motion graphics from OpenMotion: which app, and what adding one is doing. */
+  motion: { apps: MotionApp[] | null; busy: boolean; note: string; onAdd: () => void };
   comments: CommentsState;
   onShowComment: (c: ReviewComment) => void;
 }) {
@@ -2240,12 +2368,36 @@ function LeftPanel({
               .filter((x): x is Asset => !!x)}
           />
         ) : tab === "text" ? (
-          <button
-            onClick={onAddText}
-            className="w-full h-8 rounded-sm border border-dashed border-border text-body-sm text-muted hover:text-foreground hover:border-faint flex items-center justify-center gap-1.5"
-          >
-            <Plus className="w-4 h-4" /> Add text
-          </button>
+          <div className="space-y-2">
+            <button
+              onClick={onAddText}
+              className="w-full h-8 rounded-sm border border-dashed border-border text-body-sm text-muted hover:text-foreground hover:border-faint flex items-center justify-center gap-1.5"
+            >
+              <Plus className="w-4 h-4" /> Add text
+            </button>
+            {motion.apps && motion.apps.length > 0 ? (
+              <button
+                onClick={motion.onAdd}
+                disabled={motion.busy}
+                title={`Draw a graphic over the shot at the playhead in ${motion.apps[0].name}`}
+                className="w-full h-8 rounded-sm border border-dashed border-border text-body-sm text-muted hover:text-foreground hover:border-faint disabled:opacity-50 flex items-center justify-center gap-1.5"
+              >
+                {motion.busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />} Add motion graphic
+              </button>
+            ) : motion.apps ? (
+              <p className="text-fine text-faint">
+                Add OpenMotion to this workspace to draw labels, arrows and outlines over a shot.{" "}
+                <a href={MOTION_INSTALL_URL} target="_blank" rel="noreferrer" className="underline hover:text-muted">
+                  Get OpenMotion
+                </a>
+              </p>
+            ) : null}
+            {motion.note && (
+              <p className="text-fine text-muted" role="status">
+                {motion.note}
+              </p>
+            )}
+          </div>
         ) : (
           <>
             {tab === "media" && onOpenHighlights && (
@@ -6156,6 +6308,7 @@ function Inspector({
   renders,
   gone,
   is360,
+  onEditGraphic,
 }: {
   pane: Pane;
   /** The cut as the format on screen sees it. */
@@ -6181,6 +6334,8 @@ function Inspector({
   renders: Map<string, Render>;
   gone: (id: string) => boolean;
   is360: (src: string) => boolean;
+  /** Reopens a graphic layer in OpenMotion; absent when the workspace has none. */
+  onEditGraphic?: (link: { app: string; composition: string }) => void;
 }) {
   const [analyzing, setAnalyzing] = useState(false);
   const [analyzeMsg, setAnalyzeMsg] = useState("");
@@ -6531,6 +6686,11 @@ function Inspector({
                 </p>
               )}
             </>
+          )}
+          {el.type !== "text" && el.motion && onEditGraphic && (
+            <button onClick={() => onEditGraphic(el.motion!)} className={`${btnSecondary} w-full justify-center mb-2`}>
+              <Sparkles className="w-4 h-4" /> Edit in OpenMotion
+            </button>
           )}
           {el.type !== "text" && <SliderRow label="Width" value={(el as OverlayMedia).width} min={0.02} onChange={(n) => set((x) => ((x as OverlayMedia).width = n))} />}
           {el.type !== "text" && (
