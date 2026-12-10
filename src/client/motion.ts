@@ -13,6 +13,15 @@ export interface MotionApp {
 /** Where to get OpenMotion when the workspace has none. */
 export const MOTION_INSTALL_URL = "https://app.clawnify.com/deploy?repo=clawnify/OpenMotion";
 
+/**
+ * The dashboard's address that opens an app at a page: what openInDashboard
+ * opens when this app runs on its own, offered as a link when a tab opened
+ * after the click's work would be blocked.
+ */
+export function dashboardOpenUrl(slug: string, path: string): string {
+  return `https://app.clawnify.com/open?${new URLSearchParams({ kind: "app", slug, path })}`;
+}
+
 /** What OpenMotion's "Use in edit" puts in this page's address. */
 export interface GraphicReturn {
   /** The layer to fill: an overlay's id, existing or still to be made. */

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { renderProblem, returnPage, type MotionRender } from "../src/server/motion";
-import { graphicLength, graphicReturn, withoutGraphicReturn } from "../src/client/motion";
+import { dashboardOpenUrl, graphicLength, graphicReturn, withoutGraphicReturn } from "../src/client/motion";
 import { starterEdl, validateEdl, type Edl } from "../src/server/edl";
 import { renderDoc } from "../src/shared/formats";
 
@@ -53,6 +53,18 @@ describe("motion graphics", () => {
     expect(renderProblem(render({ format: "mp4" }), COMP)).toMatch(/transparent WebM/);
     // A file anywhere but OpenMotion's own storage is never fetched.
     expect(renderProblem(render({ output_url: "https://elsewhere.example/x.webm" }), COMP)).toMatch(/no file/);
+    // The path is appended to the proxy's address: a dot segment could climb out of the app.
+    for (const climb of ["/api/uploads/../../../../v1/apps", "/api/uploads/%2e%2e/%2e%2e/v1/apps", "/api/uploads/./x.webm"]) {
+      expect(renderProblem(render({ output_url: climb }), COMP)).toMatch(/no file/);
+    }
+    // OpenMotion's own form: the key encoded as one segment.
+    expect(renderProblem(render({ output_url: "/api/uploads/renders%2Fc-7.webm" }), COMP)).toBeNull();
+  });
+
+  it("offers the dashboard's address that opens OpenMotion at the graphic", () => {
+    const url = new URL(dashboardOpenUrl("open-motion", `/${COMP}`));
+    expect(url.origin + url.pathname).toBe("https://app.clawnify.com/open");
+    expect(Object.fromEntries(url.searchParams)).toEqual({ kind: "app", slug: "open-motion", path: `/${COMP}` });
   });
 
   it("starts a graphic two seconds long, or what is left of the cut", () => {

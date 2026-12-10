@@ -2,7 +2,7 @@ import { ReframeDialog } from "./reframe";
 import { AssistantPanel, JobStatus, canonical, useAsk } from "./assistant";
 import { VideoSwitcher, useProjectVideos } from "./videos";
 import { embedded, openChat, openInDashboard, reportLocation, useChatCommands, useChatContext, useHostChanges } from "@clawnify/app/client";
-import { MOTION_INSTALL_URL, frameDataUri, graphicLength, graphicReturn, withoutGraphicReturn, type MotionApp } from "./motion";
+import { MOTION_INSTALL_URL, dashboardOpenUrl, frameDataUri, graphicLength, graphicReturn, withoutGraphicReturn, type MotionApp } from "./motion";
 // Footage edit projects — the timeline editor over EDL documents.
 //
 // Layout (the classic four-region editor grid): left rail (Media / Audio /
@@ -1663,6 +1663,7 @@ export function EditEditor({
   const [motionApps, setMotionApps] = useState<MotionApp[] | null>(null);
   const [motionBusy, setMotionBusy] = useState(false);
   const [motionNote, setMotionNote] = useState("");
+  const [motionLink, setMotionLink] = useState<{ href: string; label: string } | null>(null);
   useEffect(() => {
     api
       .get<{ apps: MotionApp[] }>("/api/motion/apps")
@@ -1695,6 +1696,7 @@ export function EditEditor({
     if (!app) return;
     setMotionBusy(true);
     setMotionNote("");
+    setMotionLink(null);
     try {
       const at = Math.min(playheadRef.current, Math.max(0, total - 0.5));
       const frame = await frameAt(at);
@@ -1709,8 +1711,16 @@ export function EditEditor({
         fps: edl.output.fps,
         ...(frame ? { frame } : {}),
       });
-      openInDashboard({ kind: "app", slug: made.app.slug, path: `/${made.composition_id}` });
-      setMotionNote(`Opening ${made.app.name}. When the graphic is ready, choose Use in edit there.`);
+      const path = `/${made.composition_id}`;
+      if (embedded) {
+        openInDashboard({ kind: "app", slug: made.app.slug, path });
+        setMotionNote(`Opening ${made.app.name}. When the graphic is ready, choose Use in edit there.`);
+      } else {
+        // On its own, this page opens the dashboard in a new tab, and a tab
+        // opened this long after the click is blocked: offer it as a link.
+        setMotionLink({ href: dashboardOpenUrl(made.app.slug, path), label: `Open ${made.app.name}` });
+        setMotionNote(`The graphic is ready in ${made.app.name}. When it is done, choose Use in edit there.`);
+      }
     } catch (e) {
       setMotionNote(String((e as Error).message || e));
     } finally {
@@ -1725,8 +1735,15 @@ export function EditEditor({
       setMotionNote("The OpenMotion that made this graphic is no longer in this workspace. The graphic stays as it is.");
       return;
     }
+    const path = `/${link.composition}`;
+    if (!embedded) {
+      // A new tab: this page stays, so open while the click still counts and save after.
+      openInDashboard({ kind: "app", slug: app.slug, path });
+      await saveBeforeLeaving().catch(() => {});
+      return;
+    }
     await saveBeforeLeaving().catch(() => {});
-    openInDashboard({ kind: "app", slug: app.slug, path: `/${link.composition}` });
+    openInDashboard({ kind: "app", slug: app.slug, path });
   };
 
   // OpenMotion's "Use in edit" opens this page with the graphic to take
@@ -1995,7 +2012,7 @@ export function EditEditor({
           setAssets={setAssets}
           onAdd={addAssetToTimeline}
           onAddText={addText}
-          motion={{ apps: motionApps, busy: motionBusy, note: motionNote, onAdd: addGraphic }}
+          motion={{ apps: motionApps, busy: motionBusy, note: motionNote, link: motionLink, onAdd: addGraphic }}
           edl={view}
           update={update}
           transcripts={transcripts}
@@ -2256,7 +2273,7 @@ function LeftPanel({
   onAdd: (a: Asset, range?: Range) => void;
   onAddText: () => void;
   /** Motion graphics from OpenMotion: which app, and what adding one is doing. */
-  motion: { apps: MotionApp[] | null; busy: boolean; note: string; onAdd: () => void };
+  motion: { apps: MotionApp[] | null; busy: boolean; note: string; link: { href: string; label: string } | null; onAdd: () => void };
   comments: CommentsState;
   onShowComment: (c: ReviewComment) => void;
 }) {
@@ -2396,6 +2413,11 @@ function LeftPanel({
               <p className="text-fine text-muted" role="status">
                 {motion.note}
               </p>
+            )}
+            {motion.link && (
+              <a href={motion.link.href} target="_blank" rel="noreferrer" className="text-fine text-muted underline hover:text-foreground">
+                {motion.link.label}
+              </a>
             )}
           </div>
         ) : (

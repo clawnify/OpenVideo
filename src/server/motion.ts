@@ -68,7 +68,12 @@ export class MotionError extends Error {
 }
 
 /** A call to a motion-graphics app, through the platform's app proxy. */
-export async function motionFetch(env: PlatformEnv, appId: string, path: string, init: { method?: string; body?: unknown } = {}): Promise<Response> {
+export async function motionFetch(
+  env: PlatformEnv,
+  appId: string,
+  path: string,
+  init: { method?: string; body?: unknown; timeoutMs?: number } = {},
+): Promise<Response> {
   if (!env.CLAWNIFY_TOKEN) throw new MotionError("Graphics from OpenMotion work in a deployed app, not in local dev.", 503);
   return fetch(`${platformBase(env)}/v1/apps/${encodeURIComponent(appId)}/proxy${path}`, {
     method: init.method ?? "GET",
@@ -77,7 +82,7 @@ export async function motionFetch(env: PlatformEnv, appId: string, path: string,
       ...(init.body === undefined ? {} : { "Content-Type": "application/json" }),
     },
     ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
-    signal: AbortSignal.timeout(30_000),
+    signal: AbortSignal.timeout(init.timeoutMs ?? 30_000),
   });
 }
 
@@ -112,6 +117,21 @@ export function renderProblem(r: MotionRender, compositionId: string): string | 
   if (r.status === "rendering") return "The graphic is still rendering.";
   if (r.status === "failed") return r.error || "The graphic's render failed.";
   if (r.format !== "webm") return "Only a transparent WebM can be laid over the video. Use in edit makes one.";
-  if (!r.output_url || !r.output_url.startsWith("/api/uploads/")) return "The render has no file.";
+  if (!r.output_url || !isUploadPath(r.output_url)) return "The render has no file.";
   return null;
+}
+
+/**
+ * A file path on OpenMotion's own uploads route. It is appended to the proxy's
+ * address, so a "." or ".." segment (also as %2e) could climb out of the app:
+ * the path must read the same once a URL has resolved it.
+ */
+function isUploadPath(path: string): boolean {
+  if (!path.startsWith("/api/uploads/")) return false;
+  try {
+    const url = new URL(path, "https://app.invalid");
+    return url.origin === "https://app.invalid" && url.pathname + url.search === path;
+  } catch {
+    return false;
+  }
 }
