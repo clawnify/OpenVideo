@@ -213,7 +213,10 @@ export function renderDoc<E extends Document>(edl: E, id: string | null): E {
   const view = loose(formatView(edl, id));
   delete view.formats;
   for (const el of view.main.elements) delete el.framing;
-  for (const track of view.overlays ?? []) for (const el of track.elements) delete el.placement;
+  for (const track of view.overlays ?? []) for (const el of track.elements) {
+    delete el.placement;
+    delete el.motion; // the OpenMotion link is the editor's, not the render's
+  }
   return view as unknown as E;
 }
 

@@ -12,7 +12,7 @@
     "test:e2e": "esbuild src/server/index.ts --bundle --format=esm --platform=node --outfile=test/e2e/.server.mjs --log-level=warning && node --no-warnings test/e2e/run.mjs ./.server.mjs schema.sql && node --no-warnings test/e2e/drive-imports.mjs"
   },
   "dependencies": {
-    "@clawnify/app": "^0.4.17",
+    "@clawnify/app": "^0.4.19",
     "@clawnify/connections": "^0.7.0",
     "@clawnify/db": "^0.4.4",
     "@clawnify/queue": "^0.1.1",

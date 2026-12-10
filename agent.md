@@ -420,12 +420,43 @@ before the clip was followed, followed again or held still is named at export
 the same way as one aimed again since. Like the aim, the path is the editor's
 alone: the export never sends it.
 
+## Motion graphics (OpenMotion)
+
+When the workspace also has OpenMotion (an app whose `app.provides` lists
+`motion-graphics`), a label, an arrow or an outline over a shot is drawn there
+and laid over the cut as a transparent WebM. In the editor this is **Add
+motion graphic** in the Text panel and **Edit in OpenMotion** on the layer.
+
+- `GET /api/motion/apps` lists the workspace's OpenMotion apps
+  (`{ apps: [{ id, slug, name }] }`, empty off the platform).
+- `POST /api/projects/{id}/motion { app_id, element_id, at, duration, width,
+  height, fps, frame? }` starts a graphic there at the cut's size: `frame` is
+  the shot at `at` as a `data:image/jpeg|png|webp` URI, shown behind the
+  graphic in OpenMotion and never rendered. `element_id` is the overlay the
+  graphic will fill, new or existing. Answers `{ composition_id, app }`; the
+  graphic opens at OpenMotion's page `/{composition_id}`.
+- OpenMotion's **Use in edit** renders a transparent WebM and opens
+  `/edits/{id}` here with `graphic`, `at`, `motion_app`, `motion_composition`
+  and `motion_render` in the query. The editor then calls
+  `POST /api/motion/pull { app_id, composition_id, render_id }`, which copies
+  the file into this app's own storage (409 `graphic_not_ready` unless it is a
+  finished WebM of that graphic) and answers the asset, and puts it on the
+  layer as one undo step: an existing layer keeps its start and place and takes
+  the graphic's length, a new one starts at `at` over the whole frame.
+
+The file stays in app storage on purpose: the media service turns a video into
+an MP4, which has no transparency. A graphic whose OpenMotion is gone stays on
+the cut as it was last brought in.
+
 ## API
 
 | Method | Path | Purpose |
 |--------|------|---------|
 | GET  | `/api/assets` | List uploaded media; `?project={id}` adds that project's footage from Drive |
 | POST | `/api/assets` | Upload one file into app storage (multipart, field `file`) → the asset |
+| GET  | `/api/motion/apps` | The workspace's OpenMotion apps (see Motion graphics) |
+| POST | `/api/projects/{id}/motion` | Start a graphic in OpenMotion for a layer of this video |
+| POST | `/api/motion/pull` | Copy a finished graphic from OpenMotion into the library → the asset |
 | POST | `/api/assets/uploads` | `{ name, size, type?, duration? }` opens a resumable upload of a video on the media service → `{ uid, upload_url }` (503 `media_unavailable` in local dev) |
 | POST | `/api/assets/media` | `{ uid }` adds a finished upload to the library → the asset |
 | POST | `/api/assets/originals` | `{ name, size, width, height }` for a video above 1080p: opens an upload in parts that keeps the file as sent → `{ id, upload_id, part_size, parts }` (409 `originals_full`: use `/api/assets/uploads`) |
@@ -592,7 +623,9 @@ flat, dark or off-colour, and say what you set. Text overlays: `fontFamily`
 at output resolution, drawn outside them and at most a fifth of `fontSize`,
 since a wider outline fills the letters in; white text with a black stroke
 reads on any footage without a box). Media overlays: `width` as a fraction of
-canvas width, height keeps aspect. Audio elements: `volume` 0..2, `duration`
+canvas width, height keeps aspect. A media overlay made in OpenMotion carries
+`motion: { "app", "composition" }` (see Motion graphics); keep it when you
+move or resize the layer, and never write one yourself. Audio elements: `volume` 0..2, `duration`
 defaults to the source's length minus trims; `fadeIn` and `fadeOut` are
 seconds (0..30) of ramp from and to silence. The fade-out ends where the clip
 is last heard, which is the end of the video when the clip runs past it, so

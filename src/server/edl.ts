@@ -222,6 +222,12 @@ const overlayMedia = z
     placement: z
       .record(formatId, z.object({ x: share, y: share, width: z.number().finite().min(0.01).max(1).optional() }).strict())
       .optional(),
+    /** A graphic made in OpenMotion: the app (its id in the workspace) and the
+     *  composition, so "Edit in OpenMotion" reopens it. Never exported. */
+    motion: z
+      .object({ app: z.string().min(1).max(64), composition: z.string().regex(/^[0-9a-f-]{36}$/i) })
+      .strict()
+      .optional(),
   })
   .strict();
 

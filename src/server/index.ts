@@ -63,6 +63,7 @@ import { applyKept, bookJob, createJob, dropProposals, jobView, listJobs, propos
 import { caller, user } from "@clawnify/app";
 import { analyzeAsset, autocutAssets, autocutEdl, copyOutput, pollEdit, resolveEdlSources, startEdit, type ExportConfig, type ExportFailure } from "./export";
 import { makeShareToken, notePage, sharePage } from "./share";
+import { COMPOSITION_ID, ELEMENT_ID, MotionError, motionApps, motionFetch, renderProblem, returnPage, type MotionRender } from "./motion";
 import { COMMENTS_PER_MINUTE, MAX_PROJECT_COMMENTS, parseComment, type PublicComment } from "./comments";
 
 type Bindings = {
@@ -80,6 +81,9 @@ type Bindings = {
   // integrations (Google Drive import) and which org this app serves.
   CREDENTIALS?: ConnectionsEnv["CREDENTIALS"];
   CLAWNIFY_ORG_ID?: string;
+  // Off-platform only: where the platform's app directory and app proxy
+  // answer (motion graphics, src/server/motion.ts).
+  CLAWNIFY_API_URL?: string;
 };
 
 const app = new Hono<{ Bindings: Bindings }>();
@@ -1103,6 +1107,7 @@ async function instructVideos(projectId: string): Promise<InstructVideo[]> {
             EXISTS (SELECT 1 FROM project_footage f WHERE f.project_id = COALESCE((SELECT parent_id FROM edit_projects WHERE id = ?), ?) AND f.asset_id = a.id AND f.status = 'ready') AS in_project
        FROM assets a
       WHERE a.content_type LIKE 'video/%' AND a.deleting = 0 AND ${notClipRender("a")}
+        AND a.key NOT LIKE 'graphics/%' -- motion graphics are overlays, not footage
       ORDER BY in_project DESC, a.created_at DESC, a.id
       LIMIT ?`,
     [projectId, projectId, MAX_LISTED_VIDEOS],
@@ -3046,6 +3051,147 @@ async function uniqueKey(name: string): Promise<string> {
   const suffix = lower8();
   return dot > 0 ? `${key.slice(0, dot)}-${suffix}${key.slice(dot)}` : `${key}-${suffix}`;
 }
+
+// ── Motion graphics (OpenMotion) ─────────────────────────────────────
+// src/server/motion.ts says how the two apps hand a graphic back and forth.
+
+/** The workspace's motion-graphics apps; empty off the platform or without one. */
+app.get("/api/motion/apps", async (c) => {
+  const { apps } = await motionApps(c.env, new URL(c.req.url).origin);
+  return c.json({ apps });
+});
+
+const GRAPHIC_FRAME_MAX = 6 * 1024 * 1024;
+/**
+ * Most of a graphic we copy back. A transparent overlay is short, and the copy
+ * holds the file in memory (the proxy gives no length to stream it with), so
+ * this stays well under the Worker's memory.
+ */
+const GRAPHIC_MAX_BYTES = 64 * 1024 * 1024;
+
+/** A response's body in chunks, or null once it runs past `max` bytes (the rest is not read). */
+async function readCapped(res: Response, max: number): Promise<{ chunks: Uint8Array[]; size: number } | null> {
+  if (!res.body) return { chunks: [], size: 0 };
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return { chunks, size };
+    size += value.byteLength;
+    if (size > max) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+}
+
+function motionFailure(c: Context<{ Bindings: Bindings }>, err: unknown) {
+  if (err instanceof MotionError) return c.json({ error: "motion_unavailable", detail: err.message }, err.status as 400);
+  return c.json({ error: "motion_unavailable", detail: "OpenMotion could not be reached. Try again." }, 502);
+}
+
+/**
+ * Start a graphic in OpenMotion for a layer of this video:
+ * { app_id, element_id, at, duration, width, height, fps, frame? }. `frame` is
+ * the shot at the playhead as a data: image, shown behind the graphic there.
+ * Answers with the composition and the app, which the editor opens.
+ */
+app.post("/api/projects/:id/motion", async (c) => {
+  type Body = { app_id?: string; element_id?: string; at?: number; duration?: number; width?: number; height?: number; fps?: number; frame?: string };
+  const b = await c.req.json<Body>().catch(() => ({}) as Body);
+  const project = await get<{ id: string; name: string }>("SELECT id, name FROM edit_projects WHERE id = ?", [c.req.param("id")]);
+  if (!project) return c.json({ error: "Not found" }, 404);
+  const num = (n: unknown, min: number, max: number) => typeof n === "number" && Number.isFinite(n) && n >= min && n <= max;
+  if (!b.element_id || !ELEMENT_ID.test(b.element_id) || !num(b.at, 0, 36000) || !num(b.duration, 0.1, 600)
+    || !num(b.width, 16, 4096) || !num(b.height, 16, 4096) || !num(b.fps, 1, 120)) {
+    return c.json({ error: "invalid_request", detail: "element_id, at, duration, width, height and fps are required" }, 400);
+  }
+  if (b.frame !== undefined && (typeof b.frame !== "string" || b.frame.length > GRAPHIC_FRAME_MAX * 1.4)) {
+    return c.json({ error: "invalid_request", detail: "frame must be a data: image of at most 6 MB" }, 400);
+  }
+  try {
+    const { apps, self } = await motionApps(c.env, new URL(c.req.url).origin);
+    const motion = apps.find((a) => a.id === b.app_id);
+    if (!motion) return c.json({ error: "no_motion_app", detail: "Install OpenMotion in this workspace to add motion graphics." }, 404);
+    if (!self) return c.json({ error: "motion_unavailable", detail: "This editor could not find its own address in the workspace." }, 409);
+    const res = await motionFetch(c.env, motion.id, "/api/compositions", {
+      method: "POST",
+      body: {
+        name: `${project.name} graphic`.slice(0, 200),
+        width: Math.round(b.width!),
+        height: Math.round(b.height!),
+        fps: b.fps,
+        duration: b.duration,
+        ...(b.frame ? { guide: b.frame } : {}),
+        origin: { app: self, path: returnPage(project.id, b.element_id, b.at!, motion.id), label: project.name },
+      },
+    });
+    const made = (await res.json().catch(() => ({}))) as { id?: string; error?: string };
+    if (!res.ok || !made.id) {
+      return c.json({ error: "motion_unavailable", detail: made.error || `OpenMotion answered ${res.status}` }, 502);
+    }
+    return c.json({ composition_id: made.id, app: motion }, 201);
+  } catch (err) {
+    return motionFailure(c, err);
+  }
+});
+
+/**
+ * Take a finished graphic: { app_id, composition_id, render_id }. The render
+ * must be a completed transparent WebM of that composition. Its file is copied
+ * into this app's own storage (never the media service, which would make it
+ * an MP4 without alpha) and answered as a library asset. Taking the same
+ * render again answers the same asset.
+ */
+app.post("/api/motion/pull", async (c) => {
+  type Body = { app_id?: string; composition_id?: string; render_id?: number };
+  const b = await c.req.json<Body>().catch(() => ({}) as Body);
+  if (!b.composition_id || !COMPOSITION_ID.test(b.composition_id) || !Number.isInteger(b.render_id) || b.render_id! <= 0) {
+    return c.json({ error: "invalid_request", detail: "app_id, composition_id and render_id are required" }, 400);
+  }
+  const key = `graphics/${b.composition_id.toLowerCase()}-${b.render_id}.webm`;
+  const kept = await get<Asset>("SELECT * FROM assets WHERE key = ?", [key]);
+  if (kept) return c.json(kept);
+  try {
+    const { apps } = await motionApps(c.env, new URL(c.req.url).origin);
+    const motion = apps.find((a) => a.id === b.app_id);
+    if (!motion) return c.json({ error: "no_motion_app", detail: "That OpenMotion is no longer in this workspace." }, 404);
+    const res = await motionFetch(c.env, motion.id, `/api/renders/${b.render_id}`);
+    if (res.status === 404) return c.json({ error: "graphic_not_found", detail: "OpenMotion no longer has that render." }, 404);
+    if (!res.ok) return c.json({ error: "motion_unavailable", detail: `OpenMotion answered ${res.status}` }, 502);
+    const render = (await res.json()) as MotionRender;
+    const problem = renderProblem(render, b.composition_id);
+    if (problem) return c.json({ error: "graphic_not_ready", detail: problem }, 409);
+    const file = await motionFetch(c.env, motion.id, render.output_url!, { timeoutMs: 120_000 });
+    if (!file.ok) return c.json({ error: "motion_unavailable", detail: `The graphic's file answered ${file.status}` }, 502);
+    const read = await readCapped(file, GRAPHIC_MAX_BYTES);
+    if (!read || read.size === 0) {
+      return c.json({ error: "graphic_too_large", detail: "The graphic's file is empty or over 64 MB." }, 422);
+    }
+    const { chunks, size } = read;
+    const body = new ReadableStream<Uint8Array>({
+      start(ctl) {
+        for (const ch of chunks) ctl.enqueue(ch);
+        ctl.close();
+      },
+    });
+    await putUpload(key, body.pipeThrough(new FixedLengthStream(size)), "video/webm");
+    const comp: { name?: string } = await motionFetch(c.env, motion.id, `/api/compositions/${b.composition_id}`)
+      .then((r) => (r.ok ? (r.json() as Promise<{ name?: string }>) : {}))
+      .catch(() => ({}));
+    await run("INSERT OR IGNORE INTO assets (key, name, content_type, size, duration) VALUES (?, ?, 'video/webm', ?, ?)", [
+      key,
+      `${comp.name || "Graphic"}.webm`,
+      size,
+      render.seconds,
+    ]);
+    return c.json(await get<Asset>("SELECT * FROM assets WHERE key = ?", [key]), 201);
+  } catch (err) {
+    return motionFailure(c, err);
+  }
+});
 
 function lower8(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(4)))
