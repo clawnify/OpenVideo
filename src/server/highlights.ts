@@ -389,6 +389,9 @@ export async function askModel(
   key: string | undefined,
   prompt: string,
   schema: { name: string; schema: object; maxTokens: number },
+  /** OPENROUTER_BASE_URL: the EU address when the workspace keeps its AI processing
+   *  in the EU. Unset (outside Clawnify) uses the global address. */
+  base?: string,
 ): Promise<{ parsed: unknown } | { failure: HighlightsFailure }> {
   if (!key) {
     return {
@@ -401,7 +404,7 @@ export async function askModel(
   }
   let res: Response;
   try {
-    res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+    res = await fetch(`${(base ?? "https://openrouter.ai/api/v1").replace(/\/+$/, "")}/chat/completions`, {
       method: "POST",
       headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -433,8 +436,9 @@ export async function findHighlights(
   brief: string,
   clips: HighlightClip[],
   taste?: Taste,
+  base?: string,
 ): Promise<{ verdicts: ClipVerdict[] } | { failure: HighlightsFailure }> {
-  const answer = await askModel(key, highlightsPrompt(brief, clips, taste), { name: "highlights", schema: HIGHLIGHTS_SCHEMA, maxTokens: 24_000 });
+  const answer = await askModel(key, highlightsPrompt(brief, clips, taste), { name: "highlights", schema: HIGHLIGHTS_SCHEMA, maxTokens: 24_000 }, base);
   if ("failure" in answer) return answer;
   const verdicts = readHighlights(answer.parsed, clips);
   if (!verdicts.length) {
@@ -568,13 +572,14 @@ export async function rankHighlights(
   candidates: RankCandidate[],
   wanted: number,
   taste?: Taste,
+  base?: string,
 ): Promise<{ order: string[] } | { failure: HighlightsFailure }> {
   const pool = rankingPool(candidates);
   const answer = await askModel(key, rankingPrompt(brief, pool, candidates.length, wanted, taste), {
     name: "best_highlights",
     schema: RANKING_SCHEMA,
     maxTokens: 8_000,
-  });
+  }, base);
   if ("failure" in answer) return answer;
   const best = (answer.parsed as { best?: unknown } | null)?.best;
   if (!Array.isArray(best) || !best.length) {
@@ -696,7 +701,7 @@ interface RankRow {
 }
 
 /** Put one search's picks in order, if they wait for it. */
-export async function stepRanking(key: string | undefined, projectId: string, searchId: string): Promise<{ moving: boolean; blocked: string | null }> {
+export async function stepRanking(key: string | undefined, projectId: string, searchId: string, base?: string): Promise<{ moving: boolean; blocked: string | null }> {
   if (!(await rankingDue(projectId, searchId))) return { moving: false, blocked: null };
   if (!key) return { moving: false, blocked: HIGHLIGHTS_NO_KEY };
   const claimed = await run(
@@ -738,7 +743,7 @@ export async function stepRanking(key: string | undefined, projectId: string, se
         WHERE search_id = ? AND pick IS NOT NULL ORDER BY updated_at DESC, id`,
       [searchId],
     );
-    const ranked = await rankHighlights(key, search.brief, candidates, wanted, tasteFrom(reviewed));
+    const ranked = await rankHighlights(key, search.brief, candidates, wanted, tasteFrom(reviewed), base);
     if ("failure" in ranked) {
       // Busy or unreachable: again on a later step. Anything else would fail
       // the same way again, so it says why and waits for a person.
@@ -804,7 +809,7 @@ export async function saveVerdict(projectId: string, searchId: string, v: ClipVe
  * stopped), and a claim left by a step that died goes back in line. A search
  * with nothing left to read puts its picks in order, if it asked for a number.
  */
-export async function stepHighlights(cfg: MediaConfig, key: string | undefined, projectId: string): Promise<HighlightsOutcome> {
+export async function stepHighlights(cfg: MediaConfig, key: string | undefined, projectId: string, base?: string): Promise<HighlightsOutcome> {
   const searches = await query<{ id: string; brief: string }>("SELECT id, brief FROM highlight_searches WHERE project_id = ?", [projectId]);
   if (!searches.length) return { pending: 0, moving: false, blocked: null };
   const briefs = new Map(searches.map((s) => [s.id, s.brief]));
@@ -905,7 +910,7 @@ export async function stepHighlights(cfg: MediaConfig, key: string | undefined, 
   const saved = new Set<string>();
   await Promise.all(
     batches.map(async (b) => {
-      const found = await findHighlights(key, b.brief, b.clips, b.taste);
+      const found = await findHighlights(key, b.brief, b.clips, b.taste, base);
       if ("failure" in found) {
         // Busy or unreachable: back in line for a later step. Anything else
         // would fail the same way again, so the clips say why.
@@ -930,7 +935,7 @@ export async function stepHighlights(cfg: MediaConfig, key: string | undefined, 
   let ranking = false;
   for (const id of await dueRankings(projectId)) {
     if ((await highlightsPending(projectId, id)) > 0) continue;
-    const r = await stepRanking(key, projectId, id);
+    const r = await stepRanking(key, projectId, id, base);
     ranking ||= r.moving;
     blocked ??= r.blocked;
   }

@@ -139,19 +139,19 @@ export function readTitle(raw: unknown): string | null {
  * A short title for a search's prompt, different from the project's other
  * searches. Without a key, or when the model fails, the prompt's first words.
  */
-export async function writeTitle(key: string | undefined, brief: string, others: string[]): Promise<string> {
+export async function writeTitle(key: string | undefined, brief: string, others: string[], base?: string): Promise<string> {
   if (!key || !brief.trim()) return fallbackTitle(brief);
-  const answer = await askModel(key, titlePrompt(brief, others), { name: "search_title", schema: TITLE_SCHEMA, maxTokens: 60 });
+  const answer = await askModel(key, titlePrompt(brief, others), { name: "search_title", schema: TITLE_SCHEMA, maxTokens: 60 }, base);
   return ("parsed" in answer && readTitle(answer.parsed)) || fallbackTitle(brief);
 }
 
 /** Titles for searches moved from before searches existed: once each, in order, so each sees the ones before it. */
-export async function fillTitles(key: string | undefined, projectId: string): Promise<void> {
+export async function fillTitles(key: string | undefined, projectId: string, base?: string): Promise<void> {
   const searches = await searchesOf(projectId);
   const titles = searches.filter((s) => s.title).map((s) => s.title);
   for (const s of searches) {
     if (s.title) continue;
-    const title = await writeTitle(key, s.brief, titles);
+    const title = await writeTitle(key, s.brief, titles, base);
     await run("UPDATE highlight_searches SET title = ? WHERE id = ? AND title = ''", [title, s.id]);
     titles.push(title);
   }

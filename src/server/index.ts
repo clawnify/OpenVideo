@@ -1751,7 +1751,7 @@ async function advanceFootage(
   // minute, and a read answers at once. A read still keeps the chain booked.
   const highlightsMoving =
     after === "delivery"
-      ? (await stepHighlights(mediaCfg(c.env), c.env.OPENROUTER_API_KEY, projectId)).moving
+      ? (await stepHighlights(mediaCfg(c.env), c.env.OPENROUTER_API_KEY, projectId, c.env.OPENROUTER_BASE_URL)).moving
       : !!c.env.OPENROUTER_API_KEY && (await highlightsWork(projectId));
   const nextStepAt =
     outcome.moving || highlightsMoving
@@ -2195,7 +2195,7 @@ app.post("/api/projects/:id/highlights", async (c) => {
   if (!search) {
     const text = brief ?? project.brief;
     const sid = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
-    const title = await writeTitle(c.env.OPENROUTER_API_KEY, text, others);
+    const title = await writeTitle(c.env.OPENROUTER_API_KEY, text, others, c.env.OPENROUTER_BASE_URL);
     // Milliseconds: two searches started in one second still keep their order.
     await run("INSERT INTO highlight_searches (id, project_id, title, brief, created_at) VALUES (?, ?, ?, ?, strftime('%Y-%m-%d %H:%M:%f', 'now'))", [
       sid,
@@ -2206,7 +2206,7 @@ app.post("/api/projects/:id/highlights", async (c) => {
     search = (await searchIn(id, sid))!;
   } else if (brief !== null && brief !== search.brief) {
     // A new prompt: a new title, and every clip read again against it.
-    const title = await writeTitle(c.env.OPENROUTER_API_KEY, brief, others);
+    const title = await writeTitle(c.env.OPENROUTER_API_KEY, brief, others, c.env.OPENROUTER_BASE_URL);
     await run("UPDATE highlight_searches SET brief = ?, title = ?, updated_at = datetime('now') WHERE id = ?", [brief, title, search.id]);
     again = true;
   }
@@ -2330,7 +2330,7 @@ app.get("/api/projects/:id/highlights", async (c) => {
   if (named && !allView && !search) return c.json({ error: "not_found", detail: "no such search in this project" }, 404);
   // Searches moved from before titles existed get theirs, once, in the background.
   if (all.some((s) => !s.title)) {
-    c.executionCtx.waitUntil(fillTitles(c.env.OPENROUTER_API_KEY, id).catch((err) => console.error("search titles:", String(err))));
+    c.executionCtx.waitUntil(fillTitles(c.env.OPENROUTER_API_KEY, id, c.env.OPENROUTER_BASE_URL).catch((err) => console.error("search titles:", String(err))));
   }
   const limit = intParam(q("limit"), 100, 1, 1000);
   const offset = intParam(q("offset"), 0, 0, 1_000_000);
