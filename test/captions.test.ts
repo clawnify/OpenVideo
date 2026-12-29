@@ -1,7 +1,18 @@
 import { describe, expect, it } from "vitest";
-import { parseVtt, toVtt, transcriptText } from "../src/shared/transcript";
+import { parseVtt, timedWordsForChunk, toVtt, transcriptText } from "../src/shared/transcript";
 import { wrapLines } from "../src/shared/textLayout";
-import { DEFAULT_CAPTION_STYLE, captionChars, captionFontSize, captionText, captionTimeline } from "../src/shared/captions";
+import {
+  CAPTION_PRESETS,
+  DEFAULT_CAPTION_STYLE,
+  applyCaptionPreset,
+  buildServiceCaptions,
+  captionChars,
+  captionFontSize,
+  captionText,
+  captionTimeline,
+  resolvedCaptionY,
+  wrapCaptionWords,
+} from "../src/shared/captions";
 
 const VTT = `WEBVTT
 
@@ -117,5 +128,76 @@ describe("transcript text", () => {
   it("gives one line per cue with the time it is said", () => {
     expect(transcriptText(cues).split("\n")[1]).toBe("[0:05] where people feel comfortable and safe");
     expect(transcriptText([{ start: 3725, end: 3730, text: "late" }])).toBe("[1:02:05] late");
+  });
+});
+
+describe("caption presets, word timing, and service export payload", () => {
+  it("distributes chunk spans across words proportionally and stays within chunk bounds", () => {
+    const words = timedWordsForChunk("Build fast, ship daily!", 1.0, 3.0);
+    expect(words.map((w) => w.text)).toEqual(["Build", "fast,", "ship", "daily!"]);
+    expect(words[0].start).toBe(1.0);
+    expect(words.at(-1)!.end).toBe(3.0);
+    for (let i = 0; i < words.length; i++) {
+      expect(words[i].end).toBeGreaterThan(words[i].start);
+      if (i > 0) expect(words[i].start).toBeGreaterThanOrEqual(words[i - 1].end);
+    }
+    // Punctuated word ("daily!") carries a slightly longer beat than equal-length unpunctuated word.
+    expect(words[3].end - words[3].start).toBeGreaterThan(words[0].end - words[0].start);
+  });
+
+  it("applies a preset while preserving vertical placement", () => {
+    const base = { ...DEFAULT_CAPTION_STYLE, y: 0.65, position: "bottom" as const, margin: 0.35 };
+    const styled = applyCaptionPreset(base, "bold-pop");
+    expect(styled.preset).toBe("bold-pop");
+    expect(styled.fontFamily).toBe("montserrat");
+    expect(styled.highlight).toBe("pop");
+    expect(styled.highlightColors).toEqual(["#22c55e", "#facc15", "#ef4444"]);
+    expect(styled.y).toBe(0.65);
+    expect(resolvedCaptionY(styled)).toBe(0.65);
+  });
+
+  it("resolves legacy position and margin cleanly when y is absent", () => {
+    expect(resolvedCaptionY({ position: "bottom", margin: 0.08 })).toBeCloseTo(0.92, 3);
+    expect(resolvedCaptionY({ position: "top", margin: 0.1 })).toBeCloseTo(0.1, 3);
+  });
+
+  it("keeps every preset to at most two lines across portrait, square and landscape frames", () => {
+    const sample = parseVtt(`WEBVTT
+
+00:00:00.000 --> 00:00:08.000
+building fast software around your own operations means shipping what the business actually needs every single week`);
+    const frames = [
+      { width: 1080, height: 1920 },
+      { width: 1920, height: 1080 },
+      { width: 1080, height: 1080 },
+    ];
+    for (const preset of CAPTION_PRESETS) {
+      const style = applyCaptionPreset(DEFAULT_CAPTION_STYLE, preset.id);
+      for (const frame of frames) {
+        const lines = captionTimeline([{ src: "asset:a", start: 0, dur: 8, trimStart: 0 }], new Map([["asset:a", sample]]), captionChars(style, frame));
+        expect(lines.length).toBeGreaterThan(0);
+        for (const l of lines) {
+          expect(wrapCaptionWords(l.words, style, frame).length, `${preset.id} ${frame.width}x${frame.height}`).toBeLessThanOrEqual(2);
+        }
+      }
+    }
+  });
+
+  it("compiles styled captions into the render service payload with word timings and line breaks", () => {
+    const style = applyCaptionPreset({ ...DEFAULT_CAPTION_STYLE, y: 0.78 }, "yellow-box");
+    const lines = captionTimeline(
+      [{ src: "asset:a", start: 0, dur: 5, trimStart: 0 }],
+      new Map([["asset:a", parseVtt(VTT)]]),
+      captionChars(style, { width: 1080, height: 1920 }),
+    );
+    const track = buildServiceCaptions(lines, style, { width: 1080, height: 1920 });
+    expect(track).not.toBeNull();
+    expect(track!.style.fontFamily).toBe("anton");
+    expect(track!.style.highlight).toBe("pill");
+    expect(track!.style.highlightColors).toEqual(["#facc15"]);
+    expect(track!.style.activeTextColor).toBe("#000000");
+    expect(track!.style.y).toBe(0.78);
+    expect(track!.cues.length).toBeGreaterThan(0);
+    expect(track!.cues[0].words.length).toBeGreaterThan(0);
   });
 });

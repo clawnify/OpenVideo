@@ -658,6 +658,18 @@ several shapes: `output` is the main format, and `formats: [{ "id": "9:16",
 "width": 1080, "height": 1920 }]` lists the others (at most 4; `id` is the
 shape's ratio; size them at the main format's short side, as `/instruct`'s
 `add_format` and the editor do). Timing, words and sound are shared: a trim,
+split or reorder moves across every format.
+
+**Styled captions.** Set `captions: { enabled: true, lang: "en", style: { ... } }`
+on the EDL (or call `/instruct` with `set_captions`). Twelve built-in presets:
+`bold-pop`, `punch`, `glow`, `yellow-box`, `coral-pill`, `clean-pill`, `kinetic`,
+`comic`, `editorial`, `minimal`, `mono-focus`, `classic`. `style` also accepts
+`fontFamily` (`inter`, `montserrat`, `anton`, `barlow`, `bangers`, `serif`, `mono`),
+`fontWeight`, `italic`, `uppercase`, `y` (0.05..0.95), `size`, `color`,
+`highlight` (`none`, `color`, `pill`, `pop`), `highlightColors` (1–3 hex colours),
+`activeTextColor`, `background`/`backgroundColor`, `outline`/`outlineColor`,
+`shadow` (`none`, `soft`, `hard`, `glow`) and `shadowColor`. Export compiles the
+whole caption track to one styled subtitle layer so it matches the editor preview.
 split, title text or caption change reaches every format. What differs is
 framing, set per format:
 

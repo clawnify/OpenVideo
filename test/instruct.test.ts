@@ -368,6 +368,22 @@ describe("A request in steps", () => {
     expect(doing).toEqual(["Changing the cut", "Changing the cut", "Checking the result"]);
   });
 
+  it("applies caption presets and customizations via set_captions", async () => {
+    let n = 0;
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ choices: [{ message: [
+      { tool_calls: [{ id: "1", function: { name: "set_captions", arguments: JSON.stringify({ preset: "bold-pop", y: 0.72, highlightColors: ["#22c55e", "#facc15"] }) } }] },
+      { content: "Enabled Bold Pop captions at 72% height." },
+    ][n++] }] }))));
+    const out = await instructEdit(edl(), "add bold pop captions", new Map(), { openrouterKey: "k" });
+    if (!("edl" in out)) throw new Error("expected an edit");
+    expect(out.edl.captions?.enabled).toBe(true);
+    expect(out.edl.captions?.style.preset).toBe("bold-pop");
+    expect(out.edl.captions?.style.fontFamily).toBe("montserrat");
+    expect(out.edl.captions?.style.highlight).toBe("pop");
+    expect(out.edl.captions?.style.y).toBe(0.72);
+    expect(out.edl.captions?.style.highlightColors).toEqual(["#22c55e", "#facc15"]);
+  });
+
   it("says which clip it is watching", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ choices: [{ message: { tool_calls: [
       { id: "1", function: { name: "clean_up_clip", arguments: JSON.stringify({ clip: 0 }) } },

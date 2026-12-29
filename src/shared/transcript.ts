@@ -75,6 +75,43 @@ export interface CaptionChunk {
   from: number;
   to: number;
   text: string;
+  /** Proportional word timings relative to the clip start. */
+  words: TimedWord[];
+}
+
+export interface TimedWord {
+  text: string;
+  /** Seconds relative to the clip start (or output timeline after placement). */
+  start: number;
+  end: number;
+}
+
+/** Weight one word for proportional timing inside a cue: character length plus
+ *  a brief beat for trailing commas and sentence-ending punctuation. */
+function wordWeight(word: string): number {
+  const base = Math.max(1, word.replace(/[^\p{L}\p{N}]/gu, "").length || word.length);
+  if (/[.!?…]$/.test(word)) return base + 2.5;
+  if (/[,;:—–-]$/.test(word)) return base + 1.5;
+  return base;
+}
+
+/** Distribute a chunk's `[from, to]` span across its words proportionally. */
+export function timedWordsForChunk(text: string, from: number, to: number): TimedWord[] {
+  const parts = text.split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return [];
+  const span = Math.max(0.05, to - from);
+  const weights = parts.map(wordWeight);
+  const total = weights.reduce((a, b) => a + b, 0) || 1;
+  const out: TimedWord[] = [];
+  let t = from;
+  for (let i = 0; i < parts.length; i++) {
+    const end = i === parts.length - 1 ? to : round(t + (span * weights[i]) / total);
+    const start = round(t);
+    const safeEnd = Math.max(round(start + 0.01), end);
+    out.push({ text: parts[i], start, end: safeEnd });
+    t = safeEnd;
+  }
+  return out;
 }
 
 /**
@@ -106,7 +143,11 @@ export function captionChunks(cues: Cue[], w: Window, maxChars = 22): CaptionChu
       const span = ((cue.end - cue.start) * g.length) / total;
       const from = Math.max(t, w.start) - w.start;
       const to = Math.min(t + span, w.end) - w.start;
-      if (to - from >= 0.2) out.push({ from: round(from), to: round(to), text: g });
+      if (to - from >= 0.2) {
+        const rFrom = round(from);
+        const rTo = round(to);
+        out.push({ from: rFrom, to: rTo, text: g, words: timedWordsForChunk(g, rFrom, rTo) });
+      }
       t += span;
     }
   }

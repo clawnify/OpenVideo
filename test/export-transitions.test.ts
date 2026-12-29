@@ -31,9 +31,11 @@ describe("exporting transitions", () => {
       captions: { enabled: true, lang: "en", style: DEFAULT_CAPTION_STYLE },
     };
     const out = await expandCaptions(edl);
-    const starts = out.overlays!.at(-1)!.elements.map((el) => el.startTime);
+    const starts = out.captions!.cues.map((c) => c.start);
     // b still starts at 4 s, with the dissolve centred on that cut; its cue 0.5 s in
     expect(starts).toEqual([0.5, 4.5]);
+    expect(out.captions!.style.fontFamily).toBe("inter");
+    expect(out.captions!.cues[0].words).toHaveLength(1);
   });
 
   it("leaves a transition off the first clip, where there is nothing to come in from", async () => {
