@@ -91,7 +91,7 @@ export interface TimedWord {
 function wordWeight(word: string): number {
   const base = Math.max(1, word.replace(/[^\p{L}\p{N}]/gu, "").length || word.length);
   if (/[.!?…]$/.test(word)) return base + 2.5;
-  if (/[,;:—–-]$/.test(word)) return base + 1.5;
+  if (/[,;:\u2014\u2013-]$/.test(word)) return base + 1.5;
   return base;
 }
 

@@ -29,7 +29,7 @@ import { Command, CommandItem, Popover, PopoverContent, PopoverTrigger, SelectTr
 
 const DEFAULT_HIGHLIGHTS = ["#22c55e", "#facc15", "#ef4444"];
 
-/** Active word index in `line.words` at `playhead` — matches `captions-ass.ts`
+/** Active word index in `line.words` at `playhead`. Matches `captions-ass.ts`
  *  so the highlight never flickers off during tiny inter-word gaps. */
 function activeWordAt(line: CaptionLine, playhead: number): number {
   const words = line.words;
