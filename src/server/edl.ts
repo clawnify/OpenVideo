@@ -292,9 +292,8 @@ const audioTrack = z
 
 /**
  * Project captions: switched on once and styled once, with the words taken
- * from each clip's transcript. This app's own addition, like `asset:` sources:
- * the export expands it into ordinary text and removes it before the document
- * reaches the render service, whose contract stays as it is.
+ * from each clip's transcript. On export, `expandCaptions` compiles this into
+ * the render service's first-class `captions` track (rendered via libass).
  */
 const captionsSchema = z
   .object({

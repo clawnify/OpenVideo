@@ -434,10 +434,10 @@ export function CaptionStyleControls({
     patch({ y, position, margin }, coalesce);
   };
 
-  const setHighlightColor = (idx: number, hex: string) => {
+  const setHighlightColor = (idx: number, hex: string, coalesce?: boolean) => {
     const next = [...highlightColors];
     next[idx] = hex;
-    patch({ highlightColors: next });
+    patch({ highlightColors: next }, coalesce);
   };
 
   const addHighlightColor = () => {
@@ -513,14 +513,14 @@ export function CaptionStyleControls({
         <div>
           <div className="text-fine text-muted mb-1.5">Colors</div>
           <div className="flex items-start gap-2 flex-wrap">
-            <ColorSwatch label="Text" value={style.color} onChange={(color) => patch({ color })} />
+            <ColorSwatch label="Text" value={style.color} onChange={(color) => patch({ color }, true)} />
             {highlight !== "none" &&
               highlightColors.map((hex, i) => (
                 <ColorSwatch
                   key={i}
                   label={i === 0 ? "Main" : i === 1 ? "Second" : "Third"}
                   value={hex}
-                  onChange={(c) => setHighlightColor(i, c)}
+                  onChange={(c) => setHighlightColor(i, c, true)}
                   onRemove={i > 0 ? () => removeHighlightColor(i) : undefined}
                 />
               ))}
@@ -541,7 +541,7 @@ export function CaptionStyleControls({
               <ColorSwatch
                 label="Pill text"
                 value={style.activeTextColor ?? style.color}
-                onChange={(activeTextColor) => patch({ activeTextColor })}
+                onChange={(activeTextColor) => patch({ activeTextColor }, true)}
               />
             )}
           </div>
@@ -646,7 +646,7 @@ export function CaptionStyleControls({
                   <InlineColorChip
                     label="Background box color"
                     value={style.backgroundColor ?? CAPTION_BOX}
-                    onChange={(hex) => patch({ backgroundColor: `${hex}d9` })}
+                    onChange={(hex) => patch({ backgroundColor: `${hex}d9` }, true)}
                   />
                 )}
               </div>
@@ -668,7 +668,7 @@ export function CaptionStyleControls({
                   <InlineColorChip
                     label="Outline color"
                     value={style.outlineColor ?? "#000000"}
-                    onChange={(outlineColor) => patch({ outlineColor })}
+                    onChange={(outlineColor) => patch({ outlineColor }, true)}
                   />
                 )}
               </div>
@@ -690,7 +690,7 @@ export function CaptionStyleControls({
                   <InlineColorChip
                     label="Shadow color"
                     value={style.shadowColor ?? (style.shadow === "glow" ? "#ffffff" : "#000000")}
-                    onChange={(hex) => patch({ shadowColor: `${hex}${style.shadow === "glow" ? "a6" : "cc"}` })}
+                    onChange={(hex) => patch({ shadowColor: `${hex}${style.shadow === "glow" ? "a6" : "cc"}` }, true)}
                   />
                 )}
               </div>
