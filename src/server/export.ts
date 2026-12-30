@@ -12,7 +12,7 @@ import { getUpload, getUploadBytes, putUploadFromUrl } from "./uploads";
 import { mediaState, prepareMedia } from "./media";
 import { blockHeight, fitTop, lineStep, wrapLines } from "../shared/textLayout";
 import { drawnStroke } from "../shared/outline";
-import { captionChars, captionText, captionTimeline, type PlacedClip } from "../shared/captions";
+import { buildServiceCaptions, captionChars, captionTimeline, type PlacedClip, type ServiceCaptionsTrack } from "../shared/captions";
 import { parseVtt, type Cue } from "../shared/transcript";
 import { layOut } from "../shared/transition";
 import { collectAssetIds, substituteAssetSrcs, type Edl, type EdlInvalid } from "./edl";
@@ -129,6 +129,10 @@ export async function ensureStagedSrc(
 /** Sources made ready at once for an export: a Worker keeps six connections open. */
 const STAGE_AT_ONCE = 6;
 
+/** Resolved EDL sent to `services.clawnify.com/video/edit`: project captions
+ *  are compiled to a first-class `captions` track (rendered via libass). */
+export type ServiceEdl = Omit<Edl, "captions"> & { captions?: ServiceCaptionsTrack };
+
 /**
  * Resolve every "asset:<id>" in the EDL to a fresh staged source, re-staging
  * from this app's storage where needed. Returns the resolved document or a
@@ -137,12 +141,12 @@ const STAGE_AT_ONCE = 6;
 export async function resolveEdlSources(
   edl: Edl,
   cfg: ExportConfig,
-): Promise<{ edl: Edl } | { failure: ExportFailure }> {
-  edl = await expandCaptions(edl);
+): Promise<{ edl: ServiceEdl } | { failure: ExportFailure }> {
+  const expanded = await expandCaptions(edl);
   const staged = new Map<string, string>();
   // Several at a time: one after another, a cut of twenty clips spent most of
   // an export's request here, long enough for a phone to lock and drop it.
-  const ids = [...collectAssetIds(edl)];
+  const ids = [...collectAssetIds(expanded as unknown as Edl)];
   let failure: ExportFailure | null = null;
   let next = 0;
   await Promise.all(
@@ -156,7 +160,7 @@ export async function resolveEdlSources(
     }),
   );
   if (failure) return { failure };
-  return { edl: dropLeadTransition(layoutText(substituteAssetSrcs(edl, (id) => staged.get(id)!))) };
+  return { edl: dropLeadTransition(layoutText(substituteAssetSrcs(expanded as unknown as Edl, (id) => staged.get(id)!))) as unknown as ServiceEdl };
 }
 
 /**
@@ -172,14 +176,14 @@ function dropLeadTransition(edl: Edl): Edl {
 }
 
 /**
- * Turn project captions into ordinary text on their own track, and drop the
- * `captions` block the render service does not know. Captions are worked out
- * from each clip's stored transcript and the part of it the clip plays, the
- * same way the preview works them out.
+ * Compile project captions into the render service's first-class `captions`
+ * track (rendered via one libass filter). Captions are worked out from each
+ * clip's stored transcript and the part of it the clip plays, with the exact
+ * line breaks and active-word timings the preview uses.
  */
-export async function expandCaptions(edl: Edl): Promise<Edl> {
+export async function expandCaptions(edl: Edl): Promise<ServiceEdl> {
   const { captions, ...rest } = edl;
-  if (!captions?.enabled) return rest as Edl;
+  if (!captions?.enabled) return rest;
 
   const placed: PlacedClip[] = [];
   const cues = new Map<string, Cue[]>();
@@ -208,12 +212,9 @@ export async function expandCaptions(edl: Edl): Promise<Edl> {
   }
 
   const lines = captionTimeline(placed, cues, captionChars(captions.style, edl.output));
-  if (lines.length === 0) return rest as Edl;
-  const track = {
-    id: "captions",
-    elements: lines.map((line, n) => captionText(line, captions.style, edl.output, `caption-${n}`)),
-  };
-  return { ...rest, overlays: [...(rest.overlays ?? []), track] } as Edl;
+  const serviceCaptions = buildServiceCaptions(lines, captions.style, edl.output);
+  if (!serviceCaptions) return rest;
+  return { ...rest, captions: serviceCaptions };
 }
 
 /**
@@ -312,7 +313,7 @@ export interface EditResult {
 
 /** Run the resolved EDL on the managed edit service. */
 export async function runEdit(
-  edl: Edl,
+  edl: Edl | ServiceEdl,
   opts: { quality: string; filename: string },
   cfg: ExportConfig,
 ): Promise<{ result: EditResult } | { failure: ExportFailure }> {
@@ -341,7 +342,7 @@ export async function runEdit(
  * or a closed tab no longer loses it. Read the outcome with `pollEdit`.
  */
 export async function startEdit(
-  edl: Edl,
+  edl: Edl | ServiceEdl,
   opts: { quality: string; filename: string },
   cfg: ExportConfig,
 ): Promise<{ jobId: string } | { failure: ExportFailure }> {

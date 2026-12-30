@@ -23,6 +23,20 @@ import {
 import { FORMAT_PRESETS, reshape, sameShape, sizeFor } from "../shared/format";
 import { addFormat, MAX_FORMATS } from "../shared/formats";
 import { ADJUST_KEYS, cleanAdjust, describeAdjust, type Adjust } from "../shared/adjust";
+import {
+  CAPTION_FONTS,
+  CAPTION_HIGHLIGHTS,
+  CAPTION_PRESETS,
+  CAPTION_PRESET_IDS,
+  CAPTION_SHADOWS,
+  DEFAULT_CAPTIONS,
+  applyCaptionPreset,
+  findCaptionPreset,
+  type CaptionFont,
+  type CaptionHighlight,
+  type CaptionPresetId,
+  type CaptionShadowPreset,
+} from "../shared/captions";
 import { advanceTask, CLIP_SECONDS, clipsTask, frameTask, frameTargets, MAX_CLIPS, taskDoing, type ClipDeps, type ClipsTask } from "./clips";
 
 const DEFAULT_SERVICES_URL = "https://services.clawnify.com";
@@ -209,6 +223,27 @@ const OPS = [
       type: "object",
       properties: { track: { type: "integer" }, index: { type: "integer" } },
       required: ["track", "index"],
+    },
+  },
+  {
+    name: "set_captions",
+    description:
+      `Turn project captions on or off and style them. Presets: ${CAPTION_PRESETS.map((p) => `${p.id} (${p.name})`).join(", ")}. Omit fields you are not changing.`,
+    parameters: {
+      type: "object",
+      properties: {
+        enabled: { type: "boolean", description: "turn captions on or off" },
+        preset: { type: "string", enum: [...CAPTION_PRESET_IDS], description: "apply one of the curated caption styles" },
+        font: { type: "string", enum: [...CAPTION_FONTS] },
+        highlight: { type: "string", enum: [...CAPTION_HIGHLIGHTS], description: "active-word highlight mode" },
+        shadow: { type: "string", enum: [...CAPTION_SHADOWS] },
+        uppercase: { type: "boolean" },
+        italic: { type: "boolean" },
+        y: { type: "number", description: "vertical position as a share of height (0.1 near top, 0.5 middle, 0.8 near bottom)" },
+        size: { type: "number", description: "font size as a share of the frame's shorter side (0.035 to 0.09)" },
+        color: { type: "string", description: "base text hex colour, e.g. #ffffff" },
+        highlightColors: { type: "array", items: { type: "string" }, description: "1 to 3 hex accent colours for active words" },
+      },
     },
   },
   {
@@ -469,6 +504,49 @@ export function apply(
       track.elements.splice(index, 1);
       return { said: "Removed a text element" };
     }
+    case "set_captions": {
+      const cur = draft.captions ?? structuredClone(DEFAULT_CAPTIONS);
+      let style = { ...cur.style };
+      const notes: string[] = [];
+      const hexOk = (v: unknown): v is string => typeof v === "string" && /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(v);
+      if (typeof args.preset === "string") {
+        const found = findCaptionPreset(args.preset);
+        if (!found) return { error: `preset must be one of ${CAPTION_PRESET_IDS.join(", ")}` };
+        style = applyCaptionPreset(style, found.id as CaptionPresetId);
+        notes.push(`${found.name} style`);
+      }
+      if (typeof args.font === "string" && (CAPTION_FONTS as readonly string[]).includes(args.font)) {
+        style.fontFamily = args.font as CaptionFont;
+        notes.push(`${args.font} font`);
+      }
+      if (typeof args.highlight === "string" && (CAPTION_HIGHLIGHTS as readonly string[]).includes(args.highlight)) {
+        style.highlight = args.highlight as CaptionHighlight;
+        notes.push(`${args.highlight} highlight`);
+      }
+      if (typeof args.shadow === "string" && (CAPTION_SHADOWS as readonly string[]).includes(args.shadow)) {
+        style.shadow = args.shadow as CaptionShadowPreset;
+      }
+      if (typeof args.uppercase === "boolean") style.uppercase = args.uppercase;
+      if (typeof args.italic === "boolean") style.italic = args.italic;
+      if (typeof args.y === "number" && Number.isFinite(args.y)) {
+        style.y = Math.round(Math.max(0.05, Math.min(0.95, args.y)) * 100) / 100;
+        style.position = style.y < 0.5 ? "top" : "bottom";
+        style.margin = Math.round(Math.min(0.5, style.y < 0.5 ? style.y : 1 - style.y) * 100) / 100;
+        notes.push(`position ${Math.round(style.y * 100)}%`);
+      }
+      if (typeof args.size === "number" && Number.isFinite(args.size)) {
+        style.size = Math.round(Math.max(0.02, Math.min(0.2, args.size)) * 1000) / 1000;
+      }
+      if (hexOk(args.color)) style.color = args.color;
+      if (Array.isArray(args.highlightColors)) {
+        const cols = args.highlightColors.filter(hexOk).slice(0, 3);
+        if (cols.length) style.highlightColors = cols;
+      }
+      const enabled = typeof args.enabled === "boolean" ? args.enabled : true;
+      draft.captions = { ...cur, enabled, style };
+      if (!enabled) return { said: "Turned captions off" };
+      return { said: notes.length ? `Updated captions (${notes.join(", ")})` : "Turned captions on" };
+    }
     case "add_highlight": {
       const h = highlights.get(String(args.highlight ?? ""));
       if (!h) return { error: `there is no highlight "${args.highlight}"` };
@@ -659,8 +737,12 @@ function describeEdl(edl: Edl, names: Map<string, string>): string {
         : `  overlay ${ti}.${i}: ${el.type}${colour(el)}${fades(el)}`,
     ),
   );
+  const capLine = edl.captions?.enabled
+    ? `Captions: on (${edl.captions.lang}, style ${findCaptionPreset(edl.captions.style.preset)?.name ?? edl.captions.style.preset ?? "Classic"}, highlight ${edl.captions.style.highlight ?? "none"}).`
+    : "Captions: off.";
   return [
     `Canvas ${edl.output.width}x${edl.output.height} at ${edl.output.fps}fps.`,
+    capLine,
     clips.length ? `Main track, in play order:\n${clips.join("\n")}` : "The main track is empty.",
     texts.length ? `On-screen text:\n${texts.join("\n")}` : "No on-screen text.",
   ].join("\n");

@@ -32,12 +32,12 @@ import { drawnStroke, maxStrokeWidth, outlineShadow } from "../shared/outline";
 import {
   DEFAULT_CAPTIONS,
   captionChars,
-  captionText,
   captionTimeline,
   type CaptionLine,
   type CaptionStyle,
   type ProjectCaptions,
 } from "../shared/captions";
+import { CaptionOnStage, CaptionStyleControls } from "./captions-ui";
 import { parseVtt, type Cue } from "../shared/transcript";
 import { fadeGain, heardFor } from "../shared/fade";
 import { sharedPrefix } from "../shared/names";
@@ -3748,11 +3748,10 @@ function CaptionsPanel({
   clips: Asset[];
 }) {
   const cfg = edl.captions ?? DEFAULT_CAPTIONS;
-  const set = (patch: Partial<ProjectCaptions>) =>
+  const set = (patch: Partial<ProjectCaptions>, coalesce?: boolean) =>
     update((d) => {
       d.captions = { ...(d.captions ?? DEFAULT_CAPTIONS), ...patch };
-    });
-  const setStyle = (patch: Partial<CaptionStyle>) => set({ style: { ...cfg.style, ...patch } });
+    }, coalesce);
 
   return (
     <div className="space-y-4">
@@ -3769,77 +3768,17 @@ function CaptionsPanel({
         </button>
       </div>
       <p className="text-fine text-faint">
-        Captions come from each clip's transcript, so they follow every trim, split and reorder. One style for the
-        whole video.
+        Captions follow each clip's transcript across trims, splits and reorders. Pick a style preset or customize it
+        below.
       </p>
 
-      <div>
-        <Zone>Language</Zone>
-        <div className="grid grid-cols-2 gap-1">
-          {CAPTION_LANGUAGES.map(([code, name]) => (
-            <button
-              key={code}
-              onClick={() => set({ lang: code })}
-              aria-pressed={cfg.lang === code}
-              className={`h-7 rounded-xs text-fine truncate px-1 ${cfg.lang === code ? "bg-surface text-foreground shadow-edge" : "text-muted hover:text-foreground"}`}
-            >
-              {name}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      <div className="space-y-2">
-        <Zone>Style</Zone>
-        <Choice
-          label="Position"
-          value={cfg.style.position}
-          options={[["bottom", "Bottom"], ["top", "Top"]]}
-          onChange={(position) => setStyle({ position })}
-        />
-        {/* 0.08 is the default and 0.2 what clips made for social use, clear of the apps' own buttons. */}
-        <div className="text-fine text-muted">
-          <div className="mb-1">Distance from edge</div>
-          <Choice
-            label="Distance from edge"
-            value={cfg.style.margin}
-            options={[[0.03, "XS"], [0.08, "S"], [0.14, "M"], [0.2, "L"]]}
-            onChange={(margin) => setStyle({ margin })}
-          />
-        </div>
-        <div className="text-fine text-muted">
-          <div className="mb-1">Size</div>
-          <Choice
-            label="Size"
-            value={cfg.style.size}
-            options={[[0.035, "XS"], [0.045, "S"], [0.055, "M"], [0.07, "L"]]}
-            onChange={(size) => setStyle({ size })}
-          />
-        </div>
-        <Choice
-          label="Line length"
-          value={cfg.style.maxChars}
-          options={[[22, "Short"], [32, "Medium"], [44, "Long"]]}
-          onChange={(maxChars) => setStyle({ maxChars })}
-        />
-        <Choice
-          label="Background"
-          value={cfg.style.background}
-          options={[[true, "Box"], [false, "No box"]]}
-          onChange={(background) => setStyle({ background })}
-        />
-        <Choice
-          label="Outline"
-          value={!!cfg.style.outline}
-          options={[[true, "Outline"], [false, "No outline"]]}
-          onChange={(outline) => setStyle({ outline })}
-        />
-        <label className="flex items-center justify-between gap-2 text-fine text-muted">
-          Text color
-          {/* The value is a colour authored into the video, not app chrome. */}
-          <input type="color" className="field p-1 w-16" value={cfg.style.color.slice(0, 7)} onChange={(e) => setStyle({ color: e.target.value })} />
-        </label>
-      </div>
+      <CaptionStyleControls
+        lang={cfg.lang}
+        languages={CAPTION_LANGUAGES}
+        style={cfg.style}
+        onLangChange={(lang) => set({ lang })}
+        onStyleChange={(style, coalesce) => set({ enabled: true, style }, coalesce)}
+      />
 
       <div>
         <Zone>Clips</Zone>
@@ -4775,9 +4714,11 @@ function Player({
             captions.lines
               .filter((line) => playhead >= line.from && playhead < line.to)
               .map((line, n) => (
-                <TextOnStage
+                <CaptionOnStage
                   key={`caption-${line.from}-${n}`}
-                  t={captionText(line, captions.style, edl.output, `caption-${n}`)}
+                  line={line}
+                  playhead={playhead}
+                  style={captions.style}
                   frame={edl.output}
                   scale={scale}
                 />

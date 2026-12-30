@@ -19,6 +19,7 @@ import { MAX_TRANSITION_SECONDS, TRANSITION_TYPES } from "../shared/transition";
 import { parseRatio, sameShape } from "../shared/format";
 import { MAX_FORMATS } from "../shared/formats";
 import { pathProblem } from "../shared/path360";
+import { CAPTION_FONTS, CAPTION_HIGHLIGHTS, CAPTION_PRESET_IDS, CAPTION_SHADOWS, CAPTION_WEIGHTS } from "../shared/caption-presets";
 
 export const MAX_ELEMENTS = 100;
 export const MAX_SOURCES = 20;
@@ -291,9 +292,8 @@ const audioTrack = z
 
 /**
  * Project captions: switched on once and styled once, with the words taken
- * from each clip's transcript. This app's own addition, like `asset:` sources:
- * the export expands it into ordinary text and removes it before the document
- * reaches the render service, whose contract stays as it is.
+ * from each clip's transcript. On export, `expandCaptions` compiles this into
+ * the render service's first-class `captions` track (rendered via libass).
  */
 const captionsSchema = z
   .object({
@@ -301,13 +301,26 @@ const captionsSchema = z
     lang: z.string().regex(/^[a-z]{2}(-[A-Z]{2})?$/, "a language code such as en or it"),
     style: z
       .object({
+        preset: z.enum(CAPTION_PRESET_IDS).optional(),
+        fontFamily: z.enum(CAPTION_FONTS).optional(),
+        fontWeight: z.enum(CAPTION_WEIGHTS).optional(),
+        italic: z.boolean().optional(),
+        uppercase: z.boolean().optional(),
         size: z.number().finite().min(0.02).max(0.2),
         position: z.enum(["bottom", "top"]),
         margin: z.number().finite().min(0).max(0.5),
+        y: z.number().finite().min(0.05).max(0.95).optional(),
         background: z.boolean(),
-        /** A dark outline around the letters. Absent on projects made before it existed. */
+        backgroundColor: hexColor.optional(),
+        /** An outline around the letters. Absent on projects made before it existed. */
         outline: z.boolean().optional(),
+        outlineColor: hexColor.optional(),
+        shadow: z.enum(CAPTION_SHADOWS).optional(),
+        shadowColor: hexColor.optional(),
         color: hexColor,
+        highlight: z.enum(CAPTION_HIGHLIGHTS).optional(),
+        highlightColors: z.array(hexColor).min(1).max(3).optional(),
+        activeTextColor: hexColor.optional(),
         maxChars: z.number().int().min(8).max(80),
       })
       .strict(),

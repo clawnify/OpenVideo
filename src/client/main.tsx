@@ -1,7 +1,17 @@
 import { createRoot } from "react-dom/client";
 import { App } from "./app";
-// One family, Inter, bundled with the app. The token declares it; this is what makes it true.
+// Bundled SIL OFL fonts matching the render service's baked TTFs (zero CDN fetches).
 import "@fontsource-variable/inter/wght.css";
+import "@fontsource-variable/montserrat/wght.css";
+import "@fontsource-variable/montserrat/wght-italic.css";
+import "@fontsource/anton/400.css";
+import "@fontsource/barlow-condensed/700.css";
+import "@fontsource/barlow-condensed/900.css";
+import "@fontsource/barlow-condensed/900-italic.css";
+import "@fontsource/bangers/400.css";
+import "@fontsource/dm-serif-display/400.css";
+import "@fontsource/dm-serif-display/400-italic.css";
+import "@fontsource-variable/jetbrains-mono/wght.css";
 import "./styles.css";
 
 // Agent dual-mode: an agent driving a browser passes ?agent (or mode=agent).
