@@ -93,10 +93,10 @@ export function CaptionOnStage({
     <div
       className="absolute pointer-events-none select-none flex flex-col items-center"
       style={{
-        left: "50%",
+        left: "4%",
+        right: "4%",
         top: `${y * 100}%`,
-        transform: `translate(-50%, ${translateY})`,
-        maxWidth: "92%",
+        transform: `translateY(${translateY})`,
         gap: `${Math.max(2, pxSize * 0.14)}px`,
         fontFamily: fontMeta.css,
         fontWeight: fontMeta.weights[weight],
@@ -109,9 +109,9 @@ export function CaptionOnStage({
       {rows.map((row, ri) => (
         <div
           key={ri}
-          className="inline-flex flex-wrap justify-center items-baseline"
+          className="inline-flex flex-wrap justify-center items-baseline max-w-full"
           style={{
-            gap: `0 ${Math.max(3, pxSize * 0.26)}px`,
+            gap: `0 ${Math.max(3, pxSize * 0.28)}px`,
             ...(wholeLineBg
               ? {
                   background: wholeLineBg,
@@ -131,26 +131,33 @@ export function CaptionOnStage({
               color: style.color,
               textShadow: baseShadow,
               display: "inline-block",
-              transition: highlight === "pop" ? "transform 70ms ease-out, color 60ms ease" : undefined,
+              transition: highlight === "pop" ? "font-size 70ms ease-out, color 60ms ease" : undefined,
             };
 
             if (isActive && highlight === "color") {
               wordStyle.color = accent;
             } else if (isActive && highlight === "pop") {
+              // Scale layout font-size rather than CSS transform so adjacent words
+              // push apart instead of colliding, matching libass \fscx114\fscy114.
               wordStyle.color = accent;
-              wordStyle.transform = "scale(1.14)";
+              wordStyle.fontSize = `${pxSize * 1.14}px`;
+              wordStyle.lineHeight = 1;
             } else if (isActive && highlight === "pill") {
               wordStyle.background = accent;
               wordStyle.color = style.activeTextColor ?? style.color;
               wordStyle.borderRadius = `${Math.max(3, pxSize * 0.18)}px`;
-              wordStyle.padding = `${Math.max(1, pxSize * 0.06)}px ${Math.max(4, pxSize * 0.22)}px`;
-              wordStyle.margin = `${-Math.max(1, pxSize * 0.06)}px ${-Math.max(2, pxSize * 0.1)}px`;
+              if (inactiveWordBg) {
+                wordStyle.padding = `${Math.max(1, pxSize * 0.06)}px ${Math.max(3, pxSize * 0.18)}px`;
+              } else {
+                wordStyle.padding = `${Math.max(1, pxSize * 0.06)}px ${Math.max(4, pxSize * 0.22)}px`;
+                wordStyle.margin = `${-Math.max(1, pxSize * 0.06)}px ${-Math.max(2, pxSize * 0.1)}px`;
+              }
               // Inside a solid pill, omit glyph stroke so dark text stays crisp (matches ASS export).
               wordStyle.textShadow = undefined;
             } else if (inactiveWordBg) {
               wordStyle.background = inactiveWordBg;
-              wordStyle.borderRadius = `${Math.max(3, pxSize * 0.14)}px`;
-              wordStyle.padding = `${Math.max(1, pxSize * 0.06)}px ${Math.max(3, pxSize * 0.16)}px`;
+              wordStyle.borderRadius = `${Math.max(3, pxSize * 0.16)}px`;
+              wordStyle.padding = `${Math.max(1, pxSize * 0.06)}px ${Math.max(3, pxSize * 0.18)}px`;
             }
 
             return (
@@ -177,7 +184,15 @@ function PresetTile({
 }) {
   const s = preset.style;
   const meta = CAPTION_FONT_META[s.fontFamily];
-  const tileFontSize = s.fontFamily === "barlow" || s.fontFamily === "bangers" ? 13 : s.fontFamily === "anton" ? 12 : 10.5;
+  const sampleLen = preset.sample.join(" ").length;
+  const tileFontSize =
+    s.fontFamily === "barlow" || s.fontFamily === "bangers"
+      ? 12
+      : s.fontFamily === "anton"
+        ? 11
+        : sampleLen >= 11
+          ? 9
+          : 10;
   const strokeCss = s.outline ? outlineShadow(1.3, s.outlineColor ?? "#000000") : undefined;
   const dropCss = shadowCss(s.shadow, s.shadowColor, tileFontSize);
   const textShadow = combinedTextShadow(strokeCss, dropCss);
@@ -190,14 +205,14 @@ function PresetTile({
       type="button"
       onClick={onSelect}
       aria-pressed={selected}
-      className={`group flex flex-col items-stretch rounded-sm overflow-hidden text-left cursor-pointer focus-visible:outline-none ${
-        selected ? "ring-2 ring-ring" : "shadow-edge hover:ring-1 hover:ring-foreground/30"
+      className={`group flex flex-col items-stretch rounded-sm overflow-hidden text-left cursor-pointer focus-visible:outline-none border ${
+        selected ? "border-ring ring-1 ring-ring" : "border-border hover:border-foreground/40"
       }`}
     >
-      {/* Dark video-backdrop swatch so white/glowing/pill captions read accurately in both themes. */}
+      {/* High-contrast dark video-backdrop swatch so tiles separate clearly in both light and dark themes. */}
       <div
-        className="h-10 px-1 flex items-center justify-center overflow-hidden"
-        style={{ background: "#232220" }}
+        className="h-10 px-1.5 flex items-center justify-center overflow-hidden"
+        style={{ background: "#161615" }}
       >
         <span
           className="inline-flex items-baseline justify-center gap-0.5 whitespace-nowrap leading-none"
@@ -236,7 +251,7 @@ function PresetTile({
           )}
         </span>
       </div>
-      <div className={`px-1.5 py-1 text-[10.5px] leading-none truncate ${selected ? "bg-surface text-foreground font-medium" : "bg-surface-sunken text-muted group-hover:text-foreground"}`}>
+      <div className={`px-1.5 py-1 text-[10.5px] leading-none truncate border-t border-border/60 ${selected ? "bg-surface text-foreground font-medium" : "bg-surface text-muted group-hover:text-foreground"}`}>
         {preset.name}
       </div>
     </button>
@@ -283,7 +298,7 @@ function CaptionFontPicker({ value, onChange }: { value: CaptionFont; onChange: 
           </span>
         </SelectTrigger>
       </PopoverTrigger>
-      <PopoverContent>
+      <PopoverContent width="w-(--radix-popover-trigger-width)">
         <Command label="Caption font" chosen={value}>
           {CAPTION_FONTS.map((id) => {
             const meta = CAPTION_FONT_META[id];
@@ -327,7 +342,7 @@ function LanguagePicker({
           <span className="flex-1 truncate">{current[1]}</span>
         </SelectTrigger>
       </PopoverTrigger>
-      <PopoverContent>
+      <PopoverContent width="w-(--radix-popover-trigger-width)">
         <Command label="Caption language" chosen={value}>
           {languages.map(([code, name]) => (
             <CommandItem
@@ -361,15 +376,19 @@ function ColorSwatch({
 }) {
   const safeHex = /^#[0-9a-fA-F]{6}/.test(value) ? value.slice(0, 7) : "#ffffff";
   return (
-    <div className="flex flex-col items-center gap-1 min-w-0">
+    <div className="flex flex-col items-center gap-1 w-10 shrink-0">
       <div className="relative">
-        <label className="block w-8 h-7 rounded-xs shadow-edge overflow-hidden cursor-pointer" title={label}>
+        <label
+          className="relative block w-8 h-7 rounded-xs border border-border overflow-hidden cursor-pointer"
+          style={{ backgroundColor: safeHex }}
+          title={label}
+        >
           <input
             type="color"
             aria-label={label}
             value={safeHex}
             onChange={(e) => onChange(e.target.value)}
-            className="w-10 h-10 -m-1 cursor-pointer border-0 bg-transparent"
+            className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
           />
         </label>
         {onRemove && (
@@ -377,13 +396,13 @@ function ColorSwatch({
             type="button"
             onClick={onRemove}
             aria-label={`Remove ${label}`}
-            className="absolute -top-1.5 -right-1.5 w-3.5 h-3.5 rounded-full bg-surface shadow-edge flex items-center justify-center text-muted hover:text-foreground"
+            className="absolute -top-1.5 -right-1.5 w-3.5 h-3.5 rounded-full bg-surface border border-border flex items-center justify-center text-muted hover:text-foreground"
           >
             <X className="w-2.5 h-2.5" />
           </button>
         )}
       </div>
-      <span className="text-[10px] text-faint leading-none truncate">{label}</span>
+      <span className="text-[10px] text-faint leading-none text-center truncate w-full">{label}</span>
     </div>
   );
 }
@@ -391,13 +410,17 @@ function ColorSwatch({
 function InlineColorChip({ label, value, onChange }: { label: string; value: string; onChange: (hex: string) => void }) {
   const safeHex = /^#[0-9a-fA-F]{6}/.test(value) ? value.slice(0, 7) : "#000000";
   return (
-    <label className="block w-6 h-4 rounded-xs shadow-edge overflow-hidden cursor-pointer" title={label}>
+    <label
+      className="relative block w-6 h-4 rounded-xs border border-border overflow-hidden cursor-pointer"
+      style={{ backgroundColor: safeHex }}
+      title={label}
+    >
       <input
         type="color"
         aria-label={label}
         value={safeHex}
         onChange={(e) => onChange(e.target.value)}
-        className="w-8 h-8 -m-1 cursor-pointer border-0 bg-transparent"
+        className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
       />
     </label>
   );
@@ -459,10 +482,10 @@ export function CaptionStyleControls({
         <LanguagePicker value={lang} languages={languages} onChange={onLangChange} />
       </div>
 
-      {/* Visual style preset grid */}
-      <div>
+      {/* Visual style preset grid (container-aware divisor-of-12 columns so no row has a lone orphan) */}
+      <div className="@container">
         <div className="text-micro uppercase text-faint mb-1.5">Style</div>
-        <div className="grid grid-cols-[repeat(auto-fill,minmax(74px,1fr))] gap-1.5">
+        <div className="grid grid-cols-2 @[280px]:grid-cols-3 @[440px]:grid-cols-4 @[680px]:grid-cols-6 gap-1.5">
           {CAPTION_PRESETS.map((preset) => (
             <PresetTile
               key={preset.id}
@@ -525,16 +548,16 @@ export function CaptionStyleControls({
                 />
               ))}
             {highlight !== "none" && highlightColors.length < 3 && (
-              <div className="flex flex-col items-center gap-1">
+              <div className="flex flex-col items-center gap-1 w-10 shrink-0">
                 <button
                   type="button"
                   onClick={addHighlightColor}
                   aria-label="Add highlight color"
-                  className="w-8 h-7 rounded-xs shadow-edge bg-surface-sunken text-muted hover:text-foreground flex items-center justify-center"
+                  className="w-8 h-7 rounded-xs border border-border bg-surface-sunken text-muted hover:text-foreground flex items-center justify-center"
                 >
                   <Plus className="w-3.5 h-3.5" />
                 </button>
-                <span className="text-[10px] text-faint leading-none">Add</span>
+                <span className="text-[10px] text-faint leading-none text-center w-full">Add</span>
               </div>
             )}
             {highlight === "pill" && (
